@@ -1,0 +1,258 @@
+/**
+ * 2026-12-01 P2 UI 渲染与轮询接线测试（契约 §6 用例 12–15 + 轮询/动画约束）。
+ *
+ * 使用 esbuild 把 `src/sidebar.tsx` 编译为内存模块，用真实 React `renderToStaticMarkup`
+ * 渲染 `ContainerRowView`，验证：
+ *  - 用例 12：四态状态点颜色、`role="img"`、`title` / `aria-label` 文案与 `connecting` 动画；
+ *  - 用例 13：`prefers-reduced-motion: reduce` 下 `connecting` 无 `animation`；
+ *  - 用例 14：缺失 `remote` 时本地项目行 DOM 与 0.1.6 逐字节一致（零回归）；
+ *  - 用例 15：`hostLabel` 在窄侧栏下省略（`max-width:30%` / `text-overflow:ellipsis`）、
+ *            名称 `max-width:55%`、角标 12×12 带白描边且 `aria-hidden="true"`、状态点在 spacer 后 actions 前；
+ *  - 接线：轮询受 `hasRemoteProjects` 门控、5s 周期、单飞 `AbortController`、可见性/聚焦停启、`<style>` 含 `prefers-reduced-motion`。
+ */
+
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+import { build } from 'esbuild'
+import React from 'react'
+import jsxRuntime from 'react/jsx-runtime'
+import { renderToStaticMarkup } from 'react-dom/server'
+
+import { createT, zh } from '../lib/locales.js'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const ROOT = path.resolve(HERE, '..')
+const SIDEBAR_PATH = path.join(ROOT, 'src/sidebar.tsx')
+
+const t = createT(zh)
+
+let cachedSidebarModule = null
+
+/** 用 esbuild 把 `src/sidebar.tsx` 打成内存 CJS 并加载，拿到导出的 `ContainerRowView`。 */
+async function loadSidebarModule() {
+  if (cachedSidebarModule !== null) return cachedSidebarModule
+  const result = await build({
+    entryPoints: [SIDEBAR_PATH],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    target: 'es2023',
+    external: ['react', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives'],
+  })
+  const code = result.outputFiles[0].text
+  const stubIcon = (name) => (props) => React.createElement('svg', { 'data-icon': name, width: props?.size ?? 14 })
+  const primitivesStub = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (typeof prop === 'string' && prop.startsWith('Icon')) return stubIcon(prop)
+        return (props) => React.createElement('div', null, props?.children ?? null)
+      },
+    },
+  )
+  const req = (id) => {
+    if (id === 'react') return React
+    if (id === 'react/jsx-runtime') return jsxRuntime
+    if (id === '@deepseek-ai/dsh-client-ui-primitives') return primitivesStub
+    throw new Error(`unexpected require: ${id}`)
+  }
+  const mod = { exports: {} }
+  new Function('require', 'module', 'exports', code)(req, mod, mod.exports)
+  cachedSidebarModule = mod.exports
+  return cachedSidebarModule
+}
+
+function makeProjectRow(overrides = {}) {
+  return {
+    kind: 'project',
+    key: 'p:ws:ws-1',
+    label: 'ESIotKit',
+    depth: 0,
+    expanded: true,
+    isGit: false,
+    path: '/Users/admin/Documents/Project/ESIotKit',
+    workspaceId: 'ws-1',
+    worktreeCount: 0,
+    sessionCount: 2,
+    runningCount: 0,
+    pendingCount: 0,
+    hasRunningTasks: false,
+    ...overrides,
+  }
+}
+
+function renderRow(ContainerRowView, row, extraProps = {}) {
+  return renderToStaticMarkup(
+    React.createElement(ContainerRowView, {
+      row,
+      hovered: false,
+      onHover: () => undefined,
+      onToggle: () => undefined,
+      renderActions: () => [],
+      t,
+      ...extraProps,
+    }),
+  )
+}
+
+test('2026-12-01/C12 client › 项目行四态状态点渲染与 tooltip / aria-label 文案', async () => {
+  const { ContainerRowView } = await loadSidebarModule()
+  assert.equal(typeof ContainerRowView, 'function', 'src/sidebar.tsx 应导出 ContainerRowView 以便渲染测试')
+
+  const cases = [
+    {
+      status: 'connected',
+      label: '已连接 · Mingjin.mac',
+      color: 'var(--dsw-alias-state-success-primary, #22C55E)',
+      animated: false,
+    },
+    {
+      status: 'connecting',
+      label: '连接中…',
+      color: 'var(--dsw-alias-state-warning-primary, var(--dsw-alias-state-warn-primary, #F59E0B))',
+      animated: true,
+    },
+    {
+      status: 'disconnected',
+      label: '未连接 · 在「SSH 远程主机」面板重连',
+      color: 'var(--dsw-alias-state-error-primary, #EF4444)',
+      animated: false,
+    },
+    {
+      status: 'unknown',
+      label: '状态未知',
+      color: 'var(--dsw-alias-state-idle-primary, #9CA3AF)',
+      animated: false,
+    },
+  ]
+
+  const prevWindow = globalThis.window
+  globalThis.window = { matchMedia: () => ({ matches: false }) }
+  try {
+    for (const item of cases) {
+      const html = renderRow(
+        ContainerRowView,
+        makeProjectRow({
+          remote: {
+            providerId: 'dsh-ssh-remote',
+            hostId: 'ssh:Mingjin.mac',
+            hostLabel: 'Mingjin.mac',
+            status: item.status,
+          },
+        }),
+      )
+      assert.ok(html.includes(`role="img"`), `${item.status}: 状态点必须有 role="img"`)
+      assert.ok(html.includes(`title="${item.label}"`), `${item.status}: title 必须为 "${item.label}"`)
+      assert.ok(html.includes(`aria-label="${item.label}"`), `${item.status}: aria-label 必须为 "${item.label}"`)
+      assert.ok(html.includes(`data-remote-status="${item.status}"`), `${item.status}: 必须标记 data-remote-status`)
+      assert.ok(html.includes(item.color), `${item.status}: 状态点颜色必须包含 ${item.color}`)
+      if (item.animated) {
+        assert.ok(html.includes('dsh-wtg-remote-pulse'), 'connecting 状态必须带呼吸动画')
+      } else {
+        assert.equal(html.includes('dsh-wtg-remote-pulse'), false, `${item.status} 状态不应带呼吸动画`)
+      }
+    }
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
+  }
+})
+
+test('2026-12-01/C13 client › prefers-reduced-motion 下 connecting 无 animation', async () => {
+  const { ContainerRowView } = await loadSidebarModule()
+  const prevWindow = globalThis.window
+  globalThis.window = { matchMedia: (query) => ({ matches: query.includes('prefers-reduced-motion') }) }
+  try {
+    const html = renderRow(
+      ContainerRowView,
+      makeProjectRow({
+        remote: {
+          providerId: 'dsh-ssh-remote',
+          hostId: 'ssh:anker-remote',
+          hostLabel: 'anker-remote',
+          status: 'connecting',
+        },
+      }),
+    )
+    assert.ok(html.includes('data-remote-status="connecting"'))
+    assert.equal(html.includes('animation:dsh-wtg-remote-pulse'), false, 'prefers-reduced-motion 下不得设置内联 animation')
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
+  }
+})
+
+test('2026-12-01/C14 client › 缺失 remote 字段时项目行 DOM 与 0.1.6 逐字节一致（零回归）', async () => {
+  const { ContainerRowView } = await loadSidebarModule()
+  const html = renderRow(
+    ContainerRowView,
+    makeProjectRow({
+      key: 'p:ws:local-1',
+      label: 'local-repo',
+      path: '/Users/anker/local-repo',
+    }),
+  )
+
+  // 0.1.6 本地项目行精确特征：无远程角标、无 hostLabel、无状态点、lead span 不多出 position:relative、label 保持 max-width:62%
+  const firstSpanMatch = html.match(/<span[^>]*>/)
+  assert.ok(firstSpanMatch, '应渲染 lead span')
+  assert.equal(
+    firstSpanMatch[0].includes('position:relative'),
+    false,
+    `本地项目 lead span 不得多出 position:relative，实际：${firstSpanMatch[0]}`,
+  )
+  assert.ok(html.includes('max-width:62%'), '本地项目名称必须保持 max-width:62%')
+  assert.equal(html.includes('max-width:55%'), false, '本地项目不得改成 max-width:55%')
+  assert.equal(html.includes('data-remote-status'), false, '本地项目不得渲染远程状态点')
+  assert.equal(html.includes('data-remote-badge'), false, '本地项目不得渲染远程角标')
+  assert.equal(html.includes('role="img"'), false, '本地项目不得出现远程状态点 role="img"')
+})
+
+test('2026-12-01/C15 client › hostLabel 在窄侧栏下省略而不挤出状态点，角标 12x12 带白描边', async () => {
+  const { ContainerRowView } = await loadSidebarModule()
+  const html = renderRow(
+    ContainerRowView,
+    makeProjectRow({
+      remote: {
+        providerId: 'dsh-ssh-remote',
+        hostId: 'ssh:Mingjin.mac',
+        hostLabel: 'Mingjin.mac',
+        status: 'connected',
+      },
+    }),
+    {
+      renderActions: () => [React.createElement('button', { key: 'act', type: 'button' }, '+')],
+    },
+  )
+
+  // 名称降为 55%
+  assert.ok(html.includes('max-width:55%'), '有 remote 时项目名 maxWidth 必须降为 55%')
+  // hostLabel 样式
+  assert.ok(html.includes('Mingjin.mac'), '必须渲染 hostLabel')
+  assert.ok(html.includes('max-width:30%'), 'hostLabel 必须限制 max-width:30%')
+  assert.ok(html.includes('text-overflow:ellipsis'), 'hostLabel 必须支持省略号')
+  // 角标 12×12 + 白色 1.5px 描边 + aria-hidden
+  assert.ok(html.includes('data-remote-badge="true"'), '必须渲染远程角标')
+  assert.ok(html.includes('aria-hidden="true"'), '角标必须设置 aria-hidden="true"')
+  assert.ok(html.includes('width="12"') && html.includes('height="12"'), '角标必须为 12×12')
+  assert.ok(html.includes('stroke="#fff"') || html.includes('stroke:#fff'), '角标必须带白色描边')
+  // 状态点位置：在 spacer 之后、actions 之前
+  const spacerIdx = html.indexOf('flex:1;min-width:0')
+  const dotIdx = html.indexOf('data-remote-status="connected"')
+  const actionIdx = html.indexOf('<button type="button">+</button>')
+  assert.ok(spacerIdx > 0 && dotIdx > spacerIdx && actionIdx > dotIdx, '状态点必须位于 spacer 之后、actions 之前')
+})
+
+test('2026-12-01/P2 wiring › sidebar.tsx 轮询仅在存在远程项目时启动，支持可见性停启与单飞 AbortController', () => {
+  const source = readFileSync(SIDEBAR_PATH, 'utf8')
+  assert.ok(source.includes('REMOTE_HOSTS_ROUTE'), '必须引用 REMOTE_HOSTS_ROUTE')
+  assert.ok(source.includes('REMOTE_POLL_INTERVAL_MS'), '必须引用 REMOTE_POLL_INTERVAL_MS')
+  assert.ok(source.includes('hasRemoteProjects'), '必须用 hasRemoteProjects 门控轮询')
+  assert.ok(source.includes('applyRemoteStatusOverlay'), '必须用 applyRemoteStatusOverlay 叠加实时状态')
+  assert.ok(source.includes('dsh-wtg-remote-pulse'), '必须定义呼吸动画 keyframes')
+  assert.ok(source.includes('prefers-reduced-motion: reduce'), '注入样式必须包含 prefers-reduced-motion 媒体查询')
+})

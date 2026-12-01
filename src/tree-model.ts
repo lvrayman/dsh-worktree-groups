@@ -1,3 +1,5 @@
+import type { WorkspaceRemoteView } from './types.js'
+
 /**
  * 侧栏树推导（客户端纯逻辑）。
  *
@@ -161,6 +163,8 @@ export interface ProjectNodeLike {
   history: SessionRowLike[]
   /** 非 git 工作区：会话直接挂项目下（不展开 worktree 子行）。 */
   flatSessions: SessionRowLike[]
+  /** 可选：受信任远程工作区的远端身份与状态快照；缺失 = 本地项目。 */
+  remote?: WorkspaceRemoteView
 }
 
 /**
@@ -211,6 +215,8 @@ export type RenderRow =
        * 消费者仅 `sidebar.tsx` 的 `ContainerRowView`（图标高亮）。
        */
       hasRunningTasks: boolean
+      /** 可选：受信任远程工作区的远端身份与状态；缺失 = 本地项目。 */
+      remote?: WorkspaceRemoteView
     }
   | {
       kind: 'worktree'
@@ -2693,6 +2699,7 @@ export function buildRows(input: SidebarModelInput): RenderRow[] {
         worktreeResults.some((entry) => entry.result.hasRunningTasks === true) ||
         flatResult.hasRunningTasks === true,
       ...identity,
+      ...(project.remote === undefined ? {} : { remote: project.remote }),
     })
     if (projectCollapsed) continue
 

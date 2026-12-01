@@ -6708,3 +6708,46 @@ test('2026-11-24/AC6 archivedSessionIds 与 sessionId 的 session- 前缀不一�
   assert.equal(byId.get('session-u-arch')?.archived, true)
   assert.equal(byId.get('session-keep')?.archived, false)
 })
+
+test('2026-12-01/P1 buildRows: 项目行透传 remote；本地项目与未分组行不得带 remote 键', () => {
+  const remote = {
+    providerId: 'dsh-ssh-remote',
+    hostId: 'ssh:Mingjin.mac',
+    hostLabel: 'Mingjin.mac',
+    status: 'connected',
+  }
+  const rows = buildRows(
+    input({
+      projects: [
+        {
+          key: 'ws:local-1',
+          isGit: false,
+          title: 'LocalNotes',
+          worktrees: [],
+          history: [],
+          flatSessions: [session('s-local', { updatedAt: 100 })],
+        },
+        {
+          key: 'ws:remote-1',
+          isGit: false,
+          title: 'ESIotKit',
+          worktrees: [],
+          history: [],
+          flatSessions: [session('s-remote', { updatedAt: 200 })],
+          remote,
+        },
+      ],
+      ungrouped: [session('s-un', { updatedAt: 50 })],
+    }),
+  )
+
+  const localRow = rows.find((r) => r.kind === 'project' && r.key === 'p:ws:local-1')
+  const remoteRow = rows.find((r) => r.kind === 'project' && r.key === 'p:ws:remote-1')
+  const ungroupedRow = rows.find((r) => r.kind === 'project' && r.key === `p:${UNGROUPED_KEY}`)
+
+  assert.ok(localRow && remoteRow && ungroupedRow)
+  assert.equal('remote' in localRow, false, '本地项目行不得带 remote 键')
+  assert.equal('remote' in ungroupedRow, false, '未分组行不得带 remote 键')
+  assert.deepEqual(remoteRow.remote, remote, '远程项目行必须透传 remote')
+})
+

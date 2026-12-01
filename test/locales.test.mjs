@@ -159,3 +159,20 @@ test('2026-11-14 PX1: sessions.expandMore 插值本次展开条数', async () =>
   assert.equal(tr('sessions.expandMore', { n: 10 }), '展开更多 10 个')
   assert.equal(tr('sessions.collapse'), '收起')
 })
+
+test('2026-12-01/P2 locales: 远程工作区四态与无障碍词条存在且插值生效', () => {
+  assert.equal(zh['remote.connected'], '已连接 · {host}')
+  assert.equal(zh['remote.connecting'], '连接中…')
+  assert.equal(zh['remote.disconnected'], '未连接 · 点击重连')
+  assert.equal(zh['remote.disconnectedNoAction'], '未连接 · 在「SSH 远程主机」面板重连')
+  assert.equal(zh['remote.unknown'], '状态未知')
+  assert.equal(zh['a11y.remoteWorkspace'], '远程工作区 · {host}')
+
+  const seatT = createSeatT(unresolvedSeat)
+  assert.equal(seatT('remote.connected', { host: 'Mingjin.mac' }), '已连接 · Mingjin.mac')
+  assert.equal(seatT('remote.connecting'), '连接中…')
+  assert.equal(seatT('remote.disconnectedNoAction'), '未连接 · 在「SSH 远程主机」面板重连')
+  assert.equal(seatT('remote.unknown'), '状态未知')
+  assert.equal(seatT('a11y.remoteWorkspace', { host: 'Mingjin.mac' }), '远程工作区 · Mingjin.mac')
+})
+

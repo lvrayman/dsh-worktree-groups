@@ -36,7 +36,16 @@ import { createFileLedger } from './ledger.js'
 import { buildProjects, collectUngrouped } from './projects.js'
 
 import type { LedgerArchivedProject, LedgerData, LedgerStore } from './ledger.js'
-import type { ArchivedProjectRow, ProjectNode, RepoInfo, SessionRow, WorkspaceRow, WorktreeEntry } from './types.js'
+import type {
+  ArchivedProjectRow,
+  ProjectNode,
+  RepoInfo,
+  SessionRow,
+  WorkspaceRemoteStatus,
+  WorkspaceRemoteView,
+  WorkspaceRow,
+  WorktreeEntry,
+} from './types.js'
 
 /** 全部路由的统一前缀（路由表是全局的，必须带自己的命名空间，宿主契约硬约束 17）。 */
 const ROUTE_PREFIX = '/dsh-worktree-groups'
@@ -80,6 +89,7 @@ interface HostWorkspaceEntity {
   title?: unknown
   createdAt?: unknown
   updatedAt?: unknown
+  remote?: unknown
 }
 
 /** `ctx.workspaceRegistry`（宿主契约 §A4）。`list()` 是**同步**的。 */
@@ -716,21 +726,60 @@ function toSessionRow(
   return row
 }
 
+const REMOTE_STATUSES: ReadonlySet<string> = new Set<WorkspaceRemoteStatus>([
+  'connected',
+  'connecting',
+  'disconnected',
+  'unknown',
+])
+
+/**
+ * 把注册表实体上的 `remote` 收敛成 v1 形状；任何必填项不合法 ⇒ 丢弃整个字段。
+ *
+ * 契约约束：不给非法数据硬凑 `'unknown'` —— 丢弃整字段让半坏数据退化为旧行为。
+ */
+export function normalizeRemoteView(value: unknown): WorkspaceRemoteView | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const record = value as Record<string, unknown>
+  const providerId = nonEmptyString(record['providerId'])
+  const hostId = nonEmptyString(record['hostId'])
+  const hostLabel = nonEmptyString(record['hostLabel'])
+  const rawStatus = record['status']
+  const status =
+    typeof rawStatus === 'string' && REMOTE_STATUSES.has(rawStatus)
+      ? (rawStatus as WorkspaceRemoteStatus)
+      : undefined
+  if (providerId === undefined || hostId === undefined || hostLabel === undefined || status === undefined) {
+    return undefined
+  }
+  const rawUpdatedAt = record['updatedAt']
+  const updatedAt = typeof rawUpdatedAt === 'number' && Number.isFinite(rawUpdatedAt) ? rawUpdatedAt : undefined
+  return {
+    providerId,
+    hostId,
+    hostLabel,
+    status,
+    ...(updatedAt === undefined ? {} : { updatedAt }),
+  }
+}
+
 /** 把宿主工作区实体投影成 `WorkspaceRow`。
  *
- * **只投影 id/path/title/createdAt/updatedAt**。刻意**不**投影宿主的 `sessionIds`
+ * **只投影 id/path/title/createdAt/updatedAt（及可选 remote）**。刻意**不**投影宿主的 `sessionIds`
  * getter：裁定 6 禁止用它做归属判定（实时过滤 ⇒ 会丢会话），而本包没有任何消费者
  * 需要它。删掉该字段后，裁定 6 从「靠注释约束」升级为「靠类型约束」。 */
 function toWorkspaceRow(entity: HostWorkspaceEntity): WorkspaceRow | undefined {
   const workspaceId = nonEmptyString(entity.id)
   const path = nonEmptyString(entity.path)
   if (workspaceId === undefined || path === undefined) return undefined
+  const remote = normalizeRemoteView(entity.remote)
   return {
     workspaceId,
     path: normalizePath(path),
     title: nonEmptyString(entity.title) ?? '',
     createdAt: typeof entity.createdAt === 'string' ? entity.createdAt : '',
     updatedAt: typeof entity.updatedAt === 'string' ? entity.updatedAt : '',
+    ...(remote === undefined ? {} : { remote }),
   }
 }
 
@@ -827,6 +876,11 @@ export interface TreeSnapshot {
    * 因此这里要求**正面证据**，拿不到证据就不动。
    */
   nonMainWorkspacePaths: Set<string>
+  /**
+   * 受信任远程工作区的归一化路径集合（来自 `workspaces[*].remote !== undefined`）。
+   * 与 `liveWorkspacePaths` 刻意分开：前者是本机实测存在，后者是外部插件声明。
+   */
+  trustedRemoteWorkspacePaths: Set<string>
 }
 
 /** {@link collectSnapshot} 的可注入依赖（测试用；生产走默认实现）。 */
@@ -1663,6 +1717,7 @@ async function collectRemoteGatewaySnapshot(
       mainPathByKnownPath: new Map(),
       liveWorkspacePaths: new Set(),
       nonMainWorkspacePaths: new Set(),
+      trustedRemoteWorkspacePaths: new Set(),
     }
   }
 
@@ -1736,6 +1791,7 @@ async function collectRemoteGatewaySnapshot(
     mainPathByKnownPath,
     liveWorkspacePaths,
     nonMainWorkspacePaths: new Set(),
+    trustedRemoteWorkspacePaths: new Set(),
   }
 }
 
@@ -2003,10 +2059,14 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
     ledgerData = { version: 1, projects: {}, sessions: {} }
   }
 
-  // 候选扫描路径：全部工作区路径 + 台账里记录过的主树路径
+  // 候选扫描路径：全部本地工作区路径 + 台账里记录过的主树路径
   // （后者用于「项目还在、但它的工作区已被注销」的场景，保证 history 桶仍有归属）。
+  // 受信任远程工作区跳过本机 git 扫描，避免无效探测或在同名路径下误命中本机 git 仓。
   const candidateSet = new Set<string>()
-  for (const workspace of workspaces) candidateSet.add(normalizePath(workspace.path))
+  for (const workspace of workspaces) {
+    if (workspace.remote !== undefined) continue
+    candidateSet.add(normalizePath(workspace.path))
+  }
   for (const project of Object.values(ledgerData.projects)) {
     const mainPath = nonEmptyString(project?.mainPath)
     if (mainPath !== undefined) candidateSet.add(normalizePath(mainPath))
@@ -2020,6 +2080,8 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
     const path = normalizePath(workspace.path)
     // 同路径多个工作区时保留先出现的（与 tree-model 的「顺序即宿主持久顺序」一致）。
     if (workspaceByPath[path] === undefined) workspaceByPath[path] = workspace.workspaceId
+    // 受信任远程工作区 v1 恒按非 git `ws:` 项目平铺，不关联本机 git 仓。
+    if (workspace.remote !== undefined) continue
     const direct = pathToCommonDir.get(path)
     if (direct !== undefined) {
       repoByWorkspacePath[path] = direct
@@ -2112,6 +2174,14 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
     if (alive[index] === true) liveWorkspacePaths.add(path)
   })
 
+  // 受信任远程工作区：**没有本机证据**也算活着 —— 依据是工作区自身的声明。
+  // 与 liveWorkspacePaths 刻意分开：后者是「本机实测事实」，前者是「外部声明」。
+  const trustedRemoteWorkspacePaths = new Set<string>()
+  for (const workspace of workspaces) {
+    if (workspace.remote === undefined) continue
+    trustedRemoteWorkspacePaths.add(normalizePath(workspace.path))
+  }
+
   return {
     workspaces,
     repos: Object.fromEntries(repos),
@@ -2125,6 +2195,7 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
     mainPathByKnownPath,
     liveWorkspacePaths,
     nonMainWorkspacePaths,
+    trustedRemoteWorkspacePaths,
   }
 }
 
@@ -2153,6 +2224,10 @@ export async function sweepDeadWorkspaces(
 
   for (const workspace of snapshot.workspaces) {
     const path = normalizePath(workspace.path)
+    // 受信任远程工作区**永不**自动注销（v1 契约 §4.1.5）：
+    // 双重判据（实体字段 + 快照集合），防止同名本机已删路径触发误删。
+    if (workspace.remote !== undefined) continue
+    if (snapshot.trustedRemoteWorkspacePaths?.has(path) === true) continue
     if (snapshot.liveWorkspacePaths.has(path)) continue
     // 主工作树（或无法判定为非主树的路径）不自动注销。
     if (!snapshot.nonMainWorkspacePaths.has(path)) continue
@@ -2249,6 +2324,7 @@ export async function buildTreePayload(
     sessions: snapshot.sessions,
     archivedSessionIds: snapshot.archivedSessionIds,
     liveWorkspacePaths: snapshot.liveWorkspacePaths,
+    trustedRemoteWorkspacePaths: snapshot.trustedRemoteWorkspacePaths,
   }
 
   const built = precomputed ?? buildProjects(input)

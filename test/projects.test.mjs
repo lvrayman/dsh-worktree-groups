@@ -802,3 +802,121 @@ test('边界: 空输入 ⇒ 两个空结果，不抛错', () => {
   assert.deepEqual(out.projects, [], '无工作区、无仓 ⇒ 无项目节点')
   assert.deepEqual(out.ungrouped, [], '无会话 ⇒ 无未分组')
 })
+
+/* ------------------------------------------------------------------ *
+ * 2026-12-01 远程工作区契约 v1（P0 规则 2c + P1 remote 透传）
+ * ------------------------------------------------------------------ */
+
+const SAMPLE_REMOTE = Object.freeze({
+  providerId: 'dsh-ssh-remote',
+  hostId: 'ssh:mingjin',
+  hostLabel: 'Mingjin.mac',
+  status: 'connected',
+  updatedAt: 1733000000000,
+})
+
+test('2026-12-01/C1 projects › 规则 2c：受信任远程工作区在 liveWorkspacePaths 缺席时仍进 flatSessions', () => {
+  const remotePath = '/Users/admin/Documents/Project/ESIotKit'
+  const out = buildProjects(
+    input({
+      workspaces: [
+        { ...workspace('ws-remote-1', remotePath, 'ESIotKit'), remote: SAMPLE_REMOTE },
+      ],
+      liveWorkspacePaths: new Set(),
+      trustedRemoteWorkspacePaths: new Set([remotePath]),
+      sessions: [session('s-remote-1', remotePath)],
+    }),
+  )
+
+  assert.equal(out.projects.length, 1)
+  assert.equal(out.projects[0].key, 'ws:ws-remote-1')
+  assert.equal(out.projects[0].isGit, false)
+  assert.equal(out.projects[0].flatSessions.length, 1)
+  assert.equal(out.projects[0].flatSessions[0].sessionId, 's-remote-1')
+  assert.deepEqual(out.projects[0].remote, SAMPLE_REMOTE)
+  assert.equal(out.ungrouped.length, 0)
+})
+
+test('2026-12-01/C2 projects › 规则 2c：未声明 remote 的工作区路径本机不存在时仍进 ungrouped（本地零回归）', () => {
+  const missingLocalPath = '/Users/admin/Documents/Project/MissingLocal'
+  const out = buildProjects(
+    input({
+      workspaces: [workspace('ws-local-dead', missingLocalPath, 'MissingLocal')],
+      liveWorkspacePaths: new Set(),
+      trustedRemoteWorkspacePaths: new Set(),
+      sessions: [session('s-local-dead', missingLocalPath)],
+    }),
+  )
+
+  assert.equal(out.projects.length, 1)
+  assert.equal(out.projects[0].flatSessions.length, 0)
+  assert.equal('remote' in out.projects[0], false, '本地项目节点不得带 remote 键')
+  assert.equal(out.ungrouped.length, 1)
+  assert.equal(out.ungrouped[0].sessionId, 's-local-dead')
+})
+
+test('2026-12-01/C3 projects › 规则 2c：cwd 与 workspace.path 仅尾斜杠不同仍命中', () => {
+  const remotePath = '/Users/admin/p'
+  const out = buildProjects(
+    input({
+      workspaces: [
+        { ...workspace('ws-remote-slash', `${remotePath}/`, 'P'), remote: SAMPLE_REMOTE },
+      ],
+      liveWorkspacePaths: new Set(),
+      trustedRemoteWorkspacePaths: new Set([remotePath]),
+      sessions: [session('s-slash', remotePath)],
+    }),
+  )
+
+  assert.equal(out.projects[0].flatSessions.length, 1)
+  assert.equal(out.projects[0].flatSessions[0].sessionId, 's-slash')
+  assert.equal(out.ungrouped.length, 0)
+})
+
+test('2026-12-01/C4 projects › 规则 2c：cwd 是 workspace.path 的子目录时不命中（逐字节相等语义）', () => {
+  const remotePath = '/Users/admin/p'
+  const out = buildProjects(
+    input({
+      workspaces: [
+        { ...workspace('ws-remote-exact', remotePath, 'P'), remote: SAMPLE_REMOTE },
+      ],
+      liveWorkspacePaths: new Set(),
+      trustedRemoteWorkspacePaths: new Set([remotePath]),
+      sessions: [session('s-sub', `${remotePath}/sub`)],
+    }),
+  )
+
+  assert.equal(out.projects[0].flatSessions.length, 0)
+  assert.equal(out.ungrouped.length, 1)
+  assert.equal(out.ungrouped[0].sessionId, 's-sub')
+})
+
+test('2026-12-01/C5 projects › 规则 2b 与 2c 不互相污染', () => {
+  const deadLocal = '/Users/anker/Documents/DeadNonGit'
+  const remotePath = '/Users/admin/Documents/RemoteProj'
+  const out = buildProjects(
+    input({
+      workspaces: [
+        workspace('ws-dead-local', deadLocal, 'DeadNonGit'),
+        { ...workspace('ws-remote-ok', remotePath, 'RemoteProj'), remote: { ...SAMPLE_REMOTE, status: 'disconnected' } },
+      ],
+      liveWorkspacePaths: new Set(),
+      trustedRemoteWorkspacePaths: new Set([remotePath]),
+      sessions: [
+        session('s-dead-local', deadLocal),
+        session('s-remote-ok', remotePath),
+      ],
+    }),
+  )
+
+  const localProj = out.projects.find((p) => p.key === 'ws:ws-dead-local')
+  const remoteProj = out.projects.find((p) => p.key === 'ws:ws-remote-ok')
+  assert.ok(localProj && remoteProj)
+  assert.equal(localProj.flatSessions.length, 0, '本机已删的非 git 本地工作区仍归 ungrouped')
+  assert.equal('remote' in localProj, false)
+  assert.equal(remoteProj.flatSessions.length, 1, '断连远程工作区仍受信任并归 flatSessions')
+  assert.equal(remoteProj.flatSessions[0].sessionId, 's-remote-ok')
+  assert.equal(out.ungrouped.length, 1)
+  assert.equal(out.ungrouped[0].sessionId, 's-dead-local')
+})
+

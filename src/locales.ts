@@ -100,6 +100,13 @@ export const zh: Record<string, string> = {
     '归档后的工作空间及其会话不在侧栏显示，可在此放出恢复，或重新添加相同目录自动放出',
   'settings.archivedWorkspaces.empty': '暂无已归档的工作空间',
   'settings.archivedWorkspaces.restore': '放出',
+  // 2026-12-01 新增：远程工作区状态点与无障碍词条（REMOTE-WORKSPACE-CONTRACT v1 §4.3.4）。
+  'remote.connected': '已连接 · {host}',
+  'remote.connecting': '连接中…',
+  'remote.disconnected': '未连接 · 点击重连',
+  'remote.disconnectedNoAction': '未连接 · 在「SSH 远程主机」面板重连',
+  'remote.unknown': '状态未知',
+  'a11y.remoteWorkspace': '远程工作区 · {host}',
 }
 
 /** 取词函数签名（`{name}` 占位符由 `vars.name` 替换）。 */

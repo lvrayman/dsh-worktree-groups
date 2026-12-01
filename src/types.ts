@@ -31,6 +31,28 @@ export interface RepoInfo {
   worktrees: WorktreeEntry[]
 }
 
+/** 远程工作区状态（v1 冻结为四态）。 */
+export type WorkspaceRemoteStatus = 'connected' | 'connecting' | 'disconnected' | 'unknown'
+
+/**
+ * 工作区的远端身份与状态（**可选**；缺失 = 本地工作区，行为与 0.1.6 完全一致）。
+ *
+ * 提供方：`@local/dsh-ssh-remote`（在 `workspaceRegistry` 的合成实体上以普通属性给出）。
+ * 消费者：`toWorkspaceRow`（投影）→ `buildProjects`（透传到 `ProjectNode.remote`）→ 客户端行模型。
+ */
+export interface WorkspaceRemoteView {
+  /** 提供方标识，稳定不变。例：`'dsh-ssh-remote'`。 */
+  readonly providerId: string
+  /** 远端主机标识，形态由 provider 定义（本插件为 `ssh:<alias>`）。 */
+  readonly hostId: string
+  /** 人类可读主机名，用于行内展示。例：`'Mingjin.mac'`。 */
+  readonly hostLabel: string
+  /** 连接状态（v1 四态）。 */
+  readonly status: WorkspaceRemoteStatus
+  /** 该状态被观测到的时刻（epoch ms）。缺失时 UI 不得推断「新鲜」。 */
+  readonly updatedAt?: number
+}
+
 /** 一个 dsh 工作区（宿主持久记录的投影）。 */
 export interface WorkspaceRow {
   workspaceId: string
@@ -38,6 +60,8 @@ export interface WorkspaceRow {
   title: string
   createdAt: string
   updatedAt: string
+  /** 可选：受信任远程工作区的远端身份与状态快照；缺失 = 本地工作区。 */
+  remote?: WorkspaceRemoteView
 }
 
 /** 一个会话行（宿主 sessions 快照的投影）。 */
@@ -87,6 +111,8 @@ export interface ProjectNode {
   history: SessionRow[]
   /** 非 git 工作区：会话直接挂项目下（不展开 worktree 子行）。 */
   flatSessions: SessionRow[]
+  /** 可选：受信任远程工作区的远端身份与状态快照；缺失 = 本地项目。 */
+  remote?: WorkspaceRemoteView
 }
 
 /** 仓库的单个分支条目（供 IDEA 风格新建 worktree 弹窗的 `From branch` 下拉使用）。 */

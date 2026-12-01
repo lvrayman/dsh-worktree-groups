@@ -7,6 +7,7 @@ import type {
   ProjectNode,
   RepoInfo,
   SessionRow,
+  WorkspaceRemoteView,
   WorkspaceRow,
   WorktreeEntry,
   WorktreeNode,
@@ -70,6 +71,13 @@ export interface BuildProjectsInput {
    * `worktrees[*].exists` 与工作区路径的存在性共同构造它。
    */
   liveWorkspacePaths?: ReadonlySet<string>
+  /**
+   * 已是**受信任远程工作区**的归一化路径集合（来自 `workspaces[*].remote !== undefined`）。
+   *
+   * 缺省（`undefined`）时行为与旧版完全一致；与 `liveWorkspacePaths` 刻意分开，
+   * 前者是「本机实测存在」，后者是「外部插件声明」，避免同名路径下污染本地死行判定。
+   */
+  trustedRemoteWorkspacePaths?: ReadonlySet<string>
 }
 
 /** 会话的归属判定结果（内部中间结构，不对外暴露）。 */
@@ -214,6 +222,16 @@ function assignSession(session: SessionRow, index: PathIndex, input: BuildProjec
     }
   }
 
+  // 规则 2c：受信任远程工作区（v1 契约 §4.1.3）。
+  //
+  // 远程路径在本机无法 stat，规则 2b 必然落空；用声明替代本机证据：
+  // 只要该工作区被声明为远程，且会话 cwd 与工作区 path 归一化后逐字节相等，
+  // 就按非 git 工作区平铺（D11 语义），与在线状态、本机 stat、是否 git 仓无关。
+  // 刻意不放宽为前缀匹配，与规则 2/2b 的「路径相等」语义保持一致。
+  if (workspace !== undefined && input.trustedRemoteWorkspacePaths?.has(cwd) === true) {
+    return { kind: 'flat', projectKey: `ws:${workspace.workspaceId}` }
+  }
+
   // 「路径还活着」只看路径本身是否真的存在。
   //
   // ⚠️ 这里**绝不能**再 `|| workspace !== undefined`：工作区「已注册」不等于「路径还活着」，
@@ -252,6 +270,7 @@ interface ProjectAccumulator {
   worktreeByPath: Map<string, WorktreeNode>
   history: SessionRow[]
   flatSessions: SessionRow[]
+  remote?: WorkspaceRemoteView
 }
 
 /**
@@ -388,6 +407,7 @@ export function buildProjects(input: BuildProjectsInput): { projects: ProjectNod
         worktreeByPath: new Map<string, WorktreeNode>(),
         history: [],
         flatSessions: [],
+        ...(workspace.remote === undefined ? {} : { remote: workspace.remote }),
       })
       continue
     }
@@ -450,6 +470,7 @@ export function buildProjects(input: BuildProjectsInput): { projects: ProjectNod
       worktrees: accumulator.worktrees,
       history: accumulator.history,
       flatSessions: accumulator.flatSessions,
+      ...(accumulator.remote === undefined ? {} : { remote: accumulator.remote }),
     })
   }
 

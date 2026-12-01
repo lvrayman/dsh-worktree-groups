@@ -74,6 +74,19 @@ import {
   workspacesSnapshotSignature,
 } from './live-merge.js'
 import { sessionRowPropsEqual, type RowDragState } from './row-memo.js'
+import {
+  REMOTE_FAILURE_THRESHOLD,
+  REMOTE_HOSTS_ROUTE,
+  REMOTE_POLL_INTERVAL_MS,
+  applyRemoteStatusOverlay,
+  hasRemoteProjects,
+  isRemoteStatus,
+  parseRemoteHostsResponse,
+  remoteStatusColor,
+  remoteStatusLabel,
+  remoteStatusMapsEqual,
+} from './remote-status.js'
+import type { WorkspaceRemoteStatus } from './types.js'
 
 /** primitives 无可用类型声明（esbuild external），按契约 §2.5 收窄。 */
 type Any = any
@@ -1060,9 +1073,77 @@ interface ContainerRowProps {
  * 不占布局。**行内的 `<button>` 必须 `draggable={false}` + `onDragStart` 阻止冒泡**，
  * 否则按住 `+` / `…` 拖动会触发整行拖拽，点按钮的手感立刻变差。
  */
-function ContainerRowView(props: ContainerRowProps): ReactNode {
+const REMOTE_STYLE_ID = 'dsh-worktree-groups-remote-style'
+
+/**
+ * 首次出现远程工作区时幂等注入呼吸动画样式（契约 §4.3.3 方案 A）。
+ * 只动 `opacity`（1 → 0.35 → 1），并在 `@media (prefers-reduced-motion: reduce)` 下静态关闭动画。
+ */
+function ensureRemoteAnimationStyle(): void {
+  if (typeof document === 'undefined') return
+  if (document.getElementById(REMOTE_STYLE_ID) !== null) return
+  const head = document.head
+  if (head === null || head === undefined) return
+  const style = document.createElement('style')
+  style.id = REMOTE_STYLE_ID
+  style.textContent = [
+    '@keyframes dsh-wtg-remote-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }',
+    '@media (prefers-reduced-motion: reduce) { .dsh-wtg-remote-dot-connecting { animation: none !important; opacity: 1 !important; } }',
+  ].join('\n')
+  head.appendChild(style)
+}
+
+function isReducedMotionPreferred(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches === true
+  } catch {
+    return false
+  }
+}
+
+/** 文件夹图标右下角 12×12 远程小地球角标（白色 1.5px 描边 + 浅底阴影，`aria-hidden="true"`）。 */
+function renderRemoteGlobeBadge(): ReactNode {
+  return jsx('span', {
+    key: 'remote-badge',
+    'data-remote-badge': 'true',
+    'aria-hidden': 'true',
+    style: {
+      position: 'absolute',
+      right: -2,
+      bottom: -2,
+      width: 12,
+      height: 12,
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      pointerEvents: 'none',
+      filter: 'drop-shadow(0 0 1px rgba(0,0,0,.45))',
+    },
+    children: jsx('svg', {
+      width: 12,
+      height: 12,
+      viewBox: '0 0 12 12',
+      fill: 'none',
+      'aria-hidden': 'true',
+      children: jsxs('g', {
+        stroke: '#fff',
+        strokeWidth: 1.5,
+        style: { paintOrder: 'stroke' },
+        children: [
+          jsx('circle', { key: 'outer', cx: 6, cy: 6, r: 4.5, fill: 'currentColor' }),
+          jsx('ellipse', { key: 'meridian', cx: 6, cy: 6, rx: 2.1, ry: 4.5, fill: 'none', stroke: '#fff', strokeWidth: 0.9 }),
+          jsx('line', { key: 'equator', x1: 1.6, y1: 6, x2: 10.4, y2: 6, stroke: '#fff', strokeWidth: 0.9 }),
+        ],
+      }),
+    }),
+  })
+}
+
+export function ContainerRowView(props: ContainerRowProps): ReactNode {
   const row = props.row
   const isGroup = row.kind === 'project'
+  const remote = row.kind === 'project' ? row.remote : undefined
   // ⚠️ 图标一律经 `icon()`（见其注释：宿主 0.2.1 改了图标导出命名，直接取会崩）。
   const chevron = row.expanded ? icon('chevronDown') : icon('chevronRight')
   const lead = row.kind === 'history'
@@ -1082,6 +1163,7 @@ function ContainerRowView(props: ContainerRowProps): ReactNode {
       ...(runningHighlight ? { title: props.t('a11y.runningTask') } : {}),
       style: {
         display: 'inline-flex', alignItems: 'center', flex: 'none', lineHeight: 0,
+        ...(remote !== undefined ? { position: 'relative' as const } : {}),
         ...dimText(12),
         // 高亮色必须写在 `...dimText(12)` **之后**（dimText 带 label-tertiary 的 color）。
         // ⚠️ 不能给 `icon(...)` 传 style/color：宿主图标组件只解构 size/className/strokeWidth，
@@ -1093,7 +1175,7 @@ function ContainerRowView(props: ContainerRowProps): ReactNode {
             }
           : {}),
       },
-      children: lead,
+      children: remote !== undefined ? [lead, renderRemoteGlobeBadge()] : lead,
     }),
     jsx('span', {
       key: 'chevron',
@@ -1105,7 +1187,7 @@ function ContainerRowView(props: ContainerRowProps): ReactNode {
       title: row.kind === 'worktree' ? row.path : row.label,
       style: {
         flex: 'none',
-        maxWidth: '62%',
+        maxWidth: remote !== undefined ? '55%' : '62%',
         overflow: 'hidden',
         textOverflow: 'ellipsis',
         whiteSpace: 'nowrap',
@@ -1115,6 +1197,25 @@ function ContainerRowView(props: ContainerRowProps): ReactNode {
       children: row.label,
     }),
   ]
+
+  if (remote !== undefined) {
+    children.push(jsx('span', {
+      key: 'host',
+      title: remote.hostLabel,
+      style: {
+        flex: 'none',
+        fontSize: 11,
+        lineHeight: '16px',
+        marginLeft: 6,
+        maxWidth: '30%',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+        color: 'var(--dsw-alias-label-tertiary, var(--dsw-alias-label-dimmed))',
+      },
+      children: remote.hostLabel,
+    }))
+  }
 
   if (row.kind === 'worktree' && row.sublabel !== undefined) {
     children.push(jsx('span', {
@@ -1131,6 +1232,32 @@ function ContainerRowView(props: ContainerRowProps): ReactNode {
     }))
   } else {
     children.push(jsx('span', { key: 'spacer', style: { flex: 1, minWidth: 0 } }))
+  }
+
+  if (remote !== undefined) {
+    const status: WorkspaceRemoteStatus = isRemoteStatus(remote.status) ? remote.status : 'unknown'
+    const statusLabel = remoteStatusLabel(status, remote.hostLabel, props.t)
+    const isConnecting = status === 'connecting'
+    const reducedMotion = isConnecting ? isReducedMotionPreferred() : false
+    children.push(jsx('span', {
+      key: 'remote-dot',
+      role: 'img',
+      title: statusLabel,
+      'aria-label': statusLabel,
+      'data-remote-status': status,
+      ...(isConnecting ? { className: 'dsh-wtg-remote-dot-connecting' } : {}),
+      style: {
+        width: 8,
+        height: 8,
+        borderRadius: '50%',
+        flex: 'none',
+        marginLeft: 4,
+        backgroundColor: remoteStatusColor(status),
+        ...(isConnecting && !reducedMotion
+          ? { animation: 'dsh-wtg-remote-pulse 2s ease-in-out infinite' }
+          : {}),
+      },
+    }))
   }
 
   // 主工作树标 `[主]`（D2）
@@ -2500,6 +2627,118 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   )
   const tree: TreeResponse | null = merged === null ? null : merged.tree
   const pendingLiveSignature = merged === null ? '' : merged.pendingIds.join(',')
+
+  // ── 远程工作区实时状态轮询（v1 契约 §4.2.4）───────────────────────────
+  // 仅当树里至少有一个 `project.remote !== undefined` 时才发 `GET /api/dsh-ssh-remote/hosts`；
+  // 否则零请求。5s 周期、单飞 AbortController、页面隐藏或失焦即停、连续失败 ≥3 次回退 unknown。
+  const remoteProjectsPresent = tree !== null && hasRemoteProjects(tree.projects)
+  const [remotePollState, setRemotePollState] = useState<{
+    byAlias: ReadonlyMap<string, WorkspaceRemoteStatus> | null
+    consecutiveFailures: number
+  }>({ byAlias: null, consecutiveFailures: 0 })
+
+  useEffect(() => {
+    if (!remoteProjectsPresent) return
+    ensureRemoteAnimationStyle()
+    let inflight: AbortController | null = null
+    let timer: ReturnType<typeof setInterval> | null = null
+    let focused = typeof document === 'undefined' || typeof document.hasFocus !== 'function' ? true : document.hasFocus()
+    let disposed = false
+
+    const isActive = (): boolean =>
+      !disposed &&
+      focused &&
+      (typeof document === 'undefined' || document.visibilityState === 'visible')
+
+    const pollOnce = (): void => {
+      if (!isActive() || inflight !== null) return
+      const controller = new AbortController()
+      inflight = controller
+      void fetch(REMOTE_HOSTS_ROUTE, { method: 'GET', signal: controller.signal })
+        .then(async (response) => {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          return (await response.json()) as unknown
+        })
+        .then((body) => {
+          if (disposed || controller.signal.aborted) return
+          const nextMap = parseRemoteHostsResponse(body)
+          setRemotePollState((prev) =>
+            prev.consecutiveFailures === 0 && remoteStatusMapsEqual(prev.byAlias, nextMap)
+              ? prev
+              : { byAlias: nextMap, consecutiveFailures: 0 },
+          )
+        })
+        .catch(() => {
+          if (disposed || controller.signal.aborted) return
+          setRemotePollState((prev) => {
+            const nextFailures = Math.min(prev.consecutiveFailures + 1, REMOTE_FAILURE_THRESHOLD)
+            return nextFailures === prev.consecutiveFailures
+              ? prev
+              : { byAlias: prev.byAlias, consecutiveFailures: nextFailures }
+          })
+        })
+        .finally(() => {
+          if (inflight === controller) inflight = null
+        })
+    }
+
+    const startTimer = (): void => {
+      if (timer !== null) return
+      timer = setInterval(pollOnce, REMOTE_POLL_INTERVAL_MS)
+    }
+
+    const stopTimer = (): void => {
+      if (timer === null) return
+      clearInterval(timer)
+      timer = null
+    }
+
+    const syncPolling = (): void => {
+      if (isActive()) {
+        pollOnce()
+        startTimer()
+      } else {
+        stopTimer()
+      }
+    }
+
+    const onVisibility = (): void => { syncPolling() }
+    const onFocus = (): void => {
+      focused = true
+      syncPolling()
+    }
+    const onBlur = (): void => {
+      focused = false
+      stopTimer()
+    }
+
+    syncPolling()
+    window.addEventListener('focus', onFocus)
+    window.addEventListener('blur', onBlur)
+    document.addEventListener('visibilitychange', onVisibility)
+
+    return () => {
+      disposed = true
+      stopTimer()
+      inflight?.abort()
+      inflight = null
+      window.removeEventListener('focus', onFocus)
+      window.removeEventListener('blur', onBlur)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [remoteProjectsPresent])
+
+  const projectsWithRemoteStatus = useMemo<ProjectNodeLike[]>(
+    () =>
+      tree === null
+        ? []
+        : (applyRemoteStatusOverlay(
+            tree.projects,
+            remotePollState.byAlias,
+            remotePollState.consecutiveFailures,
+          ) as ProjectNodeLike[]),
+    [tree, remotePollState],
+  )
   const [loadError, setLoadError] = useState<string | null>(null)
   const [busyText, setBusyText] = useState<string | null>(null)
   /** **D10**：非阻塞的「部分成功」提示（与 `loadError` 分开，因后者会替换整棵树）。 */
@@ -2862,7 +3101,7 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   }, [archivedMap, tree])
 
   const treeInput = useMemo<SidebarModelInput>(() => ({
-    projects: tree?.projects ?? [],
+    projects: projectsWithRemoteStatus,
     ungrouped: tree?.ungrouped ?? [],
     archivedSessionIds: liveArchivedSessionIds,
     collapsedKeys,
@@ -2876,7 +3115,7 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
     includeRecent: true,
     archivedProjectKeys,
     ...(currentSessionId === undefined ? {} : { currentSessionId }),
-  }), [tree, liveArchivedSessionIds, collapsedKeys, expandLevels, query, t, manualOrder, topZone, archivedProjectKeys, currentSessionId])
+  }), [projectsWithRemoteStatus, tree, liveArchivedSessionIds, collapsedKeys, expandLevels, query, t, manualOrder, topZone, archivedProjectKeys, currentSessionId])
 
   const view = useMemo<TreeView>(
     () => buildTreeView(tree, treeInput),

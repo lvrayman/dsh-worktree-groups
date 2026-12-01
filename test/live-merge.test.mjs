@@ -195,3 +195,51 @@ test('2026-11-24/AC4 mergeLiveSessions: 传入实时 liveArchivedSessionIds 时�
   assert.equal(merged.tree, tree)
   assert.deepEqual(merged.pendingIds, [])
 })
+
+test('2026-12-01/C11 live-merge › 远程工作区的乐观插入与 /tree（buildProjects）结论一致', async () => {
+  const { buildProjects } = await import('../lib/projects.js')
+  const remotePath = '/Users/admin/Documents/Project/ESIotKit'
+  const remote = {
+    providerId: 'dsh-ssh-remote',
+    hostId: 'ssh:mingjin',
+    hostLabel: 'Mingjin.mac',
+    status: 'connected',
+  }
+  const serverTree = {
+    projects: [
+      {
+        key: 'ws:ws-r1',
+        isGit: false,
+        title: 'ESIotKit',
+        worktrees: [],
+        history: [],
+        flatSessions: [],
+        remote,
+      },
+    ],
+    ungrouped: [],
+    archivedSessionIds: [],
+    workspaceByPath: { [remotePath]: 'ws-r1' },
+  }
+  const merged = mergeLiveSessions(
+    serverTree,
+    snapshot([{ id: 'session-r-new', cwd: remotePath, updatedAt: 500, running: true, blank: false }]),
+  )
+  const rebuilt = buildProjects({
+    workspaces: [{ workspaceId: 'ws-r1', path: remotePath, title: 'ESIotKit', createdAt: '', updatedAt: '', remote }],
+    repos: {},
+    repoByWorkspacePath: {},
+    ledger: { version: 1, projects: {}, sessions: {} },
+    sessions: [{ sessionId: 'session-r-new', cwd: remotePath, updatedAt: 500, lastActivityAt: 500, running: true, blank: false }],
+    archivedSessionIds: [],
+    liveWorkspacePaths: new Set(),
+    trustedRemoteWorkspacePaths: new Set([remotePath]),
+  })
+
+  assert.equal(merged.tree.projects[0].flatSessions.length, 1)
+  assert.equal(merged.tree.projects[0].flatSessions[0].sessionId, 'session-r-new')
+  assert.equal(rebuilt.projects[0].flatSessions.length, 1)
+  assert.equal(rebuilt.projects[0].flatSessions[0].sessionId, 'session-r-new')
+  assert.equal(rebuilt.ungrouped.length, 0)
+})
+

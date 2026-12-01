@@ -3044,5 +3044,232 @@ test('§11 AC2-perf：Tier 2 远程回退在大量历史会话与无会话 workt
   assert.equal(dirPickerCalls.length, callsAfterFirst, '★ Tier 2 扫描缓存命中时不应重复调用远端 directoryPicker/list')
 })
 
+/* ------------------------------------------------------------------ *
+ * 2026-12-01 远程工作区契约 v1（P0 D18 排除 + 容错 + P1 投影校验）
+ * ------------------------------------------------------------------ */
+
+test('2026-12-01/C6 routes › D18：带 remote 字段的工作区即使路径本机不存在也不注销', async () => {
+  const deleted = []
+  const remotePath = '/Users/admin/Documents/Project/ESIotKit'
+  const remote = {
+    providerId: 'dsh-ssh-remote',
+    hostId: 'ssh:mingjin',
+    hostLabel: 'Mingjin.mac',
+    status: 'connected',
+  }
+  const ctx = {
+    get: (name) => {
+      if (name !== 'workspaceRegistry') return undefined
+      return {
+        delete: async (id) => {
+          deleted.push(id)
+          return true
+        },
+      }
+    },
+  }
+  const swept = await sweepDeadWorkspaces(ctx, {
+    workspaces: [{ workspaceId: 'ws-r1', path: remotePath, title: 'ESIotKit', createdAt: '', updatedAt: '', remote }],
+    repos: {},
+    repoByWorkspacePath: {},
+    ledger: { version: 1, projects: {}, sessions: {} },
+    sessions: [],
+    archivedSessionIds: [],
+    workspaceByPath: { [remotePath]: 'ws-r1' },
+    knownWorktreePaths: new Set(),
+    knownRepoPaths: new Set(),
+    mainPathByKnownPath: new Map(),
+    liveWorkspacePaths: new Set(),
+    nonMainWorkspacePaths: new Set([remotePath]),
+    trustedRemoteWorkspacePaths: new Set([remotePath]),
+  })
+
+  assert.deepEqual(swept.removed, [])
+  assert.deepEqual(swept.failed, [])
+  assert.deepEqual(deleted, [], 'registry.delete 不得被调用')
+})
+
+test('2026-12-01/C7 routes › D18：远程路径与本机同名路径（本机已删）并存时不注销远程记录', async () => {
+  const deleted = []
+  const samePath = '/Users/anker/Documents/Project/SameName-wt'
+  const ctx = {
+    get: (name) => {
+      if (name !== 'workspaceRegistry') return undefined
+      return {
+        delete: async (id) => {
+          deleted.push(id)
+          return true
+        },
+      }
+    },
+  }
+  // 即使实体上 remote 被剥掉，只要 trustedRemoteWorkspacePaths 命中也必须跳过（双重判据）
+  const swept = await sweepDeadWorkspaces(ctx, {
+    workspaces: [{ workspaceId: 'ws-r-same', path: samePath, title: 'SameName', createdAt: '', updatedAt: '' }],
+    repos: {},
+    repoByWorkspacePath: {},
+    ledger: { version: 1, projects: {}, sessions: {} },
+    sessions: [],
+    archivedSessionIds: [],
+    workspaceByPath: { [samePath]: 'ws-r-same' },
+    knownWorktreePaths: new Set([samePath]),
+    knownRepoPaths: new Set([samePath]),
+    mainPathByKnownPath: new Map(),
+    liveWorkspacePaths: new Set(),
+    nonMainWorkspacePaths: new Set([samePath]),
+    trustedRemoteWorkspacePaths: new Set([samePath]),
+  })
+
+  assert.deepEqual(swept.removed, [])
+  assert.deepEqual(deleted, [], '同名路径在 nonMainWorkspacePaths 且不在 liveWorkspacePaths 时也不得注销远程记录')
+})
+
+test('2026-12-01/C8 routes › collectSnapshot & buildTreePayload：远程路径本机不存在时树仍产出且 flatSessions 不为空', async () => {
+  const tmpHome = await mkdtemp(join(tmpdir(), 'dsh-wtg-remote-c8-'))
+  try {
+    const ledger = createFileLedger(tmpHome)
+    const remotePath = '/nonexistent-remote-host-root-20261201/admin/ESIotKit'
+    const remote = {
+      providerId: 'dsh-ssh-remote',
+      hostId: 'ssh:mingjin',
+      hostLabel: 'Mingjin.mac',
+      status: 'connected',
+      updatedAt: 1733000000000,
+    }
+    const ctx = {
+      get: (name) => {
+        if (name === 'workspaceRegistry') {
+          return {
+            list: () => [
+              { id: 'ws-remote-c8', path: remotePath, title: 'ESIotKit', createdAt: '1', updatedAt: '2', remote },
+            ],
+            archivedSessionIds: [],
+            delete: async () => {
+              throw new Error('不应注销远程工作区')
+            },
+          }
+        }
+        if (name === 'sessionPersistence') {
+          return {
+            list: async () => [
+              { header: { id: 'session-r-1', cwd: remotePath, createdAt: 1000 } },
+              { header: { id: 'session-r-2', cwd: remotePath, createdAt: 2000 } },
+            ],
+          }
+        }
+        return undefined
+      },
+    }
+
+    const payload = await buildTreePayload(ctx, { ledger, forceLocal: true })
+    assert.equal(payload.ok, true)
+    assert.equal(payload.projects.length, 1)
+    assert.equal(payload.projects[0].key, 'ws:ws-remote-c8')
+    assert.equal(payload.projects[0].isGit, false)
+    assert.deepEqual(payload.projects[0].remote, remote)
+    assert.equal(payload.projects[0].flatSessions.length, 2)
+    assert.equal(payload.ungrouped.length, 0)
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('2026-12-01/C9 routes › toWorkspaceRow：remote 形状非法时整字段被丢弃且不抛', () => {
+  const ctx = {
+    get: (name) => {
+      if (name !== 'workspaceRegistry') return undefined
+      return {
+        list: () => [
+          {
+            id: 'ws-valid',
+            path: '/remote/ok',
+            title: 'OK',
+            createdAt: '1',
+            updatedAt: '2',
+            remote: {
+              providerId: 'dsh-ssh-remote',
+              hostId: 'ssh:box',
+              hostLabel: 'Box',
+              status: 'connecting',
+              updatedAt: 12345,
+            },
+          },
+          {
+            id: 'ws-missing-label',
+            path: '/remote/bad1',
+            title: 'Bad1',
+            remote: { providerId: 'dsh-ssh-remote', hostId: 'ssh:box', status: 'connected' },
+          },
+          {
+            id: 'ws-bad-status',
+            path: '/remote/bad2',
+            title: 'Bad2',
+            remote: { providerId: 'dsh-ssh-remote', hostId: 'ssh:box', hostLabel: 'Box', status: 'weird' },
+          },
+          {
+            id: 'ws-non-object',
+            path: '/remote/bad3',
+            title: 'Bad3',
+            remote: 'x',
+          },
+          {
+            id: 'ws-nan-updatedAt',
+            path: '/remote/nan',
+            title: 'NaN',
+            remote: {
+              providerId: 'dsh-ssh-remote',
+              hostId: 'ssh:box',
+              hostLabel: 'Box',
+              status: 'unknown',
+              updatedAt: Number.NaN,
+            },
+          },
+        ],
+      }
+    },
+  }
+
+  const { workspaces } = loadWorkspaces(ctx)
+  assert.equal(workspaces.length, 5)
+  const byId = new Map(workspaces.map((w) => [w.workspaceId, w]))
+
+  assert.deepEqual(byId.get('ws-valid').remote, {
+    providerId: 'dsh-ssh-remote',
+    hostId: 'ssh:box',
+    hostLabel: 'Box',
+    status: 'connecting',
+    updatedAt: 12345,
+  })
+  for (const badId of ['ws-missing-label', 'ws-bad-status', 'ws-non-object']) {
+    assert.equal('remote' in byId.get(badId), false, `${badId} 形状非法时不得产生 remote 键`)
+  }
+  assert.deepEqual(byId.get('ws-nan-updatedAt').remote, {
+    providerId: 'dsh-ssh-remote',
+    hostId: 'ssh:box',
+    hostLabel: 'Box',
+    status: 'unknown',
+  })
+  assert.equal('updatedAt' in byId.get('ws-nan-updatedAt').remote, false, '非有限数字 updatedAt 应省略键')
+})
+
+test('2026-12-01/C10 routes › 载荷签名稳定：本地工作区行的键集合与 0.1.6 完全一致', () => {
+  const ctx = {
+    get: (name) => {
+      if (name !== 'workspaceRegistry') return undefined
+      return {
+        list: () => [{ id: 'ws-local', path: '/tmp/local', title: 'Local', createdAt: '1', updatedAt: '2' }],
+      }
+    },
+  }
+  const { workspaces } = loadWorkspaces(ctx)
+  assert.equal(workspaces.length, 1)
+  assert.deepEqual(
+    Object.keys(workspaces[0]),
+    ['workspaceId', 'path', 'title', 'createdAt', 'updatedAt'],
+    '本地工作区行键集合必须与 0.1.6 完全一致（不得多出 remote: undefined）',
+  )
+})
+
+
 
 
