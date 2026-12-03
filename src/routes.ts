@@ -33,12 +33,19 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { listRepoBranches, normalizePath, runGit, scanRepo } from './git.js'
 import { attachLastActivityTimes, registerSessionActivityObserver, sessionActivityVersion } from './activity.js'
 import { createFileLedger } from './ledger.js'
-import { buildProjects, collectUngrouped } from './projects.js'
+import { buildProjects, collectUngrouped, routeKeyOf, sideOfRepoKey, sideOfWorkspace } from './projects.js'
+import {
+  clearRemoteRepoFactsCache,
+  detectRemoteRepoCapabilities,
+  getRemoteRepoFactsService,
+  loadRemoteRepoFacts,
+} from './remote-repo-facts.js'
 
 import type { LedgerArchivedProject, LedgerData, LedgerStore } from './ledger.js'
 import type {
   ArchivedProjectRow,
   ProjectNode,
+  RemoteRepoCapabilities,
   RepoInfo,
   SessionRow,
   WorkspaceRemoteStatus,
@@ -881,6 +888,12 @@ export interface TreeSnapshot {
    * 与 `liveWorkspacePaths` 刻意分开：前者是本机实测存在，后者是外部插件声明。
    */
   trustedRemoteWorkspacePaths: Set<string>
+  /** 全部已知远端路径集合（工作区路径、livePaths、远端仓 commonDir/mainPath/worktrees），供路由守卫使用。 */
+  remotePaths?: Set<string>
+  /** 远端仓键（`${hostId}|${commonDir}`）→ 远端视图（供 `buildProjects` 透传到 git 项目节点）。 */
+  remoteRepoByKey?: Record<string, WorkspaceRemoteView>
+  /** 远端路径 → `{ hostId, repoPath }`（供 Phase 2 写操作路由委托）。 */
+  remoteTargetByPath?: Map<string, { hostId: string; repoPath: string }>
 }
 
 /** {@link collectSnapshot} 的可注入依赖（测试用；生产走默认实现）。 */
@@ -2063,32 +2076,108 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
   // （后者用于「项目还在、但它的工作区已被注销」的场景，保证 history 桶仍有归属）。
   // 受信任远程工作区跳过本机 git 扫描，避免无效探测或在同名路径下误命中本机 git 仓。
   const candidateSet = new Set<string>()
+  const remoteWorkspaces: WorkspaceRow[] = []
   for (const workspace of workspaces) {
-    if (workspace.remote !== undefined) continue
+    if (workspace.remote !== undefined) {
+      remoteWorkspaces.push(workspace)
+      continue
+    }
     candidateSet.add(normalizePath(workspace.path))
   }
-  for (const project of Object.values(ledgerData.projects)) {
+  for (const [projectKey, project] of Object.entries(ledgerData.projects)) {
+    if (sideOfRepoKey(projectKey) !== 'local') continue
     const mainPath = nonEmptyString(project?.mainPath)
     if (mainPath !== undefined) candidateSet.add(normalizePath(mainPath))
   }
 
-  const { repos, pathToCommonDir } = await scanRepos([...candidateSet], now, signal)
+  // 与本地扫描并行获取远端 git 仓事实（绝不串行叠加 SSH 延迟）。
+  const [localScan, remoteFacts] = await Promise.all([
+    scanRepos([...candidateSet], now, signal),
+    loadRemoteRepoFacts(ctx, remoteWorkspaces, now, signal),
+  ])
+
+  const repos = new Map(localScan.repos)
+  const pathToCommonDir = new Map(localScan.pathToCommonDir)
+  const remotePaths = new Set<string>()
+  const remoteRepoByKey: Record<string, WorkspaceRemoteView> = {}
+  const remoteTargetByPath = new Map<string, { hostId: string; repoPath: string }>()
+
+  const remoteViewByHost = new Map<string, WorkspaceRemoteView>()
+  for (const ws of remoteWorkspaces) {
+    const p = normalizePath(ws.path)
+    remotePaths.add(p)
+    if (ws.remote !== undefined) {
+      if (!remoteViewByHost.has(ws.remote.hostId)) remoteViewByHost.set(ws.remote.hostId, ws.remote)
+      if (!remoteTargetByPath.has(p)) remoteTargetByPath.set(p, { hostId: ws.remote.hostId, repoPath: p })
+    }
+  }
+
+  for (const host of remoteFacts?.hosts ?? []) {
+    if (host.state !== 'ok') continue
+    const remoteView = remoteViewByHost.get(host.hostId)
+    for (const livePath of host.livePaths) {
+      const p = normalizePath(livePath)
+      remotePaths.add(p)
+      if (!remoteTargetByPath.has(p)) remoteTargetByPath.set(p, { hostId: host.hostId, repoPath: p })
+    }
+    for (const repo of host.repos) {
+      const realCommonDir = normalizePath(repo.commonDir)
+      const mainPath = normalizePath(repo.mainPath)
+      const repoKey = `${host.hostId}|${realCommonDir}`
+      const worktrees: WorktreeEntry[] = repo.worktrees.map((entry) => ({
+        ...entry,
+        path: normalizePath(entry.path),
+      }))
+      repos.set(repoKey, { commonDir: realCommonDir, mainPath, worktrees })
+      remotePaths.add(realCommonDir)
+      remotePaths.add(mainPath)
+      remoteTargetByPath.set(realCommonDir, { hostId: host.hostId, repoPath: mainPath })
+      remoteTargetByPath.set(mainPath, { hostId: host.hostId, repoPath: mainPath })
+      for (const entry of worktrees) {
+        pathToCommonDir.set(routeKeyOf(host.hostId, entry.path), repoKey)
+        remotePaths.add(entry.path)
+        remoteTargetByPath.set(entry.path, { hostId: host.hostId, repoPath: mainPath })
+      }
+      if (remoteView !== undefined) remoteRepoByKey[repoKey] = remoteView
+    }
+  }
 
   const repoByWorkspacePath: Record<string, string> = {}
   const workspaceByPath: Record<string, string> = {}
+  // 先登记本地工作区到 workspaceByPath，避免同路径远端工作区覆盖本地 workspaceId。
+  for (const workspace of workspaces) {
+    if (workspace.remote !== undefined) continue
+    const path = normalizePath(workspace.path)
+    if (workspaceByPath[path] === undefined) workspaceByPath[path] = workspace.workspaceId
+  }
   for (const workspace of workspaces) {
     const path = normalizePath(workspace.path)
-    // 同路径多个工作区时保留先出现的（与 tree-model 的「顺序即宿主持久顺序」一致）。
     if (workspaceByPath[path] === undefined) workspaceByPath[path] = workspace.workspaceId
-    // 受信任远程工作区 v1 恒按非 git `ws:` 项目平铺，不关联本机 git 仓。
-    if (workspace.remote !== undefined) continue
+    if (workspace.remote !== undefined) {
+      const side = sideOfWorkspace(workspace)
+      const rKey = routeKeyOf(side, path)
+      const direct = pathToCommonDir.get(rKey)
+      if (direct !== undefined) {
+        repoByWorkspacePath[rKey] = direct
+        continue
+      }
+      for (const [repoKey, repo] of repos) {
+        if (sideOfRepoKey(repoKey) !== side) continue
+        if (normalizePath(repo.mainPath) === path || repo.worktrees.some((e) => normalizePath(e.path) === path)) {
+          repoByWorkspacePath[rKey] = repoKey
+          break
+        }
+      }
+      continue
+    }
     const direct = pathToCommonDir.get(path)
     if (direct !== undefined) {
       repoByWorkspacePath[path] = direct
       continue
     }
-    // 兜底：工作区落在某个已扫描仓的 worktree 里（或在主树路径上）。
+    // 兜底：工作区落在某个已扫描本地仓的 worktree 里（或在主树路径上）。
     for (const [commonDir, repo] of repos) {
+      if (sideOfRepoKey(commonDir) !== 'local') continue
       if (normalizePath(repo.mainPath) === path) {
         repoByWorkspacePath[path] = commonDir
         break
@@ -2112,20 +2201,24 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
     if (!mainPathByKnownPath.has(path)) mainPathByKnownPath.set(path, mainPath)
   }
 
+  // 本机可执行白名单只纳入本地仓与本地工作区；远端路径绝不混入（v3 契约 §4.2.7）。
   for (const [commonDir, repo] of repos) {
+    if (sideOfRepoKey(commonDir) !== 'local') continue
     const mainPath = normalizePath(repo.mainPath)
-    knownRepoPaths.add(normalizePath(commonDir))
+    const realCommonDir = normalizePath(repo.commonDir)
+    knownRepoPaths.add(realCommonDir)
     knownRepoPaths.add(mainPath)
-    mainPathByKnownPath.set(normalizePath(commonDir), mainPath)
+    mainPathByKnownPath.set(realCommonDir, mainPath)
     mainPathByKnownPath.set(mainPath, mainPath)
     for (const entry of repo.worktrees) remember(normalizePath(entry.path), mainPath, false)
     // git 扫描的**入口路径**也要能反查到主树：macOS 的 /var → /private/var 符号链接
     // 会让入口拼法与 `worktree list` 的拼法不同，二者都必须可用。
     for (const [entryPath, common] of pathToCommonDir) {
-      if (common === commonDir) remember(entryPath, mainPath, false)
+      if (common === commonDir && !entryPath.includes('|')) remember(entryPath, mainPath, false)
     }
   }
-  for (const project of Object.values(ledgerData.projects)) {
+  for (const [projectKey, project] of Object.entries(ledgerData.projects)) {
+    if (sideOfRepoKey(projectKey) !== 'local') continue
     const rawMainPath = nonEmptyString(project?.mainPath)
     if (rawMainPath === undefined) continue
     const mainPath = normalizePath(rawMainPath)
@@ -2136,6 +2229,7 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
     }
   }
   for (const workspace of workspaces) {
+    if (workspace.remote !== undefined) continue
     const path = normalizePath(workspace.path)
     if (!knownWorktreePaths.has(path) && !knownRepoPaths.has(path)) {
       knownWorktreePaths.add(path)
@@ -2147,18 +2241,19 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
     if (!mainPathByKnownPath.has(path)) mainPathByKnownPath.set(path, mainPath)
   }
 
-  // 工作区路径的磁盘存在性：**用 fs.stat 实测**，不靠推断。
-  // 这是 D18 清扫与规则 2b 共同依赖的事实（扫描结果里只有 worktree 根，子目录工作区不在其中）。
+  // 工作区路径的磁盘存在性：**用 fs.stat 实测**，不靠推断（只测本地工作区）。
   const liveWorkspacePaths = new Set<string>()
   const nonMainWorkspacePaths = new Set<string>()
-  // 正面证据（1）：git 扫描里的**非主** worktree 路径。
-  for (const repo of repos.values()) {
+  // 正面证据（1）：本地 git 扫描里的**非主** worktree 路径（远端 worktree 绝不进入，v3 §4.2.6）。
+  for (const [repoKey, repo] of repos) {
+    if (sideOfRepoKey(repoKey) !== 'local') continue
     for (const entry of repo.worktrees) {
       if (!entry.isMain) nonMainWorkspacePaths.add(normalizePath(entry.path))
     }
   }
-  // 正面证据（2）：台账记过的 worktree 路径，且不等于该项目记录的 mainPath。
-  for (const project of Object.values(ledgerData.projects)) {
+  // 正面证据（2）：本地台账记过的 worktree 路径，且不等于该项目记录的 mainPath。
+  for (const [projectKey, project] of Object.entries(ledgerData.projects)) {
+    if (sideOfRepoKey(projectKey) !== 'local') continue
     const rawMain = nonEmptyString(project?.mainPath)
     const mainPath = rawMain === undefined ? undefined : normalizePath(rawMain)
     for (const worktreePath of Object.keys(project?.worktrees ?? {})) {
@@ -2167,18 +2262,19 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
       nonMainWorkspacePaths.add(path)
     }
   }
-  // PERF：并行 stat（旧实现逐个 await）。
-  const workspacePaths = [...new Set(workspaces.map((workspace) => normalizePath(workspace.path)))]
-  const alive = await Promise.all(workspacePaths.map((path) => pathExists(path)))
-  workspacePaths.forEach((path, index) => {
+  // PERF：并行 stat（仅本地工作区）。
+  const localWorkspacePaths = [
+    ...new Set(workspaces.filter((w) => w.remote === undefined).map((w) => normalizePath(w.path))),
+  ]
+  const alive = await Promise.all(localWorkspacePaths.map((path) => pathExists(path)))
+  localWorkspacePaths.forEach((path, index) => {
     if (alive[index] === true) liveWorkspacePaths.add(path)
   })
 
   // 受信任远程工作区：**没有本机证据**也算活着 —— 依据是工作区自身的声明。
   // 与 liveWorkspacePaths 刻意分开：后者是「本机实测事实」，前者是「外部声明」。
   const trustedRemoteWorkspacePaths = new Set<string>()
-  for (const workspace of workspaces) {
-    if (workspace.remote === undefined) continue
+  for (const workspace of remoteWorkspaces) {
     trustedRemoteWorkspacePaths.add(normalizePath(workspace.path))
   }
 
@@ -2196,6 +2292,9 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
     liveWorkspacePaths,
     nonMainWorkspacePaths,
     trustedRemoteWorkspacePaths,
+    remotePaths,
+    remoteRepoByKey,
+    remoteTargetByPath,
   }
 }
 
@@ -2250,6 +2349,8 @@ export interface TreePayload {
   archivedSessionIds: string[]
   workspaceByPath: Record<string, string>
   archivedProjects: ArchivedProjectRow[]
+  /** 可选：仅当存在远程项目且 `remoteRepoFacts` 提供 Phase 2 写能力时附带；否则省略键以保持 0.1.7 逐字节兼容。 */
+  remoteCapabilities?: RemoteRepoCapabilities
 }
 
 /**
@@ -2325,6 +2426,7 @@ export async function buildTreePayload(
     archivedSessionIds: snapshot.archivedSessionIds,
     liveWorkspacePaths: snapshot.liveWorkspacePaths,
     trustedRemoteWorkspacePaths: snapshot.trustedRemoteWorkspacePaths,
+    ...(snapshot.remoteRepoByKey === undefined ? {} : { remoteByRepoKey: snapshot.remoteRepoByKey }),
   }
 
   const built = precomputed ?? buildProjects(input)
@@ -2379,6 +2481,11 @@ export async function buildTreePayload(
 
   archivedRows.sort((a, b) => (b.archivedAt !== a.archivedAt ? b.archivedAt - a.archivedAt : a.key.localeCompare(b.key)))
 
+  const hasRemoteProjects = activeProjects.some((p) => p.remote !== undefined)
+  const remoteCapabilities = hasRemoteProjects
+    ? detectRemoteRepoCapabilities(getRemoteRepoFactsService(ctx))
+    : undefined
+
   return {
     ok: true,
     projects: activeProjects,
@@ -2386,6 +2493,7 @@ export async function buildTreePayload(
     archivedSessionIds: snapshot.archivedSessionIds,
     workspaceByPath: snapshot.workspaceByPath,
     archivedProjects: archivedRows,
+    ...(remoteCapabilities === undefined ? {} : { remoteCapabilities }),
   }
 }
 
@@ -2582,14 +2690,22 @@ async function updateLedger(
       ...(current.archivedProjects === undefined
         ? {}
         : { archivedProjects: { ...current.archivedProjects } }),
+      ...(current.remoteProjects === undefined
+        ? {}
+        : { remoteProjects: { ...current.remoteProjects } }),
     }
 
     for (const [commonDir, repo] of Object.entries(snapshot.repos)) {
-      const existing = next.projects[commonDir]
+      const isRemoteRepo = sideOfRepoKey(commonDir) !== 'local'
+      const targetBucket = isRemoteRepo
+        ? (next.remoteProjects ??= {})
+        : next.projects
+      const existing = targetBucket[commonDir]
       const worktrees: Record<
         string,
         { branch?: string; firstSeenAt: number; lastSeenAt: number; goneAt?: number }
       > = { ...(existing?.worktrees ?? {}) }
+      let repoChanged = false
 
       for (const entry of repo.worktrees) {
         const path = normalizePath(entry.path)
@@ -2602,6 +2718,7 @@ async function updateLedger(
             ...(entry.exists ? {} : { goneAt: now }),
           }
           changed = true
+          repoChanged = true
           continue
         }
         // PERF2：`lastSeenAt` 节流到 {@link LEDGER_LAST_SEEN_REFRESH_MS} —— 旧实现每个请求都刷成
@@ -2619,22 +2736,25 @@ async function updateLedger(
         ) {
           worktrees[path] = patched
           changed = true
+          repoChanged = true
         }
       }
 
       const mainPath = normalizePath(repo.mainPath)
       if (existing === undefined || existing.mainPath !== mainPath) {
-        next.projects[commonDir] = { mainPath, worktrees }
+        targetBucket[commonDir] = { mainPath, worktrees }
         changed = true
-      } else if (changed) {
-        next.projects[commonDir] = { mainPath, worktrees }
+      } else if (repoChanged) {
+        targetBucket[commonDir] = { mainPath, worktrees }
       }
     }
 
-    // 会话归属：只登记**本次确实归到某个存在的 worktree** 的会话。
+    // 会话归属：只登记**本次确实归到某个存在的本地 worktree** 的会话。
+    // 远端会话（v3 契约 §4.2.5）Phase 1 不写入 `ledger.sessions`；
     // history 桶 / 未分组的会话保留台账原值 —— 否则会把历史归属覆盖掉。
     for (const project of projects) {
       if (!project.isGit) continue
+      if (project.remote !== undefined || sideOfRepoKey(project.key) !== 'local') continue
       for (const node of project.worktrees) {
         if (!node.exists) continue
         for (const session of node.sessions) {
@@ -3170,38 +3290,117 @@ export function registerRoutes(ctx: Context): void {
 
   register(ROUTE_PATHS.workspaceOpen, 'workspace-open', async (req, res) => {
     const body = await readBody(req)
-    const path = bodyString(body, 'path')
-    if (path === undefined) return json(res, 400, { ok: false, message: '缺少 path' })
-    const remoteState = readRemoteClientState(ctx)
-    if (remoteState.isRemote) {
-      const tier1 = await tryCallRemotePluginRoute(ctx, 'workspace-open', body)
-      if (tier1.supported) {
-        return json(res, tier1.status, tier1.payload)
-      }
-      const tier2 = await openRemoteGatewayWorkspace(ctx, path)
-      try {
-        await unarchiveWorkspaceProject(ctx, { path })
-      } catch {
-        // 自动解除归档失败不阻塞打开工作区
-      }
-      return json(res, tier2.status, tier2.payload)
+    await handleWorkspaceOpen(ctx, res, body)
+  })
+}
+
+const REMOTE_PATH_UNSUPPORTED_CODE = 'REMOTE_PATH_UNSUPPORTED'
+
+/**
+ * 判断请求路径是否指向远端工作区/远端 git 仓（v3 契约 §4.2.7）。
+ *
+ * 仅当路径不在本机可执行白名单（`knownWorktreePaths ∪ knownRepoPaths`）中，
+ * 且命中 `snapshot.remotePaths` 或任一远程工作区路径前缀时返回 `isRemote: true`。
+ */
+function resolveRemoteRouteTarget(
+  snapshot: TreeSnapshot,
+  rawPath: unknown,
+): { isRemote: false } | { isRemote: true; path: string; hostId?: string; repoPath?: string } {
+  if (typeof rawPath !== 'string' || rawPath.trim() === '') return { isRemote: false }
+  const path = normalizePath(rawPath)
+  if (snapshot.knownWorktreePaths.has(path) || snapshot.knownRepoPaths.has(path)) {
+    return { isRemote: false }
+  }
+  const direct = snapshot.remoteTargetByPath?.get(path)
+  if (direct !== undefined) {
+    return { isRemote: true, path, hostId: direct.hostId, repoPath: direct.repoPath }
+  }
+  if (snapshot.remotePaths?.has(path) === true) {
+    return { isRemote: true, path }
+  }
+  for (const ws of snapshot.workspaces) {
+    if (ws.remote === undefined) continue
+    const wsPath = normalizePath(ws.path)
+    if (path === wsPath || path.startsWith(`${wsPath}/`)) {
+      return { isRemote: true, path, hostId: ws.remote.hostId, repoPath: wsPath }
     }
-    const registry = getService<HostWorkspaceRegistry>(ctx, 'workspaceRegistry')
-    if (typeof registry?.create !== 'function') {
-      return json(res, 400, { ok: false, message: '宿主未提供 workspaceRegistry，无法注册工作区' })
+  }
+  return { isRemote: false }
+}
+
+/** `POST /workspace-open` 的处理器（导出以便直接单测入参校验与远端路径守卫/委托）。 */
+export async function handleWorkspaceOpen(
+  ctx: Context,
+  res: ServerResponse,
+  body: Record<string, unknown>,
+  options: SnapshotOptions = {},
+): Promise<void> {
+  const path = bodyString(body, 'path')
+  if (path === undefined) return json(res, 400, { ok: false, message: '缺少 path' })
+  const remoteState = options.forceLocal === true ? { isRemote: false } : readRemoteClientState(ctx)
+  if (remoteState.isRemote) {
+    const tier1 = await tryCallRemotePluginRoute(ctx, 'workspace-open', body, options.signal)
+    if (tier1.supported) {
+      return json(res, tier1.status, tier1.payload)
     }
-    const created = await registry.create(normalizePath(path))
-    const workspaceId = nonEmptyString(created?.id)
-    if (workspaceId === undefined) {
-      return json(res, 400, { ok: false, message: '工作区注册未返回 id' })
-    }
+    const tier2 = await openRemoteGatewayWorkspace(ctx, path)
     try {
       await unarchiveWorkspaceProject(ctx, { path })
     } catch {
       // 自动解除归档失败不阻塞打开工作区
     }
-    json(res, 200, { ok: true, workspaceId })
-  })
+    return json(res, tier2.status, tier2.payload)
+  }
+
+  // v3 契约 §4.2.7 / §9：存在远程工作区时先校验目标路径是否属于远端。
+  const { workspaces } = loadWorkspaces(ctx)
+  if (workspaces.some((w) => w.remote !== undefined)) {
+    try {
+      const snapshot = await collectSnapshot(ctx, options)
+      const remoteTarget = resolveRemoteRouteTarget(snapshot, path)
+      if (remoteTarget.isRemote) {
+        const service = getRemoteRepoFactsService(ctx)
+        if (typeof service?.ensureWorkspace === 'function' && remoteTarget.hostId !== undefined) {
+          try {
+            const ensured = await service.ensureWorkspace({
+              hostId: remoteTarget.hostId,
+              path: remoteTarget.path,
+            })
+            const workspaceId = nonEmptyString(ensured?.workspaceId)
+            if (ensured?.ok === true && workspaceId !== undefined) {
+              return json(res, 200, { ok: true, workspaceId })
+            }
+            return json(res, 400, { ok: false, message: ensured?.message ?? '远端登记工作区失败' })
+          } catch (error) {
+            return json(res, 400, { ok: false, message: failMessage(error) })
+          }
+        }
+        return json(res, 400, {
+          ok: false,
+          code: REMOTE_PATH_UNSUPPORTED_CODE,
+          message: '远端路径不支持本机注册工作区，请在「SSH 远程主机」面板登记',
+        })
+      }
+    } catch {
+      // 快照失败不阻断本机打开
+    }
+  }
+
+  const registry = getService<HostWorkspaceRegistry>(ctx, 'workspaceRegistry')
+  if (typeof registry?.create !== 'function') {
+    return json(res, 400, { ok: false, message: '宿主未提供 workspaceRegistry，无法注册工作区' })
+  }
+  const created = await registry.create(normalizePath(path))
+  const workspaceId = nonEmptyString(created?.id)
+  if (workspaceId === undefined) {
+    return json(res, 400, { ok: false, message: '工作区注册未返回 id' })
+  }
+  try {
+    await unarchiveWorkspaceProject(ctx, { path })
+  } catch {
+    // 自动解除归档失败不阻塞打开工作区
+  }
+  json(res, 200, { ok: true, workspaceId })
 }
 
 /** `POST /worktree-branches` 的处理器：返回已知 git 仓的全量分支与 worktree 占用信息。 */
@@ -3230,6 +3429,27 @@ export async function handleWorktreeBranches(
     snapshot = await collectSnapshot(ctx, options)
   } catch (error) {
     return json(res, 400, { ok: false, message: failMessage(error) })
+  }
+
+  const remoteTarget = resolveRemoteRouteTarget(snapshot, repoPathRaw)
+  if (remoteTarget.isRemote) {
+    const service = getRemoteRepoFactsService(ctx)
+    if (typeof service?.branches === 'function') {
+      try {
+        const result = await service.branches(remoteTarget.repoPath ?? remoteTarget.path)
+        if (result?.ok === true) {
+          return json(res, 200, { ok: true, branches: Array.isArray(result.branches) ? result.branches : [] })
+        }
+        return json(res, 400, { ok: false, message: result?.message ?? '获取远程分支列表失败' })
+      } catch (error) {
+        return json(res, 400, { ok: false, message: failMessage(error) })
+      }
+    }
+    return json(res, 400, {
+      ok: false,
+      code: REMOTE_PATH_UNSUPPORTED_CODE,
+      message: '远程仓库当前仅支持只读展示，暂不支持查询分支列表',
+    })
   }
 
   const verdict = assertKnown(repoPathRaw, snapshot.knownRepoPaths, 'repoPath')
@@ -3282,6 +3502,51 @@ export async function handleWorktreeCreate(
     snapshot = await collectSnapshot(ctx, options)
   } catch (error) {
     return json(res, 400, { ok: false, message: failMessage(error) })
+  }
+
+  const remoteTarget = resolveRemoteRouteTarget(snapshot, repoPathRaw)
+  if (remoteTarget.isRemote) {
+    const service = getRemoteRepoFactsService(ctx)
+    if (typeof service?.createWorktree === 'function') {
+      try {
+        const created = await service.createWorktree({
+          repoPath: remoteTarget.repoPath ?? remoteTarget.path,
+          branch,
+          createBranch,
+          ...(baseRef === undefined ? {} : { baseRef }),
+          ...(targetPathRaw === undefined ? {} : { targetPath: targetPathRaw }),
+        })
+        const createdPath = nonEmptyString(created?.path)
+        if (created?.ok !== true || createdPath === undefined) {
+          return json(res, 400, { ok: false, message: created?.message ?? '远程创建 worktree 失败' })
+        }
+        clearRemoteRepoFactsCache()
+        let workspaceId: string | undefined
+        let workspaceWarning: string | undefined
+        if (typeof service.ensureWorkspace === 'function' && remoteTarget.hostId !== undefined) {
+          try {
+            const ensured = await service.ensureWorkspace({ hostId: remoteTarget.hostId, path: createdPath })
+            workspaceId = nonEmptyString(ensured?.workspaceId)
+            if (workspaceId === undefined) {
+              workspaceWarning = ensured?.message ?? '远程工作区登记未返回 id'
+            }
+          } catch (error) {
+            workspaceWarning = failMessage(error)
+          }
+        }
+        const payload: Record<string, unknown> = { ok: true, path: createdPath }
+        if (workspaceId !== undefined) payload.workspaceId = workspaceId
+        if (workspaceWarning !== undefined) payload.workspaceWarning = workspaceWarning
+        return json(res, 200, payload)
+      } catch (error) {
+        return json(res, 400, { ok: false, message: failMessage(error) })
+      }
+    }
+    return json(res, 400, {
+      ok: false,
+      code: REMOTE_PATH_UNSUPPORTED_CODE,
+      message: '远程仓库当前仅支持只读展示，暂不支持创建 worktree',
+    })
   }
 
   // 安全边界：repoPath 必须是「已注册工作区路径」或「已扫描出的 git 仓路径」的精确匹配。
@@ -3388,6 +3653,37 @@ export async function handleWorktreeRemove(
     snapshot = await collectSnapshot(ctx, options)
   } catch (error) {
     return json(res, 400, { ok: false, message: failMessage(error) })
+  }
+
+  // v3 契约 §4.2.7 / §9：远端路径绝不走本机 git 或本机 registry.delete（v2 C6）。
+  const remoteTarget = resolveRemoteRouteTarget(snapshot, body['path'])
+  if (remoteTarget.isRemote) {
+    const service = getRemoteRepoFactsService(ctx)
+    if (typeof service?.removeWorktree === 'function' && remoteTarget.repoPath !== undefined) {
+      try {
+        const result = await service.removeWorktree({
+          repoPath: remoteTarget.repoPath,
+          path: remoteTarget.path,
+          ...(force ? { force: true } : {}),
+        })
+        if (result?.ok === true) {
+          clearRemoteRepoFactsCache()
+          return json(res, 200, { ok: true })
+        }
+        return json(res, 400, {
+          ok: false,
+          ...(result?.needsForce === true ? { needsForce: true } : {}),
+          message: result?.message ?? '远程移除 worktree 失败',
+        })
+      } catch (error) {
+        return json(res, 400, { ok: false, message: failMessage(error) })
+      }
+    }
+    return json(res, 400, {
+      ok: false,
+      code: REMOTE_PATH_UNSUPPORTED_CODE,
+      message: '远程仓库当前仅支持只读展示，暂不支持移除 worktree',
+    })
   }
 
   // 安全边界：path 必须命中「已知 worktree 集合」= git 扫描结果 ∪ 台账 ∪ 工作区路径。
@@ -3507,6 +3803,26 @@ export async function handleReveal(
     snapshot = await collectSnapshot(ctx, options)
   } catch (error) {
     return json(res, 400, { ok: false, message: failMessage(error) })
+  }
+
+  // v3 契约 §4.2.7 / §9：远端路径绝不在本机文件管理器打开。
+  const remoteTarget = resolveRemoteRouteTarget(snapshot, body['path'])
+  if (remoteTarget.isRemote) {
+    const service = getRemoteRepoFactsService(ctx)
+    if (typeof service?.reveal === 'function') {
+      try {
+        const result = await service.reveal(remoteTarget.path)
+        if (result?.ok === true) return json(res, 200, { ok: true })
+        return json(res, 400, { ok: false, message: result?.message ?? '远端打开目录失败' })
+      } catch (error) {
+        return json(res, 400, { ok: false, message: failMessage(error) })
+      }
+    }
+    return json(res, 400, {
+      ok: false,
+      code: REMOTE_PATH_UNSUPPORTED_CODE,
+      message: '远端路径不支持在本机文件管理器中打开',
+    })
   }
 
   // 安全边界：与 `worktree-remove` 同级的白名单**精确匹配**（绝不前缀匹配）。

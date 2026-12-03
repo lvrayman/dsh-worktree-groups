@@ -21,6 +21,36 @@ import type {
  */
 export { normalizePath } from './git.js'
 
+/** 返回工作区所属侧：本地为 `'local'`，远程为 `workspace.remote.hostId`。 */
+export function sideOfWorkspace(workspace: Pick<WorkspaceRow, 'remote'>): string {
+  return workspace.remote?.hostId ?? 'local'
+}
+
+/** 从仓键解析所属侧：含 `|` 时取其前缀（`hostId`），否则为 `'local'`。 */
+export function sideOfRepoKey(repoKey: string): string {
+  const sep = repoKey.indexOf('|')
+  return sep > 0 ? repoKey.slice(0, sep) : 'local'
+}
+
+/**
+ * 构造侧限定路由键：本地为归一化裸路径，远程为 `${side}|${normalizedPath}`。
+ *
+ * 约定（v3 契约 §4.2.3）：`hostId` 恒不含 `|`；本机载荷形态保持裸路径不变。
+ */
+export function routeKeyOf(side: string, path: string): string {
+  const normalized = normalizePath(path)
+  return side === 'local' ? normalized : `${side}|${normalized}`
+}
+
+/** 归一化可能已带 `hostId|` 前缀的路由键（避免 `normalizePath` 把 `ssh:a|/p` 当成相对路径）。 */
+function normalizeRouteKey(rawKey: string): string {
+  const sep = rawKey.indexOf('|')
+  if (sep > 0) {
+    return `${rawKey.slice(0, sep)}|${normalizePath(rawKey.slice(sep + 1))}`
+  }
+  return normalizePath(rawKey)
+}
+
 /**
  * 路径启发：`deadPath` 看起来像 `mainPath` 的 worktree 吗？
  *
@@ -78,6 +108,12 @@ export interface BuildProjectsInput {
    * 前者是「本机实测存在」，后者是「外部插件声明」，避免同名路径下污染本地死行判定。
    */
   trustedRemoteWorkspacePaths?: ReadonlySet<string>
+  /**
+   * 远端 git 仓键（`${hostId}|${commonDir}`）→ 远端身份视图（v3 契约 §4.2.4）。
+   *
+   * 供 `buildProjects` 将 `remote` 透传到 git 项目节点；缺省时回退该仓下首个带 `remote` 的工作区。
+   */
+  remoteByRepoKey?: Readonly<Record<string, WorkspaceRemoteView>>
 }
 
 /** 会话的归属判定结果（内部中间结构，不对外暴露）。 */
@@ -106,18 +142,24 @@ function compareWorktrees(a: WorktreeEntry, b: WorktreeEntry): number {
   return a.path < b.path ? -1 : a.path > b.path ? 1 : 0
 }
 
-/** 索引：由仓事实反向建出的各类路径查找表。 */
+/** 索引：由仓事实反向建出的各类路径查找表（全部按 `routeKeyOf(side, path)` 侧限定索引）。 */
 interface PathIndex {
-  /** worktree 绝对路径 → 所属 commonDir 与条目。 */
+  /** `routeKeyOf(side, worktree.path)` → 所属仓键与条目。 */
   worktreeByPath: Map<string, { repoKey: string; entry: WorktreeEntry }>
-  /** **存在**的 worktree 路径集合（`exists === true`）。 */
+  /** 远端 worktree 裸路径 → 所属远端仓键与条目（供未注册远端 worktree 会话按 cwd 命中）。 */
+  remoteWorktreeByBarePath: Map<string, { repoKey: string; entry: WorktreeEntry }>
+  /** **存在**的本地 worktree 路径集合（`exists === true`）。 */
   existingWorktreePaths: Set<string>
-  /** 归一化工作区路径 → 工作区行（同路径多个时取先出现的）。 */
+  /** **存在**的远端 worktree 裸路径集合（`exists === true`）。 */
+  remoteExistingWorktreePaths: Set<string>
+  /** `routeKeyOf(side, workspace.path)` → 工作区行（同键多个时取先出现的）。 */
   workspaceByPath: Map<string, WorkspaceRow>
-  /** 归一化工作区路径 → commonDir。 */
+  /** 远端工作区裸路径 → 工作区行（供会话无 hostId 时按 cwd 命中远端工作区）。 */
+  remoteWorkspaceByBarePath: Map<string, WorkspaceRow>
+  /** `routeKeyOf(side, workspace.path)` → 仓键。 */
   repoByWorkspacePath: Map<string, string>
   /**
-   * commonDir → 归属该仓的全部工作区行（**按 `input.workspaces` 顺序**）。
+   * commonDir / `hostId|commonDir` → 归属该仓的全部工作区行（**按 `input.workspaces` 顺序**）。
    *
    * 存在的意义：一个仓可能有多个 dsh 工作区（`MyProject` + `MyProject-ohos`），
    * 也可能有一个**落在仓的子目录**的工作区（如 `.../mobile_monorepo/android/SubApp`）。
@@ -127,39 +169,64 @@ interface PathIndex {
   workspacesByRepo: Map<string, WorkspaceRow[]>
 }
 
-/** 建立路径索引；所有键都过 {@link normalizePath}，避免尾斜杠/分隔符造成漏匹配。 */
+/** 建立路径索引；本地键过 {@link normalizePath}，远端键保留 `${hostId}|` 前缀并归一化路径段。 */
 function buildPathIndex(input: BuildProjectsInput): PathIndex {
   const worktreeByPath = new Map<string, { repoKey: string; entry: WorktreeEntry }>()
+  const remoteWorktreeByBarePath = new Map<string, { repoKey: string; entry: WorktreeEntry }>()
   const existingWorktreePaths = new Set<string>()
+  const remoteExistingWorktreePaths = new Set<string>()
   for (const [repoKey, repo] of Object.entries(input.repos)) {
+    const side = sideOfRepoKey(repoKey)
     for (const entry of repo.worktrees) {
-      const path = normalizePath(entry.path)
-      if (!worktreeByPath.has(path)) worktreeByPath.set(path, { repoKey, entry })
-      if (entry.exists) existingWorktreePaths.add(path)
+      const barePath = normalizePath(entry.path)
+      const rKey = routeKeyOf(side, barePath)
+      if (!worktreeByPath.has(rKey)) worktreeByPath.set(rKey, { repoKey, entry })
+      if (side === 'local') {
+        if (entry.exists) existingWorktreePaths.add(barePath)
+      } else {
+        if (!remoteWorktreeByBarePath.has(barePath)) remoteWorktreeByBarePath.set(barePath, { repoKey, entry })
+        if (entry.exists) remoteExistingWorktreePaths.add(barePath)
+      }
     }
   }
 
   const workspaceByPath = new Map<string, WorkspaceRow>()
+  const remoteWorkspaceByBarePath = new Map<string, WorkspaceRow>()
   for (const workspace of input.workspaces) {
-    const path = normalizePath(workspace.path)
-    if (!workspaceByPath.has(path)) workspaceByPath.set(path, workspace)
+    const side = sideOfWorkspace(workspace)
+    const barePath = normalizePath(workspace.path)
+    const rKey = routeKeyOf(side, barePath)
+    if (!workspaceByPath.has(rKey)) workspaceByPath.set(rKey, workspace)
+    if (side !== 'local' && !remoteWorkspaceByBarePath.has(barePath)) {
+      remoteWorkspaceByBarePath.set(barePath, workspace)
+    }
   }
 
   const repoByWorkspacePath = new Map<string, string>()
   for (const [rawPath, repoKey] of Object.entries(input.repoByWorkspacePath)) {
-    repoByWorkspacePath.set(normalizePath(rawPath), repoKey)
+    repoByWorkspacePath.set(normalizeRouteKey(rawPath), repoKey)
   }
 
   const workspacesByRepo = new Map<string, WorkspaceRow[]>()
   for (const workspace of input.workspaces) {
-    const repoKey = repoByWorkspacePath.get(normalizePath(workspace.path))
+    const rKey = routeKeyOf(sideOfWorkspace(workspace), workspace.path)
+    const repoKey = repoByWorkspacePath.get(rKey)
     if (repoKey === undefined) continue
     const list = workspacesByRepo.get(repoKey)
     if (list === undefined) workspacesByRepo.set(repoKey, [workspace])
     else list.push(workspace)
   }
 
-  return { worktreeByPath, existingWorktreePaths, workspaceByPath, repoByWorkspacePath, workspacesByRepo }
+  return {
+    worktreeByPath,
+    remoteWorktreeByBarePath,
+    existingWorktreePaths,
+    remoteExistingWorktreePaths,
+    workspaceByPath,
+    remoteWorkspaceByBarePath,
+    repoByWorkspacePath,
+    workspacesByRepo,
+  }
 }
 
 /**
@@ -179,20 +246,32 @@ function buildPathIndex(input: BuildProjectsInput): PathIndex {
  * 一个已死的节点上（既显示不出来、也进不了 history 桶）。
  */
 function assignSession(session: SessionRow, index: PathIndex, input: BuildProjectsInput): Assignment {
-  const { worktreeByPath, existingWorktreePaths, workspaceByPath, repoByWorkspacePath } = index
+  const {
+    worktreeByPath,
+    remoteWorktreeByBarePath,
+    existingWorktreePaths,
+    remoteExistingWorktreePaths,
+    workspaceByPath,
+    remoteWorkspaceByBarePath,
+    repoByWorkspacePath,
+  } = index
 
   if (session.cwd === undefined || session.cwd === '') return { kind: 'ungrouped' }
   const cwd = normalizePath(session.cwd)
 
-  // 规则 1：cwd 命中「存在的 worktree 路径」。
-  const hit = worktreeByPath.get(cwd)
-  if (hit !== undefined && hit.entry.exists) {
-    return { kind: 'worktree', repoKey: hit.repoKey, path: cwd }
+  // 规则 1：cwd 命中「存在的 worktree 路径」（本地优先，未命中再查远端 worktree）。
+  const localHit = worktreeByPath.get(cwd)
+  if (localHit !== undefined && localHit.entry.exists) {
+    return { kind: 'worktree', repoKey: localHit.repoKey, path: cwd }
+  }
+  const remoteHit = remoteWorktreeByBarePath.get(cwd)
+  if (remoteHit !== undefined && remoteHit.entry.exists) {
+    return { kind: 'worktree', repoKey: remoteHit.repoKey, path: cwd }
   }
 
-  // 规则 2：cwd 命中「已注册工作区路径」。
-  const workspace = workspaceByPath.get(cwd)
-  if (workspace !== undefined) {
+  // 规则 2：cwd 命中「已注册本地工作区路径」。
+  const localWorkspace = workspaceByPath.get(cwd)
+  if (localWorkspace !== undefined) {
     const repoKey = repoByWorkspacePath.get(cwd)
     const repo = repoKey === undefined ? undefined : input.repos[repoKey]
     if (repoKey !== undefined && repo !== undefined && repo.worktrees.length > 0) {
@@ -202,7 +281,6 @@ function assignSession(session: SessionRow, index: PathIndex, input: BuildProjec
         return { kind: 'worktree', repoKey, path: normalizePath(exact.path) }
       }
       // 精确命中但目录已死 ⇒ **不走规则 2**，让它掉到规则 3/4 进 history 桶。
-      // （这正是「外部 rm -rf 后会话被永久扣在死节点」的根因修复。）
       // 未精确命中（子目录工作区 / 扫描降级）⇒ 回退该仓主树，保证会话留在这个项目下
       // （PRD G4：不搬移），但同样要求主树活着。
       if (exact === undefined) {
@@ -212,31 +290,39 @@ function assignSession(session: SessionRow, index: PathIndex, input: BuildProjec
         }
       }
     } else if (repoKey === undefined) {
-      // 规则 2b：非 git 工作区 —— 会话平铺在项目节点下（D11 保持平铺）。
-      // 但若目录本身已死，平铺会把会话挂在一个死项目上；非 git 仓没有 history 归位语义，
-      // 所以退回「未分组」，由调用方在侧栏底部如实展示。
+      // 规则 2b：非 git 本地工作区 —— 会话平铺在项目节点下（D11 保持平铺）。
       const live = input.liveWorkspacePaths
       if (live === undefined || live.has(cwd)) {
-        return { kind: 'flat', projectKey: `ws:${workspace.workspaceId}` }
+        return { kind: 'flat', projectKey: `ws:${localWorkspace.workspaceId}` }
       }
     }
   }
 
-  // 规则 2c：受信任远程工作区（v1 契约 §4.1.3）。
-  //
-  // 远程路径在本机无法 stat，规则 2b 必然落空；用声明替代本机证据：
-  // 只要该工作区被声明为远程，且会话 cwd 与工作区 path 归一化后逐字节相等，
-  // 就按非 git 工作区平铺（D11 语义），与在线状态、本机 stat、是否 git 仓无关。
-  // 刻意不放宽为前缀匹配，与规则 2/2b 的「路径相等」语义保持一致。
-  if (workspace !== undefined && input.trustedRemoteWorkspacePaths?.has(cwd) === true) {
-    return { kind: 'flat', projectKey: `ws:${workspace.workspaceId}` }
+  // 规则 2（远端工作区）与规则 2c（受信任远程非 git 工作区平铺）。
+  const remoteWorkspace = remoteWorkspaceByBarePath.get(cwd)
+  if (remoteWorkspace !== undefined) {
+    const rKey = routeKeyOf(sideOfWorkspace(remoteWorkspace), cwd)
+    const repoKey = repoByWorkspacePath.get(rKey)
+    const repo = repoKey === undefined ? undefined : input.repos[repoKey]
+    if (repoKey !== undefined && repo !== undefined && repo.worktrees.length > 0) {
+      const exact = repo.worktrees.find((entry) => normalizePath(entry.path) === cwd)
+      if (exact !== undefined && exact.exists) {
+        return { kind: 'worktree', repoKey, path: normalizePath(exact.path) }
+      }
+      if (exact === undefined) {
+        const fallback = repo.worktrees.find((entry) => entry.isMain) ?? repo.worktrees[0]
+        if (fallback !== undefined && fallback.exists) {
+          return { kind: 'worktree', repoKey, path: normalizePath(fallback.path) }
+        }
+      }
+    } else if (repoKey === undefined && input.trustedRemoteWorkspacePaths?.has(cwd) === true) {
+      // 规则 2c：受信任远程工作区（v1 契约 §4.1.3，亦为 provider 离线/非 git 的降级路径）。
+      return { kind: 'flat', projectKey: `ws:${remoteWorkspace.workspaceId}` }
+    }
   }
 
   // 「路径还活着」只看路径本身是否真的存在。
-  //
-  // ⚠️ 这里**绝不能**再 `|| workspace !== undefined`：工作区「已注册」不等于「路径还活着」，
-  // 那样会让规则 3/4 对这批会话整体短路 —— 正是死 worktree 会话被扣住的帮凶。
-  const isKnownLivePath = existingWorktreePaths.has(cwd)
+  const isKnownLivePath = existingWorktreePaths.has(cwd) || remoteExistingWorktreePaths.has(cwd)
 
   // 规则 3：cwd 命中台账记录的 worktreePath，且该路径已不存在 ⇒ 该项目 history 桶。
   const owner = input.ledger.sessions[session.sessionId]
@@ -244,10 +330,12 @@ function assignSession(session: SessionRow, index: PathIndex, input: BuildProjec
     return { kind: 'history', projectKey: owner.projectKey }
   }
 
-  // 规则 4：cwd 是不存在的目录，且能被某项目 mainPath 用 looksLikeWorktreeOf 匹配。
+  // 规则 4：cwd 是不存在的目录，且能被某本地项目 mainPath 用 looksLikeWorktreeOf 匹配。
+  // 远端仓（带 hostId| 前缀）不参与本机路径启发，避免远端已删 worktree 误归组（v3 Q4）。
   if (!isKnownLivePath) {
     const repoKeys = Object.keys(input.repos).sort()
     for (const repoKey of repoKeys) {
+      if (sideOfRepoKey(repoKey) !== 'local') continue
       const repo = input.repos[repoKey]
       if (repo === undefined) continue
       if (looksLikeWorktreeOf(cwd, repo.mainPath)) {
@@ -288,8 +376,8 @@ function orderProjectKeys(input: BuildProjectsInput, index: PathIndex): string[]
   }
 
   for (const workspace of input.workspaces) {
-    const path = normalizePath(workspace.path)
-    const repoKey = index.repoByWorkspacePath.get(path)
+    const rKey = routeKeyOf(sideOfWorkspace(workspace), workspace.path)
+    const repoKey = index.repoByWorkspacePath.get(rKey)
     if (repoKey !== undefined && input.repos[repoKey] !== undefined) push(repoKey)
     else if (repoKey === undefined) push(`ws:${workspace.workspaceId}`)
   }
@@ -336,6 +424,7 @@ export function buildProjects(input: BuildProjectsInput): { projects: ProjectNod
     if (cached !== undefined) return cached
     const repo = input.repos[repoKey]
     if (repo === undefined) return undefined
+    const repoSide = sideOfRepoKey(repoKey)
     const repoWorkspaces = index.workspacesByRepo.get(repoKey) ?? []
     const worktrees: WorktreeNode[] = repo.worktrees
       .slice()
@@ -347,7 +436,7 @@ export function buildProjects(input: BuildProjectsInput): { projects: ProjectNod
           branch: entry.branch,
           isMain: entry.isMain,
           exists: entry.exists,
-          workspaceId: index.workspaceByPath.get(path)?.workspaceId,
+          workspaceId: index.workspaceByPath.get(routeKeyOf(repoSide, path))?.workspaceId,
           title: entry.branch ?? basename(path),
           sessions: [],
         }
@@ -379,6 +468,10 @@ export function buildProjects(input: BuildProjectsInput): { projects: ProjectNod
     const title =
       namedWorkspaces.length === 1 ? namedWorkspaces[0]!.title : basename(normalizePath(repo.mainPath))
 
+    const remote =
+      input.remoteByRepoKey?.[repoKey] ??
+      repoWorkspaces.find((row) => row.remote !== undefined)?.remote
+
     const accumulator: ProjectAccumulator = {
       key: repoKey,
       isGit: true,
@@ -388,6 +481,7 @@ export function buildProjects(input: BuildProjectsInput): { projects: ProjectNod
       worktreeByPath: new Map<string, WorktreeNode>(),
       history: [],
       flatSessions: [],
+      ...(remote === undefined ? {} : { remote }),
     }
     for (const node of accumulator.worktrees) accumulator.worktreeByPath.set(node.path, node)
     accumulators.set(repoKey, accumulator)

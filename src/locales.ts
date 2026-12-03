@@ -107,6 +107,9 @@ export const zh: Record<string, string> = {
   'remote.disconnectedNoAction': '未连接 · 在「SSH 远程主机」面板重连',
   'remote.unknown': '状态未知',
   'a11y.remoteWorkspace': '远程工作区 · {host}',
+  // 2026-12-03 新增：远程 git worktree 只读与离线提示词条（v3 契约 §4.3）。
+  'remote.worktreeReadOnly': '远程仓库的 worktree 目前只读',
+  'remote.worktreeOffline': '主机离线，暂按平铺显示',
 }
 
 /** 取词函数签名（`{name}` 占位符由 `vars.name` 替换）。 */

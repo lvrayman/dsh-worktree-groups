@@ -35,6 +35,19 @@ export interface RepoInfo {
 export type WorkspaceRemoteStatus = 'connected' | 'connecting' | 'disconnected' | 'unknown'
 
 /**
+ * 远端 git 仓写操作能力声明（v3 契约 §9 Phase 2 特性探测）。
+ *
+ * 缺失或全 false 表示仅支持只读展示（Phase 1）；各项按 `remoteRepoFacts` 服务上对应方法是否存在填充。
+ */
+export interface RemoteRepoCapabilities {
+  readonly branches?: boolean
+  readonly createWorktree?: boolean
+  readonly removeWorktree?: boolean
+  readonly reveal?: boolean
+  readonly ensureWorkspace?: boolean
+}
+
+/**
  * 工作区的远端身份与状态（**可选**；缺失 = 本地工作区，行为与 0.1.6 完全一致）。
  *
  * 提供方：`@local/dsh-ssh-remote`（在 `workspaceRegistry` 的合成实体上以普通属性给出）。

@@ -256,3 +256,128 @@ test('2026-12-01/P2 wiring › sidebar.tsx 轮询仅在存在远程项目时启�
   assert.ok(source.includes('dsh-wtg-remote-pulse'), '必须定义呼吸动画 keyframes')
   assert.ok(source.includes('prefers-reduced-motion: reduce'), '注入样式必须包含 prefers-reduced-motion 媒体查询')
 })
+
+test('2026-12-03/AC10 client › buildTreeView 透传 remote 到 ProjectExtra/WorktreeExtra，菜单按只读与 Phase 2 能力 gating', async () => {
+  const { buildTreeView, buildMenuItems } = await loadSidebarModule()
+  assert.equal(typeof buildTreeView, 'function', 'src/sidebar.tsx 应导出 buildTreeView')
+  assert.equal(typeof buildMenuItems, 'function', 'src/sidebar.tsx 应导出 buildMenuItems')
+
+  const remoteView = {
+    providerId: 'dsh-ssh-remote',
+    hostId: 'ssh:iotbuild',
+    hostLabel: 'iotbuild',
+    status: 'connected',
+  }
+  const tree = {
+    projects: [
+      {
+        key: 'ssh:iotbuild|/remote/Kit/.git',
+        isGit: true,
+        title: 'Kit',
+        mainPath: '/remote/Kit',
+        remote: remoteView,
+        worktrees: [
+          { path: '/remote/Kit', branch: 'develop', isMain: true, exists: true, workspaceId: 'ws-r-main', title: 'develop', sessions: [] },
+          { path: '/remote/Kit-feat', branch: 'feat', isMain: false, exists: true, title: 'feat', sessions: [] },
+        ],
+        history: [],
+        flatSessions: [],
+      },
+      {
+        key: '/local/App/.git',
+        isGit: true,
+        title: 'App',
+        mainPath: '/local/App',
+        worktrees: [
+          { path: '/local/App', branch: 'main', isMain: true, exists: true, workspaceId: 'ws-l-main', title: 'main', sessions: [] },
+        ],
+        history: [],
+        flatSessions: [],
+      },
+    ],
+    ungrouped: [],
+    archivedSessionIds: [],
+  }
+
+  const view = buildTreeView(tree, {
+    projects: tree.projects,
+    ungrouped: [],
+    archivedSessionIds: [],
+    collapsed: new Set(),
+    expandedBuckets: new Set(),
+    searchQuery: '',
+    currentSessionId: undefined,
+  })
+
+  const remoteProjExtra = view.projects.get('p:ssh:iotbuild|/remote/Kit/.git')
+  const remoteMainWt = view.worktrees.get('w:/remote/Kit')
+  const remoteUnregWt = view.worktrees.get('w:/remote/Kit-feat')
+  const localProjExtra = view.projects.get('p:/local/App/.git')
+  const localMainWt = view.worktrees.get('w:/local/App')
+
+  assert.deepEqual(remoteProjExtra?.remote, remoteView)
+  assert.deepEqual(remoteMainWt?.remote, remoteView)
+  assert.deepEqual(remoteUnregWt?.remote, remoteView)
+  assert.equal(localProjExtra?.remote, undefined)
+  assert.equal(localMainWt?.remote, undefined)
+
+  // Phase 1 只读（无 remoteCapabilities）
+  const readOnlyProjMenu = buildMenuItems(
+    { kind: 'project', x: 0, y: 0, title: 'Kit', key: 'p:ssh:iotbuild|/remote/Kit/.git', extra: remoteProjExtra },
+    { orderIsManual: false, t },
+  )
+  assert.equal(readOnlyProjMenu.some((i) => i.id === 'new-worktree'), false, '只读远程项目不得出现新建 worktree')
+  assert.equal(readOnlyProjMenu.some((i) => i.id === 'archive-workspace'), true, '只读远程项目保留归档工作空间')
+
+  const readOnlyRegWtMenu = buildMenuItems(
+    { kind: 'worktree', x: 0, y: 0, title: 'develop', extra: remoteMainWt },
+    { orderIsManual: false, t },
+  )
+  assert.equal(readOnlyRegWtMenu.some((i) => i.id === 'new-session'), true, '已注册远程 worktree 仍可新建会话')
+  assert.equal(readOnlyRegWtMenu.some((i) => i.id === 'copy-path'), true, '远程 worktree 保留复制路径')
+  assert.equal(readOnlyRegWtMenu.some((i) => i.id === 'reveal'), false, '只读远程 worktree 不得出现 reveal')
+  assert.equal(readOnlyRegWtMenu.some((i) => i.id === 'remove-worktree'), false, '只读远程 worktree 不得出现 remove')
+
+  const readOnlyUnregWtMenu = buildMenuItems(
+    { kind: 'worktree', x: 0, y: 0, title: 'feat', extra: remoteUnregWt },
+    { orderIsManual: false, t },
+  )
+  assert.equal(readOnlyUnregWtMenu.some((i) => i.id === 'new-session'), false, '只读未注册远程 worktree 不得出现新建会话')
+  assert.equal(readOnlyUnregWtMenu.some((i) => i.id === 'copy-path'), true)
+
+  // Phase 2（有完整 remoteCapabilities）
+  const fullCaps = { branches: true, createWorktree: true, removeWorktree: true, reveal: true, ensureWorkspace: true }
+  const phase2ProjMenu = buildMenuItems(
+    { kind: 'project', x: 0, y: 0, title: 'Kit', key: 'p:ssh:iotbuild|/remote/Kit/.git', extra: remoteProjExtra },
+    { orderIsManual: false, t, remoteCapabilities: fullCaps },
+  )
+  assert.equal(phase2ProjMenu.some((i) => i.id === 'new-worktree'), true, 'Phase 2 远程项目应出现新建 worktree')
+
+  const phase2RegWtMenu = buildMenuItems(
+    { kind: 'worktree', x: 0, y: 0, title: 'develop', extra: remoteMainWt },
+    { orderIsManual: false, t, remoteCapabilities: fullCaps },
+  )
+  assert.equal(phase2RegWtMenu.some((i) => i.id === 'reveal'), true)
+  assert.equal(phase2RegWtMenu.some((i) => i.id === 'remove-worktree'), true)
+
+  const phase2UnregWtMenu = buildMenuItems(
+    { kind: 'worktree', x: 0, y: 0, title: 'feat', extra: remoteUnregWt },
+    { orderIsManual: false, t, remoteCapabilities: fullCaps },
+  )
+  assert.equal(phase2UnregWtMenu.some((i) => i.id === 'new-session'), true)
+
+  // 本地行零回归
+  const localProjMenu = buildMenuItems(
+    { kind: 'project', x: 0, y: 0, title: 'App', key: 'p:/local/App/.git', extra: localProjExtra },
+    { orderIsManual: false, t },
+  )
+  assert.equal(localProjMenu.some((i) => i.id === 'new-worktree'), true)
+
+  const localWtMenu = buildMenuItems(
+    { kind: 'worktree', x: 0, y: 0, title: 'main', extra: localMainWt },
+    { orderIsManual: false, t },
+  )
+  assert.equal(localWtMenu.some((i) => i.id === 'new-session'), true)
+  assert.equal(localWtMenu.some((i) => i.id === 'reveal'), true)
+  assert.equal(localWtMenu.some((i) => i.id === 'remove-worktree'), true)
+})

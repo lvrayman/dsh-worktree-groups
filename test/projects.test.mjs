@@ -920,3 +920,160 @@ test('2026-12-01/C5 projects › 规则 2b 与 2c 不互相污染', () => {
   assert.equal(out.ungrouped[0].sessionId, 's-dead-local')
 })
 
+/* ------------------------------------------------------------------ *
+ * 2026-12-03 远程 git 工作区以 worktree 展示（v3 契约）
+ * ------------------------------------------------------------------ */
+
+test('2026-12-03/P1 projects › 远程 git 仓产出 worktree 项目、透传 remote 且未注册 worktree 会话正确归组', () => {
+  const remoteMain = '/Users/iotbuild/ws/ESIotKit'
+  const remoteFeat = '/Users/iotbuild/ws/ESIotKit-feat'
+  const remoteRepoKey = `ssh:mingjin|${remoteMain}/.git`
+
+  const out = buildProjects(
+    input({
+      workspaces: [
+        { ...workspace('ws-remote-git', remoteMain, 'ESIotKit'), remote: SAMPLE_REMOTE },
+      ],
+      repos: {
+        [remoteRepoKey]: {
+          commonDir: `${remoteMain}/.git`,
+          mainPath: remoteMain,
+          worktrees: [
+            worktree(remoteMain, { isMain: true, branch: 'develop', exists: true }),
+            worktree(remoteFeat, { isMain: false, branch: 'feature/x', exists: true }),
+          ],
+        },
+      },
+      repoByWorkspacePath: {
+        [`ssh:mingjin|${remoteMain}`]: remoteRepoKey,
+      },
+      remoteByRepoKey: {
+        [remoteRepoKey]: SAMPLE_REMOTE,
+      },
+      liveWorkspacePaths: new Set(),
+      trustedRemoteWorkspacePaths: new Set([remoteMain]),
+      sessions: [
+        session('s-main', remoteMain),
+        session('s-feat', remoteFeat),
+      ],
+    }),
+  )
+
+  assert.equal(out.projects.length, 1)
+  const proj = out.projects[0]
+  assert.equal(proj.key, remoteRepoKey)
+  assert.equal(proj.isGit, true)
+  assert.deepEqual(proj.remote, SAMPLE_REMOTE)
+  assert.equal(proj.flatSessions.length, 0)
+  assert.equal(proj.worktrees.length, 2)
+  assert.equal(proj.worktrees[0].path, remoteMain)
+  assert.equal(proj.worktrees[0].workspaceId, 'ws-remote-git')
+  assert.deepEqual(proj.worktrees[0].sessions.map((s) => s.sessionId), ['s-main'])
+  assert.equal(proj.worktrees[1].path, remoteFeat)
+  assert.equal(proj.worktrees[1].workspaceId, undefined)
+  assert.deepEqual(proj.worktrees[1].sessions.map((s) => s.sessionId), ['s-feat'])
+  assert.equal(out.ungrouped.length, 0)
+})
+
+test('2026-12-03/P2 projects › 同路径本机 + 远端各自成仓且各自关联正确的 workspaceId', () => {
+  const sharedPath = '/Users/shared/ESIotKit'
+  const localKey = `${sharedPath}/.git`
+  const remoteKey = `ssh:mingjin|${sharedPath}/.git`
+
+  const out = buildProjects(
+    input({
+      workspaces: [
+        workspace('ws-local', sharedPath, 'LocalKit'),
+        { ...workspace('ws-remote', sharedPath, 'RemoteKit'), remote: SAMPLE_REMOTE },
+      ],
+      repos: {
+        [localKey]: {
+          commonDir: localKey,
+          mainPath: sharedPath,
+          worktrees: [
+            worktree(sharedPath, { isMain: true, branch: 'main', exists: true }),
+            worktree(`${sharedPath}-local-wt`, { isMain: false, branch: 'local-wt', exists: true }),
+          ],
+        },
+        [remoteKey]: {
+          commonDir: localKey,
+          mainPath: sharedPath,
+          worktrees: [
+            worktree(sharedPath, { isMain: true, branch: 'develop', exists: true }),
+            worktree(`${sharedPath}-remote-wt`, { isMain: false, branch: 'remote-wt', exists: true }),
+          ],
+        },
+      },
+      repoByWorkspacePath: {
+        [sharedPath]: localKey,
+        [`ssh:mingjin|${sharedPath}`]: remoteKey,
+      },
+      remoteByRepoKey: {
+        [remoteKey]: SAMPLE_REMOTE,
+      },
+      liveWorkspacePaths: new Set([sharedPath]),
+      trustedRemoteWorkspacePaths: new Set([sharedPath]),
+      sessions: [
+        session('s-local-wt', `${sharedPath}-local-wt`),
+        session('s-remote-wt', `${sharedPath}-remote-wt`),
+      ],
+    }),
+  )
+
+  assert.equal(out.projects.length, 2)
+  const localProj = out.projects.find((p) => p.key === localKey)
+  const remoteProj = out.projects.find((p) => p.key === remoteKey)
+  assert.ok(localProj && remoteProj)
+  assert.equal('remote' in localProj, false, '本地项目不得带 remote 键')
+  assert.deepEqual(remoteProj.remote, SAMPLE_REMOTE)
+  assert.equal(localProj.worktrees[0].workspaceId, 'ws-local')
+  assert.equal(remoteProj.worktrees[0].workspaceId, 'ws-remote')
+  assert.deepEqual(localProj.worktrees[1].sessions.map((s) => s.sessionId), ['s-local-wt'])
+  assert.deepEqual(remoteProj.worktrees[1].sessions.map((s) => s.sessionId), ['s-remote-wt'])
+})
+
+test('2026-12-03/P3 projects › 非 git 远程工作区仍走规则 2c 平铺，已消失远端 worktree 会话落未分组', () => {
+  const remoteGit = '/Users/iotbuild/ws/Kit'
+  const remoteGone = '/Users/iotbuild/ws/Kit-gone'
+  const remoteNonGit = '/Users/iotbuild/ws/Notes'
+  const remoteRepoKey = `ssh:mingjin|${remoteGit}/.git`
+
+  const out = buildProjects(
+    input({
+      workspaces: [
+        { ...workspace('ws-r-git', remoteGit, 'Kit'), remote: SAMPLE_REMOTE },
+        { ...workspace('ws-r-notes', remoteNonGit, 'Notes'), remote: SAMPLE_REMOTE },
+      ],
+      repos: {
+        [remoteRepoKey]: {
+          commonDir: `${remoteGit}/.git`,
+          mainPath: remoteGit,
+          worktrees: [
+            worktree(remoteGit, { isMain: true, branch: 'main', exists: true }),
+            worktree(remoteGone, { isMain: false, branch: 'gone', exists: false }),
+          ],
+        },
+      },
+      repoByWorkspacePath: {
+        [`ssh:mingjin|${remoteGit}`]: remoteRepoKey,
+      },
+      remoteByRepoKey: {
+        [remoteRepoKey]: SAMPLE_REMOTE,
+      },
+      liveWorkspacePaths: new Set(),
+      trustedRemoteWorkspacePaths: new Set([remoteGit, remoteNonGit]),
+      sessions: [
+        session('s-notes', remoteNonGit),
+        session('s-gone', remoteGone),
+      ],
+    }),
+  )
+
+  const notesProj = out.projects.find((p) => p.key === 'ws:ws-r-notes')
+  assert.ok(notesProj)
+  assert.equal(notesProj.isGit, false)
+  assert.deepEqual(notesProj.flatSessions.map((s) => s.sessionId), ['s-notes'])
+  assert.deepEqual(out.ungrouped.map((s) => s.sessionId), ['s-gone'])
+})
+
+

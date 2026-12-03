@@ -86,7 +86,7 @@ import {
   remoteStatusLabel,
   remoteStatusMapsEqual,
 } from './remote-status.js'
-import type { WorkspaceRemoteStatus } from './types.js'
+import type { RemoteRepoCapabilities, WorkspaceRemoteStatus, WorkspaceRemoteView } from './types.js'
 
 /** primitives 无可用类型声明（esbuild external），按契约 §2.5 收窄。 */
 type Any = any
@@ -933,6 +933,8 @@ interface TreeResponse {
   archivedProjects?: ArchivedWorkspaceItem[]
   /** 归一化工作区路径 → workspaceId（PERF6：实时叠加层给非 git 工作区定位用）。 */
   workspaceByPath?: Record<string, string>
+  /** 可选：远端 git 仓 Phase 2 写能力声明；缺失 = 只读展示（Phase 1）。 */
+  remoteCapabilities?: RemoteRepoCapabilities
 }
 
 /** worktree 行的附加数据（`RenderRow.worktree` 不带这些字段，需回查原始树）。 */
@@ -955,6 +957,8 @@ interface WorktreeExtra {
   isMain?: boolean
   /** 同仓其它 worktree 的分支名（新建 worktree 弹窗的起始分支候选）。 */
   baseCandidates: string[]
+  /** 所属项目的远端身份视图（缺失 = 本地 worktree）。 */
+  remote?: WorkspaceRemoteView
 }
 
 /** 项目行的附加数据。 */
@@ -971,6 +975,8 @@ interface ProjectExtra {
   isGit: boolean
   /** 未分组容器：不是真实项目（§2.6 裁定 1）。 */
   isUngrouped: boolean
+  /** 远端身份视图（缺失 = 本地项目）。 */
+  remote?: WorkspaceRemoteView
 }
 
 /** 一次渲染需要的行与附加数据。 */
@@ -3562,25 +3568,31 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
         continue
       }
       const node = extra
+      const canNewSession =
+        node.remote === undefined ||
+        node.workspaceId !== undefined ||
+        tree?.remoteCapabilities?.ensureWorkspace === true
       rowNodes.push(jsx(HoverContainerRow, {
         key: row.key,
         row,
         t,
         ...(worktreeDrag === undefined ? {} : { drag: worktreeDrag }),
         renderActions: (hovered: boolean) => [
-          jsx('button', {
-            key: 'new',
-            type: 'button',
-            title: t('menu.newSession'),
-            'aria-label': t('menu.newSession'),
-            style: iconButtonStyle(hovered),
-            // D10：按钮**不可拖**且吞掉 dragstart —— 否则按住 `+` 拖动会拖走整行，
-            // 点按钮的手感立刻变差（`draggable` 在父行上，事件会冒泡上来）。
-            draggable: false,
-            onDragStart: (event: Any) => { event.stopPropagation() },
-            onClick: (event: Any) => { event.stopPropagation(); newSession(node) },
-            children: icon('plus'),
-          }),
+          ...(canNewSession
+            ? [jsx('button', {
+              key: 'new',
+              type: 'button',
+              title: t('menu.newSession'),
+              'aria-label': t('menu.newSession'),
+              style: iconButtonStyle(hovered),
+              // D10：按钮**不可拖**且吞掉 dragstart —— 否则按住 `+` 拖动会拖走整行，
+              // 点按钮的手感立刻变差（`draggable` 在父行上，事件会冒泡上来）。
+              draggable: false,
+              onDragStart: (event: Any) => { event.stopPropagation() },
+              onClick: (event: Any) => { event.stopPropagation(); newSession(node) },
+              children: icon('plus'),
+            })]
+            : []),
           jsx('button', {
             key: 'more',
             type: 'button',
@@ -3867,6 +3879,7 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
         setLoadError,
         collectBaseCandidates: (repoPath: string) => collectBaseCandidates(view, repoPath),
         collectInitialBranches: (repoPath: string) => collectInitialBranches(view, repoPath),
+        remoteCapabilities: tree?.remoteCapabilities,
         // D10：**仅 `manual === true` 时**显示「恢复默认排序」。判据在 MenuLayer 里
         // （`orderIsManual`），这里只给「切回默认」的动作 + 当前是否 manual 的事实。
         orderIsManual: manualOrder.manual === true,
@@ -3960,6 +3973,74 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
 // ────────────────────────────────────────────────────────────────────────────
 
 /**
+ * 构造右键/更多菜单项列表（纯函数，导出供单测直接验证远程只读与 Phase 2 能力 gating）。
+ */
+export function buildMenuItems(
+  target: MenuTarget,
+  options: {
+    orderIsManual: boolean
+    t: Translate
+    remoteCapabilities?: RemoteRepoCapabilities
+  },
+): Any[] {
+  const { orderIsManual, t, remoteCapabilities } = options
+  const items: Any[] = []
+
+  const pushResetOrder = (): void => {
+    if (!orderIsManual) return
+    items.push({ type: 'separator' })
+    items.push({ id: MENU.resetOrder, label: t('menu.resetOrder'), icon: icon('refresh') })
+  }
+
+  if (target.kind === 'worktree') {
+    const extra = target.extra
+    const registered = extra.workspaceId !== undefined
+    const isRemote = extra.remote !== undefined
+    const canNewSession = !isRemote || registered || remoteCapabilities?.ensureWorkspace === true
+    const canReveal = !isRemote || remoteCapabilities?.reveal === true
+    const canRemove = registered && (!isRemote || remoteCapabilities?.removeWorktree === true)
+    if (canNewSession) {
+      items.push({ id: MENU.newSession, label: t('menu.newSession'), icon: icon('plus') })
+    }
+    if (canReveal) {
+      items.push({ id: MENU.reveal, label: t('menu.reveal'), icon: icon('folderOpen') })
+    }
+    items.push({ id: MENU.copyPath, label: t('menu.copyPath'), icon: icon('copy') })
+    if (registered) {
+      items.push({ type: 'separator' })
+      items.push({ id: MENU.renameWorkspace, label: t('dialog.renameWorkspace'), icon: icon('edit') })
+      if (canRemove) {
+        items.push({ id: MENU.removeWorktree, label: t('worktree.remove'), danger: true, icon: icon('trash') })
+      }
+    }
+    pushResetOrder()
+  } else if (target.kind === 'session') {
+    items.push({ id: MENU.renameSession, label: t('menu.rename'), icon: icon('edit') })
+    items.push({ id: MENU.archiveSession, label: t('menu.archive'), icon: icon('archive') })
+    items.push({ id: MENU.forkSession, label: t('menu.fork'), icon: icon('branch') })
+    pushResetOrder()
+  } else {
+    const extra = target.extra
+    const isRemote = extra.remote !== undefined
+    const canNewWorktree = !isRemote || remoteCapabilities?.createWorktree === true
+    if (extra.isGit && extra.mainPath !== undefined) {
+      if (canNewWorktree) {
+        items.push({ id: MENU.newWorktree, label: t('worktree.create'), icon: icon('plus') })
+      }
+    } else if (extra.workspaceId !== undefined) {
+      items.push({ id: MENU.newSession, label: t('menu.newSession'), icon: icon('newChat') })
+      items.push({ id: MENU.renameWorkspace, label: t('dialog.renameWorkspace'), icon: icon('edit') })
+    }
+    if (!extra.isUngrouped) {
+      if (items.length > 0) items.push({ type: 'separator' })
+      items.push({ id: MENU.archiveWorkspace, label: t('menu.archiveWorkspace'), icon: icon('archive') })
+      pushResetOrder()
+    }
+  }
+  return items
+}
+
+/**
  * 菜单层：worktree 菜单（D14）与项目 / 会话菜单共用同一个 `Menu`。
  *
  * 宿主演进与兼容要点（`docs/HOST-CONTRACTS.md` §B5.2）：
@@ -3983,6 +4064,7 @@ function MenuLayer(props: {
   setLoadError(message: string | null): void
   collectBaseCandidates(repoPath: string): string[]
   collectInitialBranches(repoPath: string): WorktreeFormBranch[]
+  remoteCapabilities?: RemoteRepoCapabilities
   /** D10：当前是否处于手动排序（`localStorage` 里 `manual === true`）。 */
   orderIsManual: boolean
   /** D10：「恢复默认排序」——清本地顺序 + 立即重排。 */
@@ -4000,59 +4082,11 @@ function MenuLayer(props: {
 
   if (target === null) return null
 
-  const items: Any[] = []
-
-  // D10：「恢复默认排序」——**仅当处于手动排序时**追加。
-  //
-  // 选择「仅 manual 时显示」而不是「常显 no-op」的理由：选项 A 的文案是「拖拽即切换为
-  // 手动排序」，在**没手动排过**的状态下这一项点了什么都不发生 —— 菜单里放一个无效项
-  // 比不放更糟（用户会以为坏了）。而 `manual` 状态就在本组件的 props 上（
-  // `orderIsManual`），判断成本为零，没有理由退让到常显。
-  //
-  // git 项目与非 git 工作区**都要有**（需求原文）：因此这一段放在 `isGit` 分支**之外**，
-  // 对 `target.kind === 'project'` 且非未分组的所有情况生效。
-  const pushResetOrder = (): void => {
-    if (!props.orderIsManual) return
-    items.push({ type: 'separator' })
-    items.push({ id: MENU.resetOrder, label: t('menu.resetOrder'), icon: icon('refresh') })
-  }
-
-  if (target.kind === 'worktree') {
-    const extra = target.extra
-    const registered = extra.workspaceId !== undefined
-    items.push({ id: MENU.newSession, label: t('menu.newSession'), icon: icon('plus') })
-    items.push({ id: MENU.reveal, label: t('menu.reveal'), icon: icon('folderOpen') })
-    items.push({ id: MENU.copyPath, label: t('menu.copyPath'), icon: icon('copy') })
-    // 未注册的 worktree（`workspaceId === undefined`）：隐藏「重命名工作区」与
-    // 「移除 worktree」—— 前者没有工作区记录可改，后者会删掉一个还没在 DSH 里
-    // 露过面的目录。`+` / reveal / copy 仍可用（懒注册只需路径，D5）。
-    if (registered) {
-      items.push({ type: 'separator' })
-      items.push({ id: MENU.renameWorkspace, label: t('dialog.renameWorkspace'), icon: icon('edit') })
-      items.push({ id: MENU.removeWorktree, label: t('worktree.remove'), danger: true, icon: icon('trash') })
-    }
-    // worktree 行也提供入口：用户刚拖完 worktree 时，`…` 就在手边，不必绕回项目行。
-    pushResetOrder()
-  } else if (target.kind === 'session') {
-    // D10：会话右键 = 重命名 / 归档 / 派生。
-    items.push({ id: MENU.renameSession, label: t('menu.rename'), icon: icon('edit') })
-    items.push({ id: MENU.archiveSession, label: t('menu.archive'), icon: icon('archive') })
-    items.push({ id: MENU.forkSession, label: t('menu.fork'), icon: icon('branch') })
-    pushResetOrder()
-  } else {
-    const extra = target.extra
-    if (extra.isGit && extra.mainPath !== undefined) {
-      items.push({ id: MENU.newWorktree, label: t('worktree.create'), icon: icon('plus') })
-    } else if (extra.workspaceId !== undefined) {
-      items.push({ id: MENU.newSession, label: t('menu.newSession'), icon: icon('newChat') })
-      items.push({ id: MENU.renameWorkspace, label: t('dialog.renameWorkspace'), icon: icon('edit') })
-    }
-    if (!extra.isUngrouped) {
-      if (items.length > 0) items.push({ type: 'separator' })
-      items.push({ id: MENU.archiveWorkspace, label: t('menu.archiveWorkspace'), icon: icon('archive') })
-      pushResetOrder()
-    }
-  }
+  const items = buildMenuItems(target, {
+    orderIsManual: props.orderIsManual,
+    t,
+    remoteCapabilities: props.remoteCapabilities,
+  })
 
   /** 菜单项分发：每个动作自行 try/catch，绝不把异常抛到渲染层。 */
   const handleSelect = (id: string): void => {
@@ -4233,7 +4267,7 @@ function normalizeRepoKey(path: string): string | undefined {
  * @param input `buildRows` 的入参（由调用方 `useMemo` 构造，与 `effectiveOrder` 共用）。
  * @returns 行序列 + 附加数据。
  */
-function buildTreeView(tree: TreeResponse | null, input: SidebarModelInput): TreeView {
+export function buildTreeView(tree: TreeResponse | null, input: SidebarModelInput): TreeView {
   const worktrees = new Map<string, WorktreeExtra>()
   const projects = new Map<string, ProjectExtra>()
   const worktreeOwner = new Map<string, string>()
@@ -4244,12 +4278,6 @@ function buildTreeView(tree: TreeResponse | null, input: SidebarModelInput): Tre
     const branchPool = project.worktrees
       .map((node) => node.branch)
       .filter((branch): branch is string => typeof branch === 'string' && branch !== '')
-    // 项目行的 `workspaceId` 有两个来源，缺一不可：
-    // - **非 git 工作区**：`worktrees` **恒为空数组**（`buildProjects` 的 `'flat'` 分支不建
-    //   worktree 节点）⇒ 只能从 key 的 `ws:` 前缀解出（`workspaceIdFromProjectKey`）。
-    //   这条不是可选项：非 git 行 hover 的 `+`（新建该工作区会话）就靠它，
-    //   漏掉的话该按钮因 `workspaceId === undefined` 而根本不渲染。
-    // - **git 项目**：取自首个已注册的 worktree（`ProjectNode.worktrees[*].workspaceId`）。
     const firstWorkspaceId =
       workspaceIdFromProjectKey(project.key) ??
       project.worktrees.find((node) => node.workspaceId !== undefined)?.workspaceId
@@ -4266,22 +4294,15 @@ function buildTreeView(tree: TreeResponse | null, input: SidebarModelInput): Tre
       ...(project.mainPath === undefined ? {} : { mainPath: project.mainPath }),
       ...(displayPath === undefined ? {} : { path: displayPath }),
       ...(firstWorkspaceId === undefined ? {} : { workspaceId: firstWorkspaceId }),
+      ...(project.remote === undefined ? {} : { remote: project.remote }),
     })
 
-    // **所有** git 项目都要 per-worktree 附加数据：D11（2026-09-21 修订）后单 worktree 的
-    // git 项目同样产生 worktree 子行，子行的 `+` / `…` 都需要 `WorktreeExtra`。
-    // 旧条件 `worktrees.length <= 1` 会让单 worktree 项目的子行拿不到 extra ⇒ 渲染成
-    // 无动作按钮的容器行（`view.worktrees.get(row.key) === undefined` 分支）。
     if (project.isGit !== true) continue
 
-    // D3：把「本 worktree 属于哪个仓」显式带到每个 extra 上（取项目节点的 mainPath）。
-    // `collectBaseCandidates` 靠它做精确匹配，不再用父目录前缀猜（兄弟仓会串台）。
-    // 没有 mainPath 的项目（非 git / 退化情形）不填，候选收集侧会跳过。
     const repoPath = project.mainPath
 
     for (const node of project.worktrees) {
       const key = `${PREFIX_WORKTREE}${node.path}`
-      // D10：记下所属项目（拖拽范围约束），键是 `ProjectNode.key`（不是 repoPath）。
       worktreeOwner.set(key, project.key)
       worktrees.set(key, {
         path: node.path,
@@ -4290,6 +4311,7 @@ function buildTreeView(tree: TreeResponse | null, input: SidebarModelInput): Tre
         isMain: node.isMain,
         baseCandidates: [...branchPool],
         ...(node.workspaceId === undefined ? {} : { workspaceId: node.workspaceId }),
+        ...(project.remote === undefined ? {} : { remote: project.remote }),
       })
     }
   }

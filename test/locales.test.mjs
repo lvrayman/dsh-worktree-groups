@@ -176,3 +176,14 @@ test('2026-12-01/P2 locales: 远程工作区四态与无障碍词条存在且插
   assert.equal(seatT('a11y.remoteWorkspace', { host: 'Mingjin.mac' }), '远程工作区 · Mingjin.mac')
 })
 
+test('2026-12-03/v3 locales: 远程 worktree 只读与离线词条存在', () => {
+  assert.equal(typeof zh['remote.worktreeReadOnly'], 'string')
+  assert.ok(zh['remote.worktreeReadOnly'].length > 0)
+  assert.equal(typeof zh['remote.worktreeOffline'], 'string')
+  assert.ok(zh['remote.worktreeOffline'].length > 0)
+
+  const seatT = createSeatT(unresolvedSeat)
+  assert.equal(seatT('remote.worktreeReadOnly'), zh['remote.worktreeReadOnly'])
+  assert.equal(seatT('remote.worktreeOffline'), zh['remote.worktreeOffline'])
+})
+

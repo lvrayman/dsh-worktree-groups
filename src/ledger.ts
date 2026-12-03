@@ -80,6 +80,13 @@ export interface LedgerData {
   sessions: Record<string, LedgerSessionOwner>
   /** projectKey → 已归档工作空间记录（可选，缺省表示无归档工作空间）。 */
   archivedProjects?: Record<string, LedgerArchivedProject>
+  /**
+   * 远端 git 仓台账记录（v3 契约 §4.2.5，键为 `${hostId}|${commonDir}`）。
+   *
+   * 与本地 `projects` 隔离：旧版只读 `version/projects/sessions` 会自动忽略本字段，
+   * 且 `collectSnapshot` 的本机 `candidateSet` 永不遍历 `remoteProjects`。
+   */
+  remoteProjects?: Record<string, LedgerProject>
 }
 
 /** 台账存储：读写 + 串行化的读-改-写。 */
