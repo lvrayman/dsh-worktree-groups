@@ -10,6 +10,7 @@ export const PINNED_REMOTE_HOSTS_KEY = 'dsh-worktree-groups:ds-remote-hosts:v1'
 export const REMOTE_SESSION_BASE_LIMIT = 5
 export const REMOTE_PANEL_KEY = 'ds-remote-session'
 export const PENDING_REMOTE_WORKSPACE_KEY = 'dsh-remote:pending-workspace-selection'
+export const DEFAULT_NEW_REMOTE_SESSION_TITLE = '新远端会话'
 
 export interface StorageLike {
   getItem(key: string): string | null
@@ -162,6 +163,213 @@ function bareRemoteSessionId(id: string): string {
 function sameRemoteSessionId(a: string, b?: string): boolean {
   if (typeof b !== 'string' || b === '') return false
   return a === b || bareRemoteSessionId(a) === bareRemoteSessionId(b)
+}
+
+export function resolveRemoteSessionDisplayTitle(session: {
+  readonly sessionId: string
+  readonly title?: string
+  readonly blank?: boolean
+}): string {
+  if (typeof session.title === 'string' && session.title.trim() !== '') {
+    return session.title.trim()
+  }
+  if (session.blank === true) return DEFAULT_NEW_REMOTE_SESSION_TITLE
+  return session.sessionId
+}
+
+function lookupLiveRemoteEntry(
+  liveById: Readonly<Record<string, Record<string, unknown>>>,
+  sessionId: string,
+): Record<string, unknown> | undefined {
+  const direct = liveById[sessionId]
+  if (direct !== undefined) return direct
+  const bare = bareRemoteSessionId(sessionId)
+  return liveById[bare] ?? liveById[`session-${bare}`]
+}
+
+function patchRemoteSessionRowWithLive(
+  row: SessionRow,
+  entry: Record<string, unknown>,
+): SessionRow {
+  const rawTitle = typeof entry['title'] === 'string' ? entry['title'].trim() : ''
+  const isPlaceholder = rawTitle === DEFAULT_NEW_REMOTE_SESSION_TITLE
+  const hasExistingRealTitle =
+    typeof row.title === 'string' && row.title.trim() !== '' && row.title.trim() !== DEFAULT_NEW_REMOTE_SESSION_TITLE
+  const nextTitle =
+    rawTitle !== '' && (!isPlaceholder || !hasExistingRealTitle)
+      ? rawTitle
+      : row.title
+
+  // 非 blank 会话不倒退回 blank: true
+  const nextBlank =
+    row.blank === false
+      ? false
+      : typeof entry['blank'] === 'boolean'
+        ? entry['blank']
+        : row.blank
+
+  const nextRunning = typeof entry['running'] === 'boolean' ? entry['running'] : row.running
+
+  const liveUpdated =
+    typeof entry['updatedAt'] === 'number' && Number.isFinite(entry['updatedAt']) ? entry['updatedAt'] : undefined
+  const nextUpdatedAt =
+    liveUpdated !== undefined && liveUpdated > row.updatedAt ? liveUpdated : row.updatedAt
+  const priorActivity = row.lastActivityAt ?? row.updatedAt
+  const nextLastActivityAt = nextUpdatedAt > priorActivity ? nextUpdatedAt : priorActivity
+
+  if (
+    nextTitle === row.title &&
+    nextBlank === row.blank &&
+    nextRunning === row.running &&
+    nextUpdatedAt === row.updatedAt &&
+    nextLastActivityAt === (row.lastActivityAt ?? row.updatedAt)
+  ) {
+    return row
+  }
+
+  return {
+    ...row,
+    ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+    ...(nextBlank !== undefined ? { blank: nextBlank } : {}),
+    running: nextRunning,
+    updatedAt: nextUpdatedAt,
+    lastActivityAt: nextLastActivityAt,
+  }
+}
+
+function patchRemoteSessionList(
+  list: readonly SessionRow[],
+  liveById: Readonly<Record<string, Record<string, unknown>>>,
+): SessionRow[] {
+  let out: SessionRow[] | undefined
+  for (let i = 0; i < list.length; i += 1) {
+    const row = list[i]!
+    const entry = lookupLiveRemoteEntry(liveById, row.sessionId)
+    if (entry === undefined) continue
+    const patched = patchRemoteSessionRowWithLive(row, entry)
+    if (patched === row) continue
+    out ??= list.slice()
+    out[i] = patched
+  }
+  return out ?? (list as SessionRow[])
+}
+
+/**
+ * 将宿主 `sessionsSnapshot.byId` 中的实时状态（`title` / `blank` / `running` / `updatedAt`）
+ * 叠加到远端主机树上。无任何字段变化时返回原引用，避免多余重渲染。
+ */
+export function applyRemoteLiveSessions(
+  projects: readonly ProjectNode[],
+  ungrouped: readonly SessionRow[],
+  liveById?: Readonly<Record<string, Record<string, unknown>>>,
+): { projects: ProjectNode[]; ungrouped: SessionRow[] } {
+  if (liveById === undefined || liveById === null) {
+    return { projects: projects as ProjectNode[], ungrouped: ungrouped as SessionRow[] }
+  }
+  const keys = Object.keys(liveById)
+  if (keys.length === 0) {
+    return { projects: projects as ProjectNode[], ungrouped: ungrouped as SessionRow[] }
+  }
+
+  let nextProjects: ProjectNode[] | undefined
+  for (let pIdx = 0; pIdx < projects.length; pIdx += 1) {
+    const proj = projects[pIdx]!
+    const nextHistory = patchRemoteSessionList(proj.history ?? [], liveById)
+    const nextFlat = patchRemoteSessionList(proj.flatSessions ?? [], liveById)
+    let nextWorktrees: WorktreeNode[] | undefined
+    const wts = proj.worktrees ?? []
+    for (let wIdx = 0; wIdx < wts.length; wIdx += 1) {
+      const wt = wts[wIdx]!
+      const nextSessions = patchRemoteSessionList(wt.sessions ?? [], liveById)
+      if (nextSessions !== (wt.sessions ?? [])) {
+        nextWorktrees ??= wts.slice()
+        nextWorktrees[wIdx] = { ...wt, sessions: nextSessions }
+      }
+    }
+    if (nextHistory !== (proj.history ?? []) || nextFlat !== (proj.flatSessions ?? []) || nextWorktrees !== undefined) {
+      nextProjects ??= projects.slice()
+      nextProjects[pIdx] = {
+        ...proj,
+        worktrees: nextWorktrees ?? wts,
+        history: nextHistory,
+        flatSessions: nextFlat,
+      }
+    }
+  }
+
+  const nextUngrouped = patchRemoteSessionList(ungrouped, liveById)
+  return {
+    projects: nextProjects ?? (projects as ProjectNode[]),
+    ungrouped: nextUngrouped,
+  }
+}
+
+function findSessionInHostState(
+  hostState: {
+    readonly projects?: readonly ProjectNode[]
+    readonly ungrouped?: readonly SessionRow[]
+  } | undefined,
+  sessionId?: string,
+): SessionRow | undefined {
+  if (hostState === undefined || typeof sessionId !== 'string' || sessionId === '') return undefined
+  for (const proj of hostState.projects ?? []) {
+    for (const wt of proj.worktrees ?? []) {
+      for (const s of wt.sessions ?? []) {
+        if (sameRemoteSessionId(s.sessionId, sessionId)) return s
+      }
+    }
+    for (const s of proj.history ?? []) {
+      if (sameRemoteSessionId(s.sessionId, sessionId)) return s
+    }
+    for (const s of proj.flatSessions ?? []) {
+      if (sameRemoteSessionId(s.sessionId, sessionId)) return s
+    }
+  }
+  for (const s of hostState.ungrouped ?? []) {
+    if (sameRemoteSessionId(s.sessionId, sessionId)) return s
+  }
+  return undefined
+}
+
+export function findRemoteHostForSession(
+  runtimeByHost: Readonly<
+    Record<
+      string,
+      {
+        readonly phase?: string
+        readonly projects?: readonly ProjectNode[]
+        readonly ungrouped?: readonly SessionRow[]
+      }
+    >
+  >,
+  sessionId?: string,
+): string | undefined {
+  if (typeof sessionId !== 'string' || sessionId === '') return undefined
+  for (const [hostId, rt] of Object.entries(runtimeByHost)) {
+    if (rt.phase !== 'connected') continue
+    if (findSessionInHostState(rt, sessionId) !== undefined) return hostId
+  }
+  return undefined
+}
+
+export function remoteSessionNeedsSync(
+  hostState:
+    | {
+        readonly phase?: string
+        readonly projects?: readonly ProjectNode[]
+        readonly ungrouped?: readonly SessionRow[]
+      }
+    | undefined,
+  sessionId?: string,
+): boolean {
+  if (hostState === undefined || hostState.phase !== 'connected') return false
+  const row = findSessionInHostState(hostState, sessionId)
+  if (row === undefined) return false
+  if (row.blank === true) return true
+  if (row.running === true) return true
+  const title = typeof row.title === 'string' ? row.title.trim() : ''
+  if (title === '' || title === DEFAULT_NEW_REMOTE_SESSION_TITLE) return true
+  return false
 }
 
 export function filterVisibleRemoteTreeSessions(
@@ -843,6 +1051,7 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
       workspaceTitle?: string
       blank?: boolean
       title?: string
+      placeholderTitle?: string
       cwd?: string
       updatedAt: number
     }
@@ -868,24 +1077,40 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
 
   const buildRow = (
     sessionSvc: ClientSessionsServiceLike,
-    meta: { sessionId: string; blank?: boolean; title?: string; cwd?: string; updatedAt: number },
+    meta: {
+      sessionId: string
+      blank?: boolean
+      title?: string
+      placeholderTitle?: string
+      cwd?: string
+      updatedAt: number
+    },
     retainedBy: Record<string, number>,
   ): Record<string, unknown> => {
     const record = sessionSvc.scopes instanceof Map ? sessionSvc.scopes.get(meta.sessionId) : undefined
     const snap = typeof record?.session?.getSnapshot === 'function' ? record.session.getSnapshot() : undefined
+    const snapRec = snap !== undefined && snap !== null && typeof snap === 'object' ? (snap as Record<string, unknown>) : undefined
     const projectionValues =
       typeof sessionSvc.manager?.projectionValues === 'function'
         ? sessionSvc.manager.projectionValues(meta.sessionId)
         : undefined
-    const projectedTitle =
-      projectionValues !== undefined && typeof projectionValues['title'] === 'string' && projectionValues['title'] !== ''
-        ? projectionValues['title']
-        : undefined
-    const title = projectedTitle ?? (meta.title !== undefined && meta.title !== '' ? meta.title : undefined)
-    const blank = typeof snap?.blank === 'boolean' ? snap.blank : meta.blank === true
+    const projectedTitleRaw =
+      projectionValues !== undefined && typeof projectionValues['title'] === 'string' && projectionValues['title'].trim() !== ''
+        ? projectionValues['title'].trim()
+        : typeof snapRec?.['title'] === 'string' && (snapRec['title'] as string).trim() !== ''
+          ? (snapRec['title'] as string).trim()
+          : undefined
+    if (projectedTitleRaw !== undefined) {
+      meta.title = projectedTitleRaw
+    }
+    const title = projectedTitleRaw ?? (meta.title !== undefined && meta.title !== '' ? meta.title : undefined)
+    if (snap?.blank === false) {
+      meta.blank = false
+    }
+    const blank = typeof snap?.blank === 'boolean' ? (meta.blank === false ? false : snap.blank) : meta.blank === true
     return {
       id: meta.sessionId,
-      displayTitle: title ?? meta.sessionId,
+      displayTitle: title ?? meta.placeholderTitle ?? meta.sessionId,
       running: snap?.running ?? false,
       retainedBy,
       blank,
@@ -902,14 +1127,24 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
     if (!(sessionSvc.scopes instanceof Map)) return
     let nextById: Record<string, Record<string, unknown>> | undefined
     for (const [id, meta] of metas) {
-      if (state.byId[id] !== undefined) continue
       if (!sessionSvc.scopes.has(id)) continue
       const retainedBy =
         typeof sessionSvc.retentionSnapshot === 'function'
           ? (sessionSvc.retentionSnapshot(id)?.retainedBy ?? {})
           : (sessionSvc.scopes.get(id)?.retention?.retainedBy ?? {})
+      const nextRow = buildRow(sessionSvc, meta, retainedBy)
+      const prevRow = state.byId[id]
+      if (
+        prevRow !== undefined &&
+        prevRow['title'] === nextRow['title'] &&
+        prevRow['displayTitle'] === nextRow['displayTitle'] &&
+        prevRow['blank'] === nextRow['blank'] &&
+        prevRow['running'] === nextRow['running']
+      ) {
+        continue
+      }
       nextById ??= { ...state.byId }
-      nextById[id] = buildRow(sessionSvc, meta, retainedBy)
+      nextById[id] = nextRow
     }
     if (nextById !== undefined) {
       sessionSvc.list?.set?.({ ...state, byId: nextById })
@@ -967,13 +1202,19 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
           ? options.workspaceTitle.trim()
           : undefined
       const targetBlank = options?.blank === true
+      const rawTitle = typeof options?.title === 'string' ? options.title.trim() : ''
+      const isPlaceholderTitle = targetBlank && (rawTitle === '' || rawTitle === DEFAULT_NEW_REMOTE_SESSION_TITLE)
+      const prevMeta = metas.get(sessionId)
+      const realTitle = !isPlaceholderTitle && rawTitle !== '' ? rawTitle : prevMeta?.title
+      const resolvedBlank = prevMeta?.blank === false ? false : targetBlank
       const meta = {
         sessionId,
         ...(hostId !== undefined ? { hostId } : {}),
         ...(workspaceId !== undefined ? { workspaceId } : {}),
         ...(workspaceTitle !== undefined ? { workspaceTitle } : {}),
-        blank: targetBlank,
-        ...(options?.title !== undefined && options.title !== '' ? { title: options.title } : {}),
+        blank: resolvedBlank,
+        ...(realTitle !== undefined && realTitle !== '' ? { title: realTitle } : {}),
+        ...(isPlaceholderTitle ? { placeholderTitle: rawTitle || DEFAULT_NEW_REMOTE_SESSION_TITLE } : {}),
         ...(options?.cwd !== undefined && options.cwd !== '' ? { cwd: options.cwd } : {}),
         updatedAt: options?.updatedAt ?? Date.now(),
       }

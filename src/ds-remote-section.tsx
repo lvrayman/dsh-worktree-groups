@@ -15,13 +15,18 @@ import { jsx as jsxRaw, jsxs as jsxsRaw } from 'react/jsx-runtime'
 
 import { iconSize, resolveIcon, type IconName } from './icons.js'
 import {
+  applyRemoteLiveSessions,
+  DEFAULT_NEW_REMOTE_SESSION_TITLE,
   filterRemoteProjects,
   filterRemoteWorkspaces,
   filterVisibleRemoteTreeSessions,
+  findRemoteHostForSession,
   insertOptimisticRemoteSession,
   loadPinnedRemoteHosts,
   pinRemoteHost,
+  remoteSessionNeedsSync,
   remoteWorkspaceKey,
+  resolveRemoteSessionDisplayTitle,
   savePinnedRemoteHosts,
   sharedRemoteViewStore,
   togglePinnedHostCollapsed,
@@ -559,12 +564,13 @@ function projectHasRunning(proj: ProjectNode): boolean {
 export interface DsRemoteSectionsProps {
   readonly searchQuery: string
   readonly activeSessionId?: string
+  readonly liveSessionsById?: Readonly<Record<string, Record<string, unknown>>>
   readonly onOpenNativeRemoteSession: (target: RemoteSessionTarget) => void
   readonly onOpenRemoteSession: (target: RemoteSessionTarget) => void
 }
 
 export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
-  const { searchQuery, activeSessionId, onOpenNativeRemoteSession, onOpenRemoteSession } = props
+  const { searchQuery, activeSessionId, liveSessionsById, onOpenNativeRemoteSession, onOpenRemoteSession } = props
 
   const [fullRemoteMode, setFullRemoteMode] = useState<boolean>(() => isDocumentFullRemote())
   const [pinnedHosts, setPinnedHosts] = useState<PinnedRemoteHost[]>(() =>
@@ -587,6 +593,15 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
 
   const menuRef = useRef<HTMLDivElement | null>(null)
   const connectSeqRef = useRef<Record<string, number>>({})
+  const runtimeByHostRef = useRef<Record<string, HostRuntimeState>>(runtimeByHost)
+  runtimeByHostRef.current = runtimeByHost
+  const liveSessionsByIdRef = useRef<Readonly<Record<string, Record<string, unknown>>> | undefined>(liveSessionsById)
+  liveSessionsByIdRef.current = liveSessionsById
+  const inFlightSilentRef = useRef<Record<string, boolean>>({})
+  const lastSilentRefreshAtRef = useRef<Record<string, number>>({})
+  const prevLiveFlagsRef = useRef<Record<string, { blank?: boolean; running?: boolean }>>({})
+  const prevActiveSessionIdRef = useRef<string | undefined>(activeSessionId)
+  const refreshTimersRef = useRef<number[]>([])
 
   useEffect(() => {
     return sharedRemoteViewStore.subscribe(() => {
@@ -697,11 +712,21 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         }))
         updatePinned((prev) => togglePinnedHostCollapsed(prev, hostId, false))
       }
+      if (silent) {
+        inFlightSilentRef.current[hostId] = true
+        lastSilentRefreshAtRef.current[hostId] = Date.now()
+      }
       try {
         const res = await postJson(API.connect, { hostId })
         if (connectSeqRef.current[hostId] !== seq) return
         const st = res['state'] as Record<string, Any> | undefined
         if (res['ok'] === true && st !== undefined) {
+          const rawProjects = Array.isArray(st['projects']) ? (st['projects'] as ProjectNode[]) : undefined
+          const rawUngrouped = Array.isArray(st['ungrouped']) ? (st['ungrouped'] as SessionRow[]) : undefined
+          const merged =
+            rawProjects !== undefined || rawUngrouped !== undefined
+              ? applyRemoteLiveSessions(rawProjects ?? [], rawUngrouped ?? [], liveSessionsByIdRef.current)
+              : undefined
           setRuntimeByHost((prev) => ({
             ...prev,
             [hostId]: {
@@ -710,8 +735,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                 st['treeMode'] === 'tier1' || st['treeMode'] === 'tier2' || st['treeMode'] === 'flat'
                   ? (st['treeMode'] as TreeMode)
                   : 'flat',
-              ...(Array.isArray(st['projects']) ? { projects: st['projects'] as ProjectNode[] } : {}),
-              ...(Array.isArray(st['ungrouped']) ? { ungrouped: st['ungrouped'] as SessionRow[] } : {}),
+              ...(rawProjects !== undefined ? { projects: merged!.projects } : {}),
+              ...(rawUngrouped !== undefined ? { ungrouped: merged!.ungrouped } : {}),
               ...(st['workspaceByPath'] !== null && typeof st['workspaceByPath'] === 'object'
                 ? { workspaceByPath: st['workspaceByPath'] as Record<string, string> }
                 : {}),
@@ -757,10 +782,141 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
             error: err instanceof Error ? err.message : String(err),
           },
         }))
+      } finally {
+        if (silent) {
+          inFlightSilentRef.current[hostId] = false
+        }
       }
     },
     [updatePinned],
   )
+
+  useEffect(() => {
+    return () => {
+      for (const timerId of refreshTimersRef.current) {
+        clearTimeout(timerId)
+      }
+      refreshTimersRef.current = []
+    }
+  }, [])
+
+  const scheduleSilentRefresh = useCallback(
+    (hostId: string, delayMs: number) => {
+      if (typeof setTimeout !== 'function') return
+      const timerId = setTimeout(() => {
+        refreshTimersRef.current = refreshTimersRef.current.filter((id) => id !== timerId)
+        if (runtimeByHostRef.current[hostId]?.phase !== 'connected') return
+        if (inFlightSilentRef.current[hostId] === true) return
+        void connectHost(hostId, { silent: true })
+      }, delayMs) as unknown as number
+      refreshTimersRef.current.push(timerId)
+    },
+    [connectHost],
+  )
+
+  // 1. 将宿主 sessionsSnapshot.byId 实时状态叠加并回写至 runtimeByHost，
+  //    同时在远端会话从 blank -> 非空白 或 running -> 结束时触发静默刷新同步远端标题。
+  useEffect(() => {
+    if (liveSessionsById === undefined || liveSessionsById === null) return
+
+    setRuntimeByHost((prev) => {
+      let next: Record<string, HostRuntimeState> | undefined
+      for (const [hostId, rt] of Object.entries(prev)) {
+        if (rt.phase !== 'connected') continue
+        if (!Array.isArray(rt.projects) && !Array.isArray(rt.ungrouped)) continue
+        const curProjects = rt.projects ?? []
+        const curUngrouped = rt.ungrouped ?? []
+        const patched = applyRemoteLiveSessions(curProjects, curUngrouped, liveSessionsById)
+        if (patched.projects === curProjects && patched.ungrouped === curUngrouped) continue
+        next ??= { ...prev }
+        next[hostId] = {
+          ...rt,
+          ...(Array.isArray(rt.projects) ? { projects: patched.projects } : {}),
+          ...(Array.isArray(rt.ungrouped) ? { ungrouped: patched.ungrouped } : {}),
+        }
+      }
+      return next ?? prev
+    })
+
+    for (const [id, entry] of Object.entries(liveSessionsById)) {
+      if (entry === null || typeof entry !== 'object') continue
+      const hostId = findRemoteHostForSession(runtimeByHostRef.current, id)
+      if (hostId === undefined) continue
+      const curBlank = typeof entry['blank'] === 'boolean' ? entry['blank'] : undefined
+      const curRunning = typeof entry['running'] === 'boolean' ? entry['running'] : undefined
+      const prevFlags = prevLiveFlagsRef.current[id]
+      if (prevFlags?.blank === true && curBlank === false) {
+        scheduleSilentRefresh(hostId, 2500)
+      }
+      if (prevFlags?.running === true && curRunning === false) {
+        scheduleSilentRefresh(hostId, 350)
+      }
+      prevLiveFlagsRef.current[id] = {
+        ...(curBlank !== undefined ? { blank: curBlank } : {}),
+        ...(curRunning !== undefined ? { running: curRunning } : {}),
+      }
+    }
+  }, [liveSessionsById, scheduleSilentRefresh])
+
+  // 2. 从远端会话切换到其他会话时，静默刷新原远端主机树，确保远端标题与非空白状态落盘同步。
+  useEffect(() => {
+    const prevId = prevActiveSessionIdRef.current
+    prevActiveSessionIdRef.current = activeSessionId
+    if (prevId === undefined || prevId === activeSessionId) return
+    const prevHostId = findRemoteHostForSession(runtimeByHostRef.current, prevId)
+    if (prevHostId !== undefined && !inFlightSilentRef.current[prevHostId]) {
+      void connectHost(prevHostId, { silent: true })
+    }
+  }, [activeSessionId, connectHost])
+
+  // 3. 当前激活的远端会话若仍为空白、无标题或运行中，按 4s 轻量轮询静默刷新，同步完成后自动停止。
+  const activeRemoteHostId = useMemo(
+    () => findRemoteHostForSession(runtimeByHost, activeSessionId),
+    [runtimeByHost, activeSessionId],
+  )
+  const activeRemoteNeedsSync = useMemo(
+    () =>
+      activeRemoteHostId !== undefined &&
+      remoteSessionNeedsSync(runtimeByHost[activeRemoteHostId], activeSessionId),
+    [runtimeByHost, activeRemoteHostId, activeSessionId],
+  )
+
+  useEffect(() => {
+    if (!activeRemoteNeedsSync || activeRemoteHostId === undefined) return
+    if (typeof setInterval !== 'function') return
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (runtimeByHostRef.current[activeRemoteHostId]?.phase !== 'connected') return
+      if (inFlightSilentRef.current[activeRemoteHostId] === true) return
+      void connectHost(activeRemoteHostId, { silent: true })
+    }, 4000)
+    return () => clearInterval(timer)
+  }, [activeRemoteNeedsSync, activeRemoteHostId, connectHost])
+
+  // 4. 窗口重新聚焦时节流静默刷新已连接远端主机，同步远端机器上的改名/新会话。
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const refreshConnected = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const now = Date.now()
+      for (const [hostId, rt] of Object.entries(runtimeByHostRef.current)) {
+        if (rt.phase !== 'connected') continue
+        if (inFlightSilentRef.current[hostId] === true) continue
+        if (now - (lastSilentRefreshAtRef.current[hostId] ?? 0) < 5000) continue
+        void connectHost(hostId, { silent: true })
+      }
+    }
+    window.addEventListener('focus', refreshConnected)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', refreshConnected)
+    }
+    return () => {
+      window.removeEventListener('focus', refreshConnected)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', refreshConnected)
+      }
+    }
+  }, [connectHost])
 
   const disconnectHost = useCallback(
     async (hostId: string) => {
@@ -874,7 +1030,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                   workspaceId,
                   path: input.path,
                   sessionId,
-                  title: '新远端会话',
+                  title: DEFAULT_NEW_REMOTE_SESSION_TITLE,
                 }),
               },
             }
@@ -887,7 +1043,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
             workspaceTitle: input.title,
             workspacePath: input.path,
             sessionId,
-            sessionTitle: '新远端会话',
+            sessionTitle: DEFAULT_NEW_REMOTE_SESSION_TITLE,
             blank: true,
           }
           if (res['nativeRouting'] === true) {
@@ -972,7 +1128,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         (activeSession !== null &&
           activeSession.hostId === host.hostId &&
           activeSession.sessionId === s.sessionId)
-      const title = typeof s.title === 'string' && s.title.trim() !== '' ? s.title.trim() : s.sessionId
+      const title = resolveRemoteSessionDisplayTitle(s)
       return jsx(TreeSessionRow, {
         key: `${nodeKey}:s:${s.sessionId}`,
         depth,

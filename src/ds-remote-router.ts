@@ -19,11 +19,21 @@ export interface RemoteLiveGatewayLike {
   open?: (endpoint: string, payload: unknown, signal: AbortSignal, uplink?: unknown) => Promise<AsyncIterable<unknown>>
 }
 
+export interface HostEventClientLike {
+  readonly id?: string
+  readonly answers?: boolean
+  readonly signal?: AbortSignal
+  readonly queue?: {
+    push?: (frame: unknown) => unknown
+  }
+}
+
 export interface HostTypertGatewayMutable {
   invoke?: (request: Record<string, unknown>) => Promise<unknown>
   stream?: (request: Record<string, unknown>) => Promise<AsyncIterable<unknown>>
   dispatchRpc?: (...args: unknown[]) => Promise<unknown>
   openWireStream?: (...args: unknown[]) => Promise<AsyncIterable<unknown>>
+  remoteEventClients?: Map<string, HostEventClientLike>
 }
 
 const GLOBAL_LOCAL_ONLY_ENDPOINTS = new Set([
@@ -112,6 +122,7 @@ export interface SessionScopedTypertRouterOptions {
 export interface SessionScopedTypertRouter {
   bindSession(hostId: string, sessionId?: string, workspaceId?: string): void
   bindWorkspace(hostId: string, workspaceId: string): void
+  attachHostEvents(hostId: string): void
   unbindHost(hostId: string): void
   resolveHostForPayload(endpoint: string, payload: unknown): string | undefined
   install(gateway: HostTypertGatewayMutable): () => void
@@ -122,6 +133,130 @@ export function createSessionScopedTypertRouter(
 ): SessionScopedTypertRouter {
   const sessionToHost = new Map<string, string>()
   const workspaceToHost = new Map<string, string>()
+
+  interface LocalEventSink {
+    readonly sinkId: string
+    localClientId?: string
+    push(frame: unknown): void
+  }
+
+  interface RemoteEventRoute {
+    readonly hostId: string
+    readonly remoteClientId: string
+    remainingDeliveries: number
+  }
+
+  let sinkSeq = 0
+  let installedGateway: HostTypertGatewayMutable | undefined
+  const activeEventSinks = new Set<LocalEventSink>()
+  const hostEventBridges = new Map<string, { gw: RemoteLiveGatewayLike; ac: AbortController }>()
+  const remoteEventRoutes = new Map<string, RemoteEventRoute>()
+
+  const deliverFrameToLocalClients = (frame: unknown, excludeClientId?: string): number => {
+    let delivered = 0
+    const wrappedClientIds = new Set<string>()
+    for (const sink of activeEventSinks) {
+      if (sink.localClientId !== undefined) {
+        wrappedClientIds.add(sink.localClientId)
+      }
+      if (excludeClientId !== undefined && sink.localClientId === excludeClientId) continue
+      sink.push(frame)
+      delivered += 1
+    }
+    const existingClients = installedGateway?.remoteEventClients
+    if (existingClients instanceof Map) {
+      for (const [cid, client] of existingClients) {
+        if (wrappedClientIds.has(cid)) continue
+        if (excludeClientId !== undefined && cid === excludeClientId) continue
+        if (client?.answers === true && !client?.signal?.aborted && typeof client?.queue?.push === 'function') {
+          client.queue.push(frame)
+          delivered += 1
+        }
+      }
+    }
+    return delivered
+  }
+
+  const cancelHostPendingEvents = (hostId: string): void => {
+    for (const [eventId, route] of [...remoteEventRoutes.entries()]) {
+      if (route.hostId !== hostId) continue
+      remoteEventRoutes.delete(eventId)
+      deliverFrameToLocalClients({ type: 'cancel', eventId })
+    }
+  }
+
+  const multiplexLocalEventStream = (localStream: AsyncIterable<unknown>): AsyncIterable<unknown> => {
+    const queue: unknown[] = []
+    let waiter: (() => void) | null = null
+    let localDone = false
+    let localError: unknown
+    let hasLocalError = false
+
+    const wake = (): void => {
+      if (waiter !== null) {
+        const w = waiter
+        waiter = null
+        w()
+      }
+    }
+
+    const sink: LocalEventSink = {
+      sinkId: `sink-${++sinkSeq}`,
+      push(frame: unknown) {
+        if (localDone) return
+        queue.push(frame)
+        wake()
+      },
+    }
+    activeEventSinks.add(sink)
+
+    const pumpLocal = (async () => {
+      try {
+        for await (const frame of localStream) {
+          if (
+            isPlainObject(frame) &&
+            frame['type'] === 'ready' &&
+            typeof frame['clientId'] === 'string' &&
+            frame['clientId'] !== ''
+          ) {
+            sink.localClientId = frame['clientId']
+          }
+          queue.push(frame)
+          wake()
+        }
+      } catch (err) {
+        localError = err
+        hasLocalError = true
+      } finally {
+        localDone = true
+        activeEventSinks.delete(sink)
+        wake()
+      }
+    })()
+
+    return {
+      async *[Symbol.asyncIterator]() {
+        try {
+          while (true) {
+            while (queue.length > 0) {
+              yield queue.shift()
+            }
+            if (localDone) {
+              if (hasLocalError) throw localError
+              return
+            }
+            await new Promise<void>((resolve) => {
+              waiter = resolve
+            })
+          }
+        } finally {
+          localDone = true
+          activeEventSinks.delete(sink)
+          void pumpLocal.catch(() => undefined)
+        }
+      },
+    }
+  }
 
   const bindSession = (hostId: string, sessionId?: string, workspaceId?: string): void => {
     const h = hostId.trim()
@@ -145,7 +280,84 @@ export function createSessionScopedTypertRouter(
     workspaceToHost.set(w, h)
   }
 
+  const attachHostEvents = (hostId: string): void => {
+    const h = hostId.trim()
+    if (h === '') return
+    const remoteGw = options.resolveHostGateway(h)
+    if (typeof remoteGw?.open !== 'function') return
+    const existing = hostEventBridges.get(h)
+    if (existing !== undefined) {
+      if (existing.gw === remoteGw && !existing.ac.signal.aborted) return
+      existing.ac.abort()
+      hostEventBridges.delete(h)
+    }
+    const ac = new AbortController()
+    hostEventBridges.set(h, { gw: remoteGw, ac })
+
+    void (async () => {
+      let remoteClientId: string | undefined
+      try {
+        const stream = await remoteGw.open!('$events', { args: {} }, ac.signal)
+        for await (const frame of stream) {
+          if (ac.signal.aborted) break
+          if (!isPlainObject(frame)) continue
+          const fType = frame['type']
+          if (fType === 'ready') {
+            if (typeof frame['clientId'] === 'string' && frame['clientId'] !== '') {
+              remoteClientId = frame['clientId']
+            }
+            continue
+          }
+          if (fType === 'waterfall') {
+            if (options.isFullRemoteMode()) continue
+            const eventId = typeof frame['eventId'] === 'string' ? frame['eventId'] : ''
+            if (eventId === '' || remoteClientId === undefined) continue
+            if (typeof frame['agentId'] === 'string' && frame['agentId'].trim() !== '') {
+              bindSession(h, frame['agentId'])
+            }
+            const delivered = deliverFrameToLocalClients(frame)
+            if (delivered > 0) {
+              remoteEventRoutes.set(eventId, {
+                hostId: h,
+                remoteClientId,
+                remainingDeliveries: delivered,
+              })
+            } else if (typeof remoteGw.dispatch === 'function') {
+              void remoteGw
+                .dispatch(
+                  '$events/result',
+                  { args: { clientId: remoteClientId, eventId, outcome: { kind: 'next' } } },
+                  ac.signal,
+                )
+                .catch(() => undefined)
+            }
+            continue
+          }
+          if (fType === 'cancel') {
+            const eventId = typeof frame['eventId'] === 'string' ? frame['eventId'] : ''
+            if (eventId !== '' && remoteEventRoutes.delete(eventId)) {
+              deliverFrameToLocalClients(frame)
+            }
+          }
+        }
+      } catch {
+        // 远端断连或流取消，由 finally 清理未决事件
+      } finally {
+        if (hostEventBridges.get(h)?.ac === ac) {
+          hostEventBridges.delete(h)
+        }
+        cancelHostPendingEvents(h)
+      }
+    })()
+  }
+
   const unbindHost = (hostId: string): void => {
+    const bridge = hostEventBridges.get(hostId)
+    if (bridge !== undefined) {
+      hostEventBridges.delete(hostId)
+      bridge.ac.abort()
+    }
+    cancelHostPendingEvents(hostId)
     for (const [k, v] of sessionToHost) {
       if (v === hostId) sessionToHost.delete(k)
     }
@@ -170,6 +382,7 @@ export function createSessionScopedTypertRouter(
   }
 
   const install = (gateway: HostTypertGatewayMutable): (() => void) => {
+    installedGateway = gateway
     const origInvoke = gateway.invoke
     const origStream = gateway.stream
     const origDispatch = gateway.dispatchRpc
@@ -226,6 +439,40 @@ export function createSessionScopedTypertRouter(
             const endpoint = typeof args[0] === 'string' ? args[0] : ''
             const payload = args[1]
             const signal = args[2] instanceof AbortSignal ? args[2] : new AbortController().signal
+            if (
+              !options.isFullRemoteMode() &&
+              endpoint === '$events/result' &&
+              isPlainObject(payload) &&
+              isPlainObject(payload['args'])
+            ) {
+              const evArgs = payload['args'] as Record<string, unknown>
+              const eventId = typeof evArgs['eventId'] === 'string' ? evArgs['eventId'] : undefined
+              const route = eventId !== undefined ? remoteEventRoutes.get(eventId) : undefined
+              if (route !== undefined && eventId !== undefined) {
+                const localCid = typeof evArgs['clientId'] === 'string' ? evArgs['clientId'] : undefined
+                const outcome = isPlainObject(evArgs['outcome']) ? evArgs['outcome'] : undefined
+                const outcomeKind = outcome?.['kind']
+                if (outcomeKind === 'next') {
+                  route.remainingDeliveries -= 1
+                  if (route.remainingDeliveries > 0) {
+                    return { ok: true, value: undefined }
+                  }
+                }
+                remoteEventRoutes.delete(eventId)
+                if (outcomeKind !== 'next') {
+                  deliverFrameToLocalClients({ type: 'cancel', eventId }, localCid)
+                }
+                const remoteGw = options.resolveHostGateway(route.hostId)
+                if (typeof remoteGw?.dispatch === 'function') {
+                  return remoteGw.dispatch(
+                    '$events/result',
+                    { args: { ...evArgs, clientId: route.remoteClientId } },
+                    signal,
+                  )
+                }
+                return { ok: true, value: undefined }
+              }
+            }
             const hostId = resolveHostForPayload(endpoint, payload)
             if (hostId !== undefined) {
               const remoteGw = options.resolveHostGateway(hostId)
@@ -259,6 +506,10 @@ export function createSessionScopedTypertRouter(
             arg4: unknown,
           ): Promise<AsyncIterable<unknown>> {
             const ep = typeof endpoint === 'string' ? endpoint : ''
+            if (!options.isFullRemoteMode() && ep === '$events') {
+              const localStream = await Reflect.apply(origOpen, gateway, arguments)
+              return multiplexLocalEventStream(localStream)
+            }
             const hostId = resolveHostForPayload(ep, payload)
             if (hostId !== undefined) {
               const remoteGw = options.resolveHostGateway(hostId)
@@ -280,6 +531,7 @@ export function createSessionScopedTypertRouter(
     if (wrappedOpen !== undefined) gateway.openWireStream = wrappedOpen
 
     return () => {
+      if (installedGateway === gateway) installedGateway = undefined
       if (wrappedInvoke !== undefined && gateway.invoke === wrappedInvoke) gateway.invoke = origInvoke
       if (wrappedStream !== undefined && gateway.stream === wrappedStream) gateway.stream = origStream
       if (wrappedDispatch !== undefined && gateway.dispatchRpc === wrappedDispatch) gateway.dispatchRpc = origDispatch
@@ -290,6 +542,7 @@ export function createSessionScopedTypertRouter(
   return {
     bindSession,
     bindWorkspace,
+    attachHostEvents,
     unbindHost,
     resolveHostForPayload,
     install,

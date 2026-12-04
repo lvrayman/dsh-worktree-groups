@@ -142,6 +142,8 @@
 | 2026-12-04 | [ds-harness-remote 侧栏独立远程主机分区需求澄清（Grill）](worklog/2026-12-04-ds-harness-remote-section-grill.md) |
 | 2026-12-04 | [ds-harness-remote 侧栏独立远程主机分区实现](worklog/2026-12-04-ds-harness-remote-section-impl.md)（[技术设计](design/2026-12-04-ds-harness-remote-section.md)） |
 | 2026-12-04 | [修复远程工作区点击新建会话导致闪断与新会话不显示](worklog/2026-12-04-remote-new-session-disconnect-fix.md) |
+| 2026-12-04 | [修复远端新建会话标题不同步及切换会话后消失](worklog/2026-12-04-remote-session-title-sync-and-switch-vanish-fix.md) |
+| 2026-12-04 | [修复远端会话 askHuman / 提问面板在本机不弹出](worklog/2026-12-04-remote-ask-human-question-panel-fix.md) |
 
 ## 架构决策记录（ADR）
 

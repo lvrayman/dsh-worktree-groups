@@ -155,3 +155,231 @@ test('ds-remote-router: wrapped openWireStream 保持 5 参 arity（.length === 
   dispose()
 })
 
+function createPushStream() {
+  const queue = []
+  let waiter = null
+  let closed = false
+  return {
+    push(frame) {
+      if (closed) return
+      queue.push(frame)
+      if (waiter !== null) {
+        const w = waiter
+        waiter = null
+        w()
+      }
+    },
+    close() {
+      closed = true
+      if (waiter !== null) {
+        const w = waiter
+        waiter = null
+        w()
+      }
+    },
+    async *[Symbol.asyncIterator]() {
+      while (true) {
+        while (queue.length > 0) yield queue.shift()
+        if (closed) return
+        await new Promise((resolve) => {
+          waiter = resolve
+        })
+      }
+    },
+  }
+}
+
+test('ds-remote-router: 桥接远端 $events waterfall（user-questions/request）至本机并改写 $events/result clientId', async () => {
+  const localEvents = createPushStream()
+  const remoteEvents = createPushStream()
+  const localDispatches = []
+  const remoteDispatches = []
+
+  const gateway = {
+    dispatchRpc: async (endpoint, payload) => {
+      localDispatches.push({ endpoint, payload })
+      return { ok: true, value: undefined }
+    },
+    openWireStream: async (endpoint, _payload, _uplink, _peer, _signal) => {
+      if (endpoint === '$events') return localEvents
+      return (async function* () {})()
+    },
+  }
+
+  const remoteGateway = {
+    dispatch: async (endpoint, payload) => {
+      remoteDispatches.push({ endpoint, payload })
+      return { ok: true, value: undefined }
+    },
+    open: async (endpoint) => {
+      if (endpoint === '$events') return remoteEvents
+      return (async function* () {})()
+    },
+  }
+
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (hostId) => (hostId === 'mbp-remote' ? remoteGateway : undefined),
+  })
+  const dispose = router.install(gateway)
+
+  // 1. 本机浏览器打开 $events 流
+  const localAbort = new AbortController()
+  const mergedStream = await gateway.openWireStream('$events', { args: {} }, undefined, undefined, localAbort.signal)
+  const received = []
+  const readerDone = (async () => {
+    for await (const frame of mergedStream) {
+      received.push(frame)
+    }
+  })()
+
+  localEvents.push({ type: 'ready', clientId: 'local-client-1', host: { home: '/Users/local' } })
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(received.length, 1)
+  assert.equal(received[0].clientId, 'local-client-1')
+
+  // 2. 挂载远端主机的 $events 桥接；远端发送 ready、emit（应丢弃）与 waterfall（应转发）
+  router.attachHostEvents('mbp-remote')
+  remoteEvents.push({ type: 'ready', clientId: 'remote-client-99', host: { home: '/Users/remote' } })
+  remoteEvents.push({ type: 'emit', event: 'settings/document-updated', args: [] })
+  remoteEvents.push({
+    type: 'waterfall',
+    event: 'user-questions/request',
+    eventId: 'ev-ask-1',
+    agentId: 'session-remote-ask',
+    request: { questions: [{ id: 'q1', question: '继续吗？', options: [{ label: '是' }] }] },
+  })
+  await new Promise((r) => setTimeout(r, 25))
+
+  // 远端 ready 与 emit 不得污染本机流，只收到 1 条 waterfall
+  assert.equal(received.length, 2)
+  assert.equal(received[1].type, 'waterfall')
+  assert.equal(received[1].event, 'user-questions/request')
+  assert.equal(received[1].eventId, 'ev-ask-1')
+  assert.equal(received[1].agentId, 'session-remote-ask')
+
+  // 同时该 agentId 应已自动绑定至 mbp-remote，确保后续 userQuestions/attachWait 走远端
+  assert.equal(
+    router.resolveHostForPayload('userQuestions/attachWait', { args: { agentId: 'session-remote-ask', callId: 'c1' } }),
+    'mbp-remote',
+  )
+
+  // 3. 浏览器回传 $events/result，应改写 clientId 为 remote-client-99 并转发到远端
+  const answerOutcome = { kind: 'result', value: { answers: [{ id: 'q1', selected: ['是'] }] } }
+  const res = await gateway.dispatchRpc('$events/result', {
+    args: { clientId: 'local-client-1', eventId: 'ev-ask-1', outcome: answerOutcome },
+  })
+  assert.equal(res.ok, true)
+  assert.equal(remoteDispatches.length, 1)
+  assert.equal(remoteDispatches[0].endpoint, '$events/result')
+  assert.deepEqual(remoteDispatches[0].payload, {
+    args: { clientId: 'remote-client-99', eventId: 'ev-ask-1', outcome: answerOutcome },
+  })
+  assert.equal(localDispatches.length, 0)
+
+  // 4. 本地事件自己的 $events/result 仍原样透传本地
+  await gateway.dispatchRpc('$events/result', {
+    args: { clientId: 'local-client-1', eventId: 'ev-local-2', outcome: { kind: 'next' } },
+  })
+  assert.equal(localDispatches.length, 1)
+  assert.equal(localDispatches[0].payload.args.eventId, 'ev-local-2')
+
+  router.unbindHost('mbp-remote')
+  localEvents.close()
+  await readerDone
+  dispose()
+})
+
+test('ds-remote-router: 预存 remoteEventClients 推送、多客户端 next 聚合与 unbindHost 断连取消', async () => {
+  const remoteEvents = createPushStream()
+  const remoteDispatches = []
+  const tab1Frames = []
+  const tab2Frames = []
+
+  // 模拟在 router.install(gateway) 之前浏览器就已打开的两个 owner $events 连接
+  const preExistingClients = new Map([
+    [
+      'pre-client-1',
+      {
+        id: 'pre-client-1',
+        answers: true,
+        signal: new AbortController().signal,
+        queue: { push: (f) => tab1Frames.push(f) },
+      },
+    ],
+    [
+      'pre-client-2',
+      {
+        id: 'pre-client-2',
+        answers: true,
+        signal: new AbortController().signal,
+        queue: { push: (f) => tab2Frames.push(f) },
+      },
+    ],
+  ])
+
+  const gateway = {
+    remoteEventClients: preExistingClients,
+    dispatchRpc: async () => ({ ok: true, value: undefined }),
+    openWireStream: async () => (async function* () {})(),
+  }
+
+  const remoteGateway = {
+    dispatch: async (endpoint, payload) => {
+      remoteDispatches.push({ endpoint, payload })
+      return { ok: true, value: undefined }
+    },
+    open: async () => remoteEvents,
+  }
+
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (hostId) => (hostId === 'mbp-2' ? remoteGateway : undefined),
+  })
+  const dispose = router.install(gateway)
+  router.attachHostEvents('mbp-2')
+
+  remoteEvents.push({ type: 'ready', clientId: 'remote-c2', host: { home: '/Users/r2' } })
+  remoteEvents.push({
+    type: 'waterfall',
+    event: 'user-questions/request',
+    eventId: 'ev-multi-1',
+    agentId: 'session-r2',
+    request: { questions: [] },
+  })
+  await new Promise((r) => setTimeout(r, 20))
+
+  // 两个预存客户端都收到 waterfall 帧
+  assert.equal(tab1Frames.length, 1)
+  assert.equal(tab2Frames.length, 1)
+
+  // tab1 没有打开该会话，回传 next —— 不得提前向远端发送 next
+  await gateway.dispatchRpc('$events/result', {
+    args: { clientId: 'pre-client-1', eventId: 'ev-multi-1', outcome: { kind: 'next' } },
+  })
+  assert.equal(remoteDispatches.length, 0)
+
+  // tab2 作答 result —— 立即向远端转发，并通知其他客户端 cancel
+  await gateway.dispatchRpc('$events/result', {
+    args: { clientId: 'pre-client-2', eventId: 'ev-multi-1', outcome: { kind: 'result', value: { answers: [] } } },
+  })
+  assert.equal(remoteDispatches.length, 1)
+  assert.equal(remoteDispatches[0].payload.args.clientId, 'remote-c2')
+
+  // 未决问题在 unbindHost 时应向本机补发 cancel 帧，防止卡住面板
+  remoteEvents.push({
+    type: 'waterfall',
+    event: 'approval/request',
+    eventId: 'ev-dangling',
+    agentId: 'session-r2',
+    request: { toolName: 'bash' },
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  router.unbindHost('mbp-2')
+  await new Promise((r) => setTimeout(r, 20))
+  assert.ok(tab1Frames.some((f) => f.type === 'cancel' && f.eventId === 'ev-dangling'))
+  assert.ok(tab2Frames.some((f) => f.type === 'cancel' && f.eventId === 'ev-dangling'))
+
+  dispose()
+})
+

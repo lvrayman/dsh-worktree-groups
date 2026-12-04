@@ -3575,6 +3575,7 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
         key: 'ds-remote-sections',
         searchQuery: query,
         activeSessionId: currentSessionId,
+        liveSessionsById: sessionsSnapshot?.byId as Readonly<Record<string, Record<string, unknown>>> | undefined,
         onOpenNativeRemoteSession: (target: RemoteSessionTarget) => {
           sharedRemoteViewStore.setActive(null)
           try { bridge?.closeRemotePanel?.() } catch { /* 忽略面板切换异常 */ }
@@ -3781,6 +3782,7 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
       key: 'ds-remote-sections',
       searchQuery: query,
       activeSessionId: currentSessionId,
+      liveSessionsById: sessionsSnapshot?.byId as Readonly<Record<string, Record<string, unknown>>> | undefined,
       onOpenNativeRemoteSession: (target: RemoteSessionTarget) => {
         sharedRemoteViewStore.setActive(null)
         try { bridge?.closeRemotePanel?.() } catch { /* 忽略面板切换异常 */ }

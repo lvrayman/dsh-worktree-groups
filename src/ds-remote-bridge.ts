@@ -898,6 +898,7 @@ export function createDsRemoteHostManager(
         }
         bindTreeEntities(trimmed, treeData, workspaces)
         ensureRouterInstalled()
+        router.attachHostEvents(trimmed)
         st.fetchedAt = Date.now()
         delete st.error
         delete st.errorCode
@@ -941,6 +942,9 @@ export function createDsRemoteHostManager(
       router.bindSession(hostId, sessionId, input.workspaceId)
       const st = states.get(hostId)
       const hasLiveGateway = st?.liveGateway !== undefined
+      if (routerReady && hasLiveGateway) {
+        router.attachHostEvents(hostId)
+      }
       return {
         ok: true,
         nativeRouting: routerReady && hasLiveGateway,
@@ -1085,6 +1089,9 @@ export function createDsRemoteHostManager(
               if (sessionId !== '') {
                 const routerReady = ensureRouterInstalled()
                 router.bindSession(hostId, sessionId, workspaceId)
+                if (routerReady) {
+                  router.attachHostEvents(hostId)
+                }
                 return { ok: true, sessionId, nativeRouting: routerReady }
               }
             }

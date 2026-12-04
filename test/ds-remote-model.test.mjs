@@ -2,16 +2,21 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  applyRemoteLiveSessions,
   createRemoteSessionProjector,
   createRemoteViewStore,
+  DEFAULT_NEW_REMOTE_SESSION_TITLE,
   doesRemoteSessionNeedInput,
   filterRemoteProjects,
   filterRemoteWorkspaces,
+  findRemoteHostForSession,
   insertOptimisticRemoteSession,
   isRemoteSessionRunning,
   loadPinnedRemoteHosts,
   parseRemoteSessionRecords,
   pinRemoteHost,
+  remoteSessionNeedsSync,
+  resolveRemoteSessionDisplayTitle,
   savePinnedRemoteHosts,
   togglePinnedHostCollapsed,
   togglePinnedHostNonHarness,
@@ -754,6 +759,192 @@ test('ds-remote-model: attachConnectionPresets 通过 connection.rpc.call 拦截
   // 4. dispose 恢复原始 call
   projector.dispose()
   assert.equal(connectionSvc.rpc.call, origCall)
+})
+
+test('ds-remote-model: resolveRemoteSessionDisplayTitle 空白未命名会话显示新远端会话而非裸 sessionId', () => {
+  assert.equal(
+    resolveRemoteSessionDisplayTitle({ sessionId: 'session-1234', blank: true }),
+    DEFAULT_NEW_REMOTE_SESSION_TITLE,
+  )
+  assert.equal(
+    resolveRemoteSessionDisplayTitle({ sessionId: 'session-1234', blank: true, title: '   ' }),
+    DEFAULT_NEW_REMOTE_SESSION_TITLE,
+  )
+  assert.equal(
+    resolveRemoteSessionDisplayTitle({ sessionId: 'session-1234', blank: false, title: '远端已改名会话' }),
+    '远端已改名会话',
+  )
+  assert.equal(
+    resolveRemoteSessionDisplayTitle({ sessionId: 'session-1234', blank: false }),
+    'session-1234',
+  )
+})
+
+test('ds-remote-model: applyRemoteLiveSessions 同步远端标题与 blank:false 后切走不消失且不回退', () => {
+  const projects = [
+    {
+      key: '/repo/.git',
+      isGit: true,
+      title: 'ESIotKit',
+      mainPath: '/repo',
+      worktrees: [
+        {
+          path: '/repo',
+          branch: 'develop',
+          isMain: true,
+          exists: true,
+          workspaceId: 'ws-1',
+          title: 'develop',
+          sessions: [
+            { sessionId: 'session-new-1', updatedAt: 100, lastActivityAt: 100, running: false, blank: true },
+            { sessionId: 'session-old-1', updatedAt: 90, lastActivityAt: 90, running: false, blank: false, title: '旧会话' },
+          ],
+        },
+      ],
+      history: [],
+      flatSessions: [],
+    },
+  ]
+
+  // 1. 无变化时返回原引用
+  const noop = applyRemoteLiveSessions(projects, [], undefined)
+  assert.equal(noop.projects, projects)
+
+  // 2. 实时快照到达：blank 变为 false、标题同步为远端名称、running 变更
+  const patched = applyRemoteLiveSessions(projects, [], {
+    'session-new-1': {
+      id: 'session-new-1',
+      blank: false,
+      running: true,
+      title: '修复蓝牙重连问题',
+      updatedAt: 250,
+    },
+  })
+  assert.notEqual(patched.projects, projects)
+  const row = patched.projects[0].worktrees[0].sessions[0]
+  assert.equal(row.blank, false)
+  assert.equal(row.running, true)
+  assert.equal(row.title, '修复蓝牙重连问题')
+  assert.equal(row.updatedAt, 250)
+
+  // 3. 切到其他会话后，刚才新建并开始过的会话不会因为残留 blank:true 而消失
+  const visibleAfterSwitch = filterRemoteProjects(patched.projects, '', [], 'session-other-local')
+  assert.deepEqual(
+    visibleAfterSwitch[0].worktrees[0].sessions.map((s) => ({ id: s.sessionId, title: s.title })),
+    [
+      { id: 'session-new-1', title: '修复蓝牙重连问题' },
+      { id: 'session-old-1', title: '旧会话' },
+    ],
+  )
+
+  // 4. 占位标题 '新远端会话' 不得覆盖已有正式标题，且非 blank 会话不得倒退为 blank:true
+  const guarded = applyRemoteLiveSessions(patched.projects, [], {
+    'session-new-1': {
+      id: 'session-new-1',
+      blank: true,
+      running: false,
+      title: DEFAULT_NEW_REMOTE_SESSION_TITLE,
+      updatedAt: 120,
+    },
+  })
+  const guardedRow = guarded.projects[0].worktrees[0].sessions[0]
+  assert.equal(guardedRow.blank, false)
+  assert.equal(guardedRow.title, '修复蓝牙重连问题')
+  assert.equal(guardedRow.running, false)
+  assert.equal(guardedRow.updatedAt, 250)
+})
+
+test('ds-remote-model: RemoteSessionProjector 空白占位标题不污染 byId.title 且同步回写远端新标题与 blank:false', () => {
+  let state = { ids: [], byId: {}, phase: 'ready', projectionsBySession: {} }
+  let currentSnap = { running: false, blank: true }
+  let currentProj = undefined
+  const scopes = new Map()
+  const sessionSvc = {
+    list: { getSnapshot: () => state, set: (next) => { state = next } },
+    manager: {
+      get: () => ({ handleBlank() {}, getSnapshot: () => currentSnap }),
+      projectionValues: () => currentProj,
+    },
+    scopes,
+    retentionSnapshot: (id) => scopes.get(id)?.retention ?? { retainedBy: {} },
+    projectList() {
+      state = { ids: [], byId: {}, phase: 'ready', projectionsBySession: {} }
+    },
+  }
+
+  const projector = createRemoteSessionProjector()
+  projector.prepareForNativeOpen(sessionSvc, 'session-r-new', {
+    hostId: 'host-1',
+    blank: true,
+    title: DEFAULT_NEW_REMOTE_SESSION_TITLE,
+  })
+  // 空白阶段：displayTitle 为占位文案，但 title 不应被占位文案污染
+  assert.equal(state.byId['session-r-new']?.displayTitle, DEFAULT_NEW_REMOTE_SESSION_TITLE)
+  assert.equal(state.byId['session-r-new']?.title, undefined)
+  assert.equal(state.byId['session-r-new']?.blank, true)
+
+  // 远端会话开始并产生正式标题
+  scopes.set('session-r-new', {
+    retention: { retainedBy: { mainView: 1 } },
+    session: { getSnapshot: () => currentSnap },
+  })
+  currentSnap = { running: true, blank: false }
+  currentProj = { title: '远端自动生成标题' }
+  sessionSvc.projectList()
+  assert.equal(state.byId['session-r-new']?.blank, false)
+  assert.equal(state.byId['session-r-new']?.running, true)
+  assert.equal(state.byId['session-r-new']?.title, '远端自动生成标题')
+  assert.equal(state.byId['session-r-new']?.displayTitle, '远端自动生成标题')
+
+  // 即使后续 projectionValues 暂不可用，已回写的 meta 也不应倒退回 blank:true 或丢失标题
+  currentSnap = { running: false }
+  currentProj = undefined
+  sessionSvc.projectList()
+  assert.equal(state.byId['session-r-new']?.blank, false)
+  assert.equal(state.byId['session-r-new']?.title, '远端自动生成标题')
+
+  projector.dispose()
+})
+
+test('ds-remote-model: findRemoteHostForSession 与 remoteSessionNeedsSync 精确定位主机并判定同步时机', () => {
+  const runtimeByHost = {
+    'host-a': {
+      phase: 'connected',
+      projects: [
+        {
+          key: '/repo/.git',
+          isGit: true,
+          title: 'Repo',
+          mainPath: '/repo',
+          worktrees: [
+            {
+              path: '/repo',
+              branch: 'main',
+              isMain: true,
+              exists: true,
+              title: 'main',
+              sessions: [
+                { sessionId: 'session-blank-1', updatedAt: 100, running: false, blank: true },
+                { sessionId: 'session-done-1', updatedAt: 90, running: false, blank: false, title: '已完成会话' },
+                { sessionId: 'session-run-1', updatedAt: 95, running: true, blank: false, title: '运行中会话' },
+              ],
+            },
+          ],
+          history: [],
+          flatSessions: [],
+        },
+      ],
+      ungrouped: [],
+    },
+  }
+
+  assert.equal(findRemoteHostForSession(runtimeByHost, 'session-blank-1'), 'host-a')
+  assert.equal(findRemoteHostForSession(runtimeByHost, 'blank-1'), 'host-a')
+  assert.equal(findRemoteHostForSession(runtimeByHost, 'session-local-x'), undefined)
+
+  assert.equal(remoteSessionNeedsSync(runtimeByHost['host-a'], 'session-blank-1'), true)
+  assert.equal(remoteSessionNeedsSync(runtimeByHost['host-a'], 'session-run-1'), true)
+  assert.equal(remoteSessionNeedsSync(runtimeByHost['host-a'], 'session-done-1'), false)
 })
 
 
