@@ -7,6 +7,7 @@ import {
   doesRemoteSessionNeedInput,
   filterRemoteProjects,
   filterRemoteWorkspaces,
+  insertOptimisticRemoteSession,
   isRemoteSessionRunning,
   loadPinnedRemoteHosts,
   parseRemoteSessionRecords,
@@ -373,6 +374,386 @@ test('ds-remote-model: attachModelDirectories 为远端会话替换按 hostId �
   // 4. dispose 恢复原始 directoryFor
   projector.dispose()
   assert.equal(modelDirs.directoryFor, origDirFor)
+})
+
+test('ds-remote-model: filterRemoteProjects 保留当前激活的新建 blank 会话并隐藏其他空白会话', () => {
+  const projects = [
+    {
+      key: '/repo/.git',
+      isGit: true,
+      title: 'ESIotKit',
+      mainPath: '/repo',
+      worktrees: [
+        {
+          path: '/repo',
+          branch: 'develop',
+          isMain: true,
+          exists: true,
+          workspaceId: 'ws-1',
+          title: 'develop',
+          sessions: [
+            { sessionId: 'session-active-blank', updatedAt: 300, lastActivityAt: 300, running: false, blank: true },
+            { sessionId: 'session-other-blank', updatedAt: 250, lastActivityAt: 250, running: false, blank: true },
+            { sessionId: 'session-normal', updatedAt: 200, lastActivityAt: 200, running: false, blank: false, title: 'Normal' },
+          ],
+        },
+      ],
+      history: [],
+      flatSessions: [],
+    },
+  ]
+
+  const filtered = filterRemoteProjects(projects, '', [], 'session-active-blank')
+  assert.deepEqual(
+    filtered[0].worktrees[0].sessions.map((s) => s.sessionId),
+    ['session-active-blank', 'session-normal'],
+  )
+
+  // 无前缀的 bare id 也应匹配
+  const filteredBare = filterRemoteProjects(projects, '', [], 'active-blank')
+  assert.deepEqual(
+    filteredBare[0].worktrees[0].sessions.map((s) => s.sessionId),
+    ['session-active-blank', 'session-normal'],
+  )
+})
+
+test('ds-remote-model: insertOptimisticRemoteSession 立即将新建会话插入对应 worktree 或非 git 项目顶部且不重复', () => {
+  const projects = [
+    {
+      key: '/repo/.git',
+      isGit: true,
+      title: 'ESIotKit',
+      mainPath: '/repo',
+      worktrees: [
+        {
+          path: '/repo',
+          branch: 'develop',
+          isMain: true,
+          exists: true,
+          workspaceId: 'ws-1',
+          title: 'develop',
+          sessions: [{ sessionId: 'session-old', updatedAt: 100, lastActivityAt: 100, running: false, blank: false, title: 'Old' }],
+        },
+      ],
+      history: [],
+      flatSessions: [],
+    },
+    {
+      key: 'ws:ws-flat',
+      isGit: false,
+      title: 'AnyWork',
+      mainPath: '/flat',
+      worktrees: [],
+      history: [],
+      flatSessions: [],
+    },
+  ]
+
+  const updated = insertOptimisticRemoteSession(projects, {
+    workspaceId: 'ws-1',
+    path: '/repo',
+    sessionId: 'session-new-1',
+    title: '新远端会话',
+    now: 500,
+  })
+  assert.deepEqual(
+    updated[0].worktrees[0].sessions.map((s) => s.sessionId),
+    ['session-new-1', 'session-old'],
+  )
+  assert.equal(updated[0].worktrees[0].sessions[0].blank, true)
+
+  // 重复插入同一 sessionId 不重复追加
+  const deduped = insertOptimisticRemoteSession(updated, {
+    workspaceId: 'ws-1',
+    path: '/repo',
+    sessionId: 'session-new-1',
+    title: '新远端会话',
+    now: 600,
+  })
+  assert.equal(deduped[0].worktrees[0].sessions.length, 2)
+
+  // 非 git 项目写入 flatSessions
+  const flatUpdated = insertOptimisticRemoteSession(updated, {
+    workspaceId: 'ws-flat',
+    path: '/flat',
+    sessionId: 'session-flat-1',
+    title: '新远端会话',
+    now: 700,
+  })
+  assert.deepEqual(
+    flatUpdated[1].flatSessions.map((s) => s.sessionId),
+    ['session-flat-1'],
+  )
+})
+
+test('ds-remote-model: prepareForNativeOpen 透传 blank:true 支持新建空白远端会话选预设，且随快照转非空白', () => {
+  let state = {
+    ids: ['local-1'],
+    byId: { 'local-1': { id: 'local-1', retainedBy: {}, blank: false } },
+    phase: 'ready',
+    projectionsBySession: {},
+  }
+  const scopes = new Map()
+  const blankCalls = []
+  let snapBlank = true
+  const sessionSvc = {
+    list: {
+      getSnapshot: () => state,
+      set: (next) => { state = next },
+    },
+    manager: {
+      get: (id) => ({
+        handleBlank: (b) => blankCalls.push([id, b]),
+        getSnapshot: () => ({ running: false, blank: snapBlank }),
+      }),
+      projectionValues: () => ({ agentPreset: 'default' }),
+    },
+    scopes,
+    retentionSnapshot: (id) => scopes.get(id)?.retention ?? { retainedBy: {} },
+    projectList() {
+      state = {
+        ids: ['local-1'],
+        byId: { 'local-1': { id: 'local-1', retainedBy: {}, blank: false } },
+        phase: 'ready',
+        projectionsBySession: {},
+      }
+    },
+  }
+
+  const projector = createRemoteSessionProjector()
+  projector.prepareForNativeOpen(sessionSvc, 'session-new-remote', {
+    hostId: 'host-mbp14',
+    blank: true,
+    title: '新远端会话',
+    cwd: '/repo',
+  })
+
+  assert.deepEqual(blankCalls, [['session-new-remote', true]])
+  assert.equal(state.byId['session-new-remote']?.blank, true)
+
+  // 首轮发消息后快照 blank 变为 false，projectList 应同步更新为 false
+  scopes.set('session-new-remote', {
+    retention: { retainedBy: { mainView: 1 } },
+    session: { getSnapshot: () => ({ running: false, blank: snapBlank }) },
+  })
+  snapBlank = false
+  sessionSvc.projectList()
+  assert.equal(state.byId['session-new-remote']?.blank, false)
+
+  projector.dispose()
+})
+
+test('ds-remote-model: attachAgentPresets 在远端主视图会话激活时返回远端预设列表，本地会话透传本地列表', async () => {
+  let state = {
+    ids: ['local-1'],
+    byId: {
+      'local-1': { id: 'local-1', retainedBy: { mainView: 1 }, blank: true },
+    },
+  }
+  const sessionSvc = {
+    list: {
+      getSnapshot: () => state,
+      set: (next) => { state = next },
+    },
+    scopes: new Map(),
+  }
+  const localPresets = { ok: true, value: { presets: [{ id: 'local-default', isDefault: true }] } }
+  const origList = async () => localPresets
+  const remoteSvc = {
+    agentPresets: { list: origList },
+  }
+  const fetchedHosts = []
+
+  const projector = createRemoteSessionProjector()
+  projector.attachAgentPresets(remoteSvc, sessionSvc, async (hostId) => {
+    fetchedHosts.push(hostId)
+    return { presets: [{ id: 'remote-coder', name: 'Remote Coder', isDefault: true }] }
+  })
+
+  // 1. 当前主视图为本地会话时，走本地 list
+  const localRes = await remoteSvc.agentPresets.list()
+  assert.deepEqual(localRes, localPresets)
+  assert.deepEqual(fetchedHosts, [])
+
+  // 2. 打开远端会话并进入 mainView 后，走远端主机预设列表
+  projector.prepareForNativeOpen(sessionSvc, 'session-remote-preset', {
+    hostId: 'host-mbp14',
+    blank: true,
+  })
+  state = {
+    ...state,
+    byId: {
+      'local-1': { id: 'local-1', retainedBy: {}, blank: false },
+      'session-remote-preset': { id: 'session-remote-preset', retainedBy: { mainView: 1 }, blank: true },
+    },
+  }
+  const remoteRes = await remoteSvc.agentPresets.list()
+  assert.equal(remoteRes.ok, true)
+  assert.equal(remoteRes.value.presets[0].id, 'remote-coder')
+  assert.deepEqual(fetchedHosts, ['host-mbp14'])
+
+  // 3. dispose 恢复原始 list
+  projector.dispose()
+  assert.equal(remoteSvc.agentPresets.list, origList)
+})
+
+test('ds-remote-model: attachAgentPresets 兼容 DSH RemoteNamespace 的 getter-only list 属性且不抛 TypeError', async () => {
+  let state = {
+    ids: ['local-1'],
+    byId: {
+      'session-remote-getter': { id: 'session-remote-getter', retainedBy: { mainView: 1 }, blank: true },
+    },
+  }
+  const sessionSvc = {
+    list: { getSnapshot: () => state, set: (next) => { state = next } },
+    scopes: new Map(),
+  }
+  const localPresets = { ok: true, value: { presets: [{ id: 'local-only' }] } }
+  const ap = {}
+  Object.defineProperty(ap, 'list', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return async () => localPresets
+    },
+  })
+  const remoteSvc = { agentPresets: ap }
+
+  const projector = createRemoteSessionProjector()
+  projector.prepareForNativeOpen(sessionSvc, 'session-remote-getter', {
+    hostId: 'host-mbp14',
+    blank: true,
+  })
+  // 不得抛出 "Cannot set property list of #<Object> which has only a getter"
+  projector.attachAgentPresets(remoteSvc, sessionSvc, async () => ({
+    presets: [{ id: 'remote-ptc', isDefault: true }],
+  }))
+
+  const remoteRes = await remoteSvc.agentPresets.list()
+  assert.equal(remoteRes.ok, true)
+  assert.equal(remoteRes.value.presets[0].id, 'remote-ptc')
+
+  // 切回本地会话后走原 getter
+  state = { ids: ['local-1'], byId: { 'local-1': { id: 'local-1', retainedBy: { mainView: 1 }, blank: true } } }
+  const localRes = await remoteSvc.agentPresets.list()
+  assert.deepEqual(localRes, localPresets)
+
+  // dispose 恢复原 getter 描述符
+  projector.dispose()
+  const desc = Object.getOwnPropertyDescriptor(ap, 'list')
+  assert.equal(typeof desc?.get, 'function')
+  assert.deepEqual(await remoteSvc.agentPresets.list(), localPresets)
+})
+
+test('ds-remote-model: attachWorkspaces 为激活的远端会话投影虚拟工作区到 workspaces.model，释放后自动清除', () => {
+  const localItem = { workspaceId: 'ws-local', path: '/local/repo', title: 'local-repo', sessionIds: ['local-1'] }
+  const scopes = new Map()
+  let invalidated = 0
+  const model = {
+    items: [localItem],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    state: 'ready',
+    phase: 'ready',
+    error: null,
+    buildSnapshot() {
+      return {
+        items: this.items,
+        archivedSessionIds: this.archivedSessionIds,
+        pinnedSessionIds: this.pinnedSessionIds,
+        state: this.state,
+        phase: this.phase,
+        error: this.error,
+      }
+    },
+    invalidate() {
+      invalidated += 1
+    },
+  }
+  const workspacesSvc = { model, list: model }
+  const sessionSvc = {
+    list: { getSnapshot: () => ({ ids: ['local-1'], byId: {} }), set: () => {} },
+    scopes,
+  }
+
+  const projector = createRemoteSessionProjector()
+  projector.attachWorkspaces(workspacesSvc)
+
+  // 未打开远端会话时只有本地工作区
+  assert.deepEqual(model.buildSnapshot().items.map((w) => w.workspaceId), ['ws-local'])
+
+  // 打开远端空白会话后，workspaces.model 快照包含虚拟远端工作区（供 ConversationContent 匹配 chipTitle 并解除 inert）
+  projector.prepareForNativeOpen(sessionSvc, 'session-remote-ws-1', {
+    hostId: 'host-mbp14',
+    workspaceId: 'ws-remote-1',
+    workspaceTitle: 'ESIotKit · develop',
+    cwd: '/Users/anker/Documents/Project/Mega/ESIotKit',
+    blank: true,
+  })
+  assert.ok(invalidated >= 1)
+  scopes.set('session-remote-ws-1', { retention: { retainedBy: { mainView: 1 } } })
+  const snapWithRemote = model.buildSnapshot()
+  const remoteWs = snapWithRemote.items.find((w) => w.sessionIds.includes('session-remote-ws-1'))
+  assert.ok(remoteWs)
+  assert.equal(remoteWs.workspaceId, 'ws-remote-1')
+  assert.equal(remoteWs.title, 'ESIotKit · develop')
+  assert.equal(remoteWs.path, '/Users/anker/Documents/Project/Mega/ESIotKit')
+
+  // 切回本地并释放远端 scope 后，虚拟远端工作区自动消失
+  scopes.delete('session-remote-ws-1')
+  const snapAfter = model.buildSnapshot()
+  assert.deepEqual(snapAfter.items.map((w) => w.workspaceId), ['ws-local'])
+
+  projector.dispose()
+})
+
+test('ds-remote-model: attachConnectionPresets 通过 connection.rpc.call 拦截 agentPresets/list 并按远端主机返回预设', async () => {
+  let state = {
+    ids: ['local-1'],
+    byId: {
+      'session-remote-rpc': { id: 'session-remote-rpc', retainedBy: { mainView: 1 }, blank: true },
+    },
+  }
+  const sessionSvc = {
+    list: { getSnapshot: () => state, set: (next) => { state = next } },
+    scopes: new Map([['session-remote-rpc', { retention: { retainedBy: { mainView: 1 } } }]]),
+  }
+  const localCalls = []
+  const origCall = async (path, endpoint, payload) => {
+    localCalls.push({ path, endpoint, payload })
+    return { ok: true, value: { presets: [{ id: 'local-default' }] } }
+  }
+  const connectionSvc = { rpc: { call: origCall } }
+
+  const projector = createRemoteSessionProjector()
+  projector.prepareForNativeOpen(sessionSvc, 'session-remote-rpc', {
+    hostId: 'host-mbp14',
+    blank: true,
+  })
+  projector.attachConnectionPresets(connectionSvc, sessionSvc, async (hostId) => ({
+    presets: [{ id: 'dispatcher', name: '调度模式', isDefault: false }, { id: 'ptc', isDefault: true }],
+  }))
+
+  // 1. 远端会话激活时，agentPresets/list 返回远端预设
+  const remoteRes = await connectionSvc.rpc.call('/api', 'agentPresets/list', { args: {} })
+  assert.equal(remoteRes.ok, true)
+  assert.equal(remoteRes.value.presets[0].id, 'dispatcher')
+  assert.equal(localCalls.length, 0)
+
+  // 2. 其他 endpoint 正常透传
+  await connectionSvc.rpc.call('/api', 'commands/list', { args: {} })
+  assert.equal(localCalls.length, 1)
+
+  // 3. 切回本地会话后，agentPresets/list 透传本地
+  state = { ids: ['local-1'], byId: { 'local-1': { id: 'local-1', retainedBy: { mainView: 1 }, blank: true } } }
+  sessionSvc.scopes.clear()
+  const localRes = await connectionSvc.rpc.call('/api', 'agentPresets/list', { args: {} })
+  assert.equal(localRes.value.presets[0].id, 'local-default')
+  assert.equal(localCalls.length, 2)
+
+  // 4. dispose 恢复原始 call
+  projector.dispose()
+  assert.equal(connectionSvc.rpc.call, origCall)
 })
 
 

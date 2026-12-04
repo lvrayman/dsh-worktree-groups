@@ -309,20 +309,49 @@ function createBridge(ctx: Context, remoteProjector: RemoteSessionProjector): Si
       // 注入远端主机的模型目录，既让原生主对话界面与模型下拉完全指向远端，又不污染本地。
       const sessionSvc = sessions()
       const modelDirs = serviceOf(ctx, 'modelDirectories')
-      remoteProjector.attachModelDirectories(modelDirs, async (hostId) => {
+      try {
+        remoteProjector.attachModelDirectories(modelDirs, async (hostId) => {
+          const resp = await fetch(
+            `/dsh-worktree-groups/ds-remote/model-catalog?hostId=${encodeURIComponent(hostId)}`,
+            { method: 'GET' },
+          )
+          const text = await resp.text()
+          const data = text.trim() === '' ? {} : (JSON.parse(text) as Record<string, unknown>)
+          if (data['ok'] !== true || typeof data['catalog'] !== 'object' || data['catalog'] === null) {
+            throw new Error(typeof data['message'] === 'string' ? data['message'] : '获取远端模型目录失败')
+          }
+          return data['catalog'] as Record<string, unknown>
+        })
+      } catch {
+        // 模型目录增强失败不阻断会话打开
+      }
+      try {
+        remoteProjector.attachWorkspaces(workspaces())
+      } catch {
+        // 虚拟工作区投影失败不阻断会话打开
+      }
+      const fetchRemotePresets = async (hostId: string) => {
         const resp = await fetch(
-          `/dsh-worktree-groups/ds-remote/model-catalog?hostId=${encodeURIComponent(hostId)}`,
+          `/dsh-worktree-groups/ds-remote/presets?hostId=${encodeURIComponent(hostId)}`,
           { method: 'GET' },
         )
         const text = await resp.text()
         const data = text.trim() === '' ? {} : (JSON.parse(text) as Record<string, unknown>)
-        if (data['ok'] !== true || typeof data['catalog'] !== 'object' || data['catalog'] === null) {
-          throw new Error(typeof data['message'] === 'string' ? data['message'] : '获取远端模型目录失败')
+        if (data['ok'] !== true || !Array.isArray(data['presets'])) {
+          throw new Error(typeof data['message'] === 'string' ? data['message'] : '获取远端预设列表失败')
         }
-        return data['catalog'] as Record<string, unknown>
-      })
+        return { presets: data['presets'] as unknown[] }
+      }
+      try {
+        remoteProjector.attachConnectionPresets(serviceOf(ctx, 'connection'), sessionSvc, fetchRemotePresets)
+      } catch {
+        // 预设目录 RPC 拦截失败不阻断会话打开
+      }
       remoteProjector.prepareForNativeOpen(sessionSvc, sessionId, {
         ...(options?.hostId !== undefined ? { hostId: options.hostId } : {}),
+        ...(options?.workspaceId !== undefined ? { workspaceId: options.workspaceId } : {}),
+        ...(options?.workspaceTitle !== undefined ? { workspaceTitle: options.workspaceTitle } : {}),
+        ...(options?.blank !== undefined ? { blank: options.blank } : {}),
         ...(options?.title !== undefined ? { title: options.title } : {}),
         ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
       })

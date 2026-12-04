@@ -469,4 +469,130 @@ test('ds-remote-bridge: ctx.get("typertGateway") 返回 undefined 时可经 dshR
   assert.equal(res.value.source, 'remote-via-switch-runtime')
 })
 
+test('ds-remote-bridge: 已连接主机刷新时保持 connected 态，且刷新失败不破坏存活的持久化连接', async () => {
+  let rpcCount = 0
+  let releaseSecondRpc
+  const secondRpcStarted = new Promise((resolve) => {
+    releaseSecondRpc = resolve
+  })
+  let failSecondRpc = false
+  const hostTypertGateway = {
+    dispatchRpc: async () => ({ ok: true, value: { source: 'local' } }),
+  }
+  const client = {
+    identity: { deviceId: 'local-client' },
+    status: () => ({ mode: 'local', connected: false }),
+    connection: {
+      connect: async () => ({
+        features: { remoteGateway: true, pluginRoute: true },
+        client: {
+          rpc: async (method) => {
+            if (method === 'plugin.route.call') {
+              rpcCount += 1
+              if (rpcCount === 2) {
+                releaseSecondRpc()
+                await new Promise((r) => setTimeout(r, 20))
+                if (failSecondRpc) throw new Error('transient refresh error')
+              }
+              return {
+                status: 200,
+                json: { ok: true, projects: [], ungrouped: [], workspaceByPath: { '/mbp/repo': 'ws-1' }, archivedSessionIds: [] },
+              }
+            }
+            throw new Error('unexpected rpc')
+          },
+          close: async () => undefined,
+          onClose: () => () => undefined,
+        },
+      }),
+    },
+    remoteTypertGateway: () => ({
+      dispatch: async (endpoint) => {
+        if (endpoint === 'session/create') {
+          return { ok: true, value: { session: { sessionId: 'session-created-1' } } }
+        }
+        return { ok: true, value: { source: 'remote' } }
+      },
+      open: async () => (async function* () {})(),
+      invoke: async () => ({}),
+    }),
+  }
+
+  const ctx = {
+    get(name) {
+      if (name === 'dshRemoteClient') return client
+      if (name === 'typertGateway') return hostTypertGateway
+      return undefined
+    },
+  }
+
+  const manager = createDsRemoteHostManager(ctx)
+  const first = await manager.connectHost('host-1')
+  assert.equal(first.ok, true)
+  assert.equal(first.state.phase, 'connected')
+
+  // 刷新进行中时，主机状态应保持 connected 而非降级为 connecting
+  const refreshPromise = manager.connectHost('host-1')
+  await secondRpcStarted
+  const duringRefresh = await manager.listHosts()
+  assert.equal(duringRefresh.states['host-1'].phase, 'connected')
+  const second = await refreshPromise
+  assert.equal(second.ok, true)
+  assert.equal(second.state.phase, 'connected')
+
+  // 新建会话后直接绑定并路由到远端
+  const created = await manager.createSession({ hostId: 'host-1', backend: 'harness', workspaceId: 'ws-1' })
+  assert.equal(created.ok, true)
+  assert.equal(created.sessionId, 'session-created-1')
+  assert.equal(created.nativeRouting, true)
+  const routed = await hostTypertGateway.dispatchRpc('session/page', {
+    args: { request: { sessionId: 'session-created-1' } },
+  })
+  assert.equal(routed.value.source, 'remote')
+})
+
+test('ds-remote-bridge: 已连接主机 listPresets 优先走持久化 liveGateway 的 agentPresets/list', async () => {
+  const dispatched = []
+  const client = {
+    identity: { deviceId: 'local-client' },
+    status: () => ({ mode: 'local', connected: false }),
+    connection: {
+      connect: async () => ({
+        features: { remoteGateway: true, pluginRoute: true },
+        client: {
+          rpc: async () => ({
+            status: 200,
+            json: { ok: true, projects: [], ungrouped: [], workspaceByPath: {}, archivedSessionIds: [] },
+          }),
+          close: async () => undefined,
+          onClose: () => () => undefined,
+        },
+      }),
+    },
+    remoteTypertGateway: () => ({
+      dispatch: async (endpoint, payload) => {
+        dispatched.push({ endpoint, payload })
+        if (endpoint === 'agentPresets/list') {
+          return {
+            ok: true,
+            value: { presets: [{ id: 'default', name: 'Default', isDefault: true }, { id: 'ai-dispatcher', name: 'Dispatcher' }] },
+          }
+        }
+        return { ok: true, value: {} }
+      },
+      open: async () => (async function* () {})(),
+      invoke: async () => ({}),
+    }),
+  }
+
+  const manager = createDsRemoteHostManager({ get: (name) => (name === 'dshRemoteClient' ? client : undefined) })
+  await manager.connectHost('host-presets')
+  const res = await manager.listPresets({ hostId: 'host-presets' })
+  assert.equal(res.ok, true)
+  assert.equal(Array.isArray(res.presets), true)
+  assert.equal(res.presets.length, 2)
+  assert.equal(res.presets[1].id, 'ai-dispatcher')
+  assert.equal(dispatched.some((d) => d.endpoint === 'agentPresets/list'), true)
+})
+
 

@@ -3485,11 +3485,17 @@ export function registerRoutes(ctx: Context): void {
   })
 
   register(ROUTE_PATHS.dsRemotePresets, 'ds-remote-presets', async (req, res) => {
-    const body = await readBody(req)
-    const workspaceId = bodyString(body, 'workspaceId')
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    let hostId = url.searchParams.get('hostId') ?? ''
+    let workspaceId = url.searchParams.get('workspaceId') ?? undefined
+    if (hostId === '' && req.method === 'POST') {
+      const body = await readBody(req)
+      hostId = bodyString(body, 'hostId') ?? ''
+      workspaceId = bodyString(body, 'workspaceId')
+    }
     const result = await dsRemote.listPresets({
-      hostId: bodyString(body, 'hostId') ?? '',
-      ...(workspaceId !== undefined ? { workspaceId } : {}),
+      hostId,
+      ...(workspaceId !== undefined && workspaceId !== '' ? { workspaceId } : {}),
     })
     json(res, 200, result)
   })

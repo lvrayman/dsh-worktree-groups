@@ -18,6 +18,7 @@ import {
   filterRemoteProjects,
   filterRemoteWorkspaces,
   filterVisibleRemoteTreeSessions,
+  insertOptimisticRemoteSession,
   loadPinnedRemoteHosts,
   pinRemoteHost,
   remoteWorkspaceKey,
@@ -585,6 +586,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   const [discoveredHosts, setDiscoveredHosts] = useState<DiscoveredHost[]>([])
 
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const connectSeqRef = useRef<Record<string, number>>({})
 
   useEffect(() => {
     return sharedRemoteViewStore.subscribe(() => {
@@ -673,24 +675,31 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   }, [])
 
   const connectHost = useCallback(
-    async (hostId: string) => {
-      setRuntimeByHost((prev) => ({
-        ...prev,
-        [hostId]: {
-          phase: 'connecting',
-          workspaces: prev[hostId]?.workspaces ?? [],
-          ...(prev[hostId]?.treeMode !== undefined ? { treeMode: prev[hostId]!.treeMode } : {}),
-          ...(prev[hostId]?.projects !== undefined ? { projects: prev[hostId]!.projects } : {}),
-          ...(prev[hostId]?.ungrouped !== undefined ? { ungrouped: prev[hostId]!.ungrouped } : {}),
-          ...(prev[hostId]?.workspaceByPath !== undefined ? { workspaceByPath: prev[hostId]!.workspaceByPath } : {}),
-          ...(prev[hostId]?.archivedSessionIds !== undefined
-            ? { archivedSessionIds: prev[hostId]!.archivedSessionIds }
-            : {}),
-        },
-      }))
-      updatePinned((prev) => togglePinnedHostCollapsed(prev, hostId, false))
+    async (hostId: string, options?: { silent?: boolean }) => {
+      const silent = options?.silent === true
+      const seq = (connectSeqRef.current[hostId] ?? 0) + 1
+      connectSeqRef.current[hostId] = seq
+
+      if (!silent) {
+        setRuntimeByHost((prev) => ({
+          ...prev,
+          [hostId]: {
+            phase: 'connecting',
+            workspaces: prev[hostId]?.workspaces ?? [],
+            ...(prev[hostId]?.treeMode !== undefined ? { treeMode: prev[hostId]!.treeMode } : {}),
+            ...(prev[hostId]?.projects !== undefined ? { projects: prev[hostId]!.projects } : {}),
+            ...(prev[hostId]?.ungrouped !== undefined ? { ungrouped: prev[hostId]!.ungrouped } : {}),
+            ...(prev[hostId]?.workspaceByPath !== undefined ? { workspaceByPath: prev[hostId]!.workspaceByPath } : {}),
+            ...(prev[hostId]?.archivedSessionIds !== undefined
+              ? { archivedSessionIds: prev[hostId]!.archivedSessionIds }
+              : {}),
+          },
+        }))
+        updatePinned((prev) => togglePinnedHostCollapsed(prev, hostId, false))
+      }
       try {
         const res = await postJson(API.connect, { hostId })
+        if (connectSeqRef.current[hostId] !== seq) return
         const st = res['state'] as Record<string, Any> | undefined
         if (res['ok'] === true && st !== undefined) {
           setRuntimeByHost((prev) => ({
@@ -713,6 +722,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
             },
           }))
         } else {
+          // 静默刷新且服务端仍报告 connected 时，保持已连接态不闪烁
+          if (silent && st?.['phase'] === 'connected') return
           const msg =
             res['code'] === 'REMOTE_PLUGIN_UNAVAILABLE'
               ? '未检测到 ds-harness-remote 插件，请先安装并启用'
@@ -735,6 +746,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
           }))
         }
       } catch (err) {
+        if (connectSeqRef.current[hostId] !== seq) return
+        if (silent) return
         setRuntimeByHost((prev) => ({
           ...prev,
           [hostId]: {
@@ -850,6 +863,22 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         const sessionId = typeof res['sessionId'] === 'string' ? res['sessionId'] : ''
         if (res['ok'] === true && sessionId !== '') {
           setExpandedNodes((prev) => ({ ...prev, [input.key]: true }))
+          setRuntimeByHost((prev) => {
+            const cur = prev[host.hostId]
+            if (cur === undefined || !Array.isArray(cur.projects)) return prev
+            return {
+              ...prev,
+              [host.hostId]: {
+                ...cur,
+                projects: insertOptimisticRemoteSession(cur.projects, {
+                  workspaceId,
+                  path: input.path,
+                  sessionId,
+                  title: '新远端会话',
+                }),
+              },
+            }
+          })
           const target: RemoteSessionTarget = {
             hostId: host.hostId,
             hostName: host.name,
@@ -859,13 +888,14 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
             workspacePath: input.path,
             sessionId,
             sessionTitle: '新远端会话',
+            blank: true,
           }
           if (res['nativeRouting'] === true) {
             onOpenNativeRemoteSession(target)
           } else {
             void openTargetSession(target)
           }
-          void connectHost(host.hostId)
+          void connectHost(host.hostId, { silent: true })
         }
       } finally {
         setCreatingKey(null)
@@ -959,6 +989,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
             workspacePath: ctxInfo.workspacePath,
             sessionId: s.sessionId,
             sessionTitle: title,
+            blank: s.blank === true,
           }),
       })
     })
@@ -994,12 +1025,12 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
           (rt.treeMode === 'tier1' || rt.treeMode === 'tier2') && Array.isArray(rt.projects)
 
         const visibleProjects = hasWorktreeTree
-          ? filterRemoteProjects(rt.projects ?? [], searchQuery, rt.archivedSessionIds ?? [])
+          ? filterRemoteProjects(rt.projects ?? [], searchQuery, rt.archivedSessionIds ?? [], activeSessionId)
           : []
 
         const archivedSet = new Set(rt.archivedSessionIds ?? [])
         const visibleUngrouped = hasWorktreeTree
-          ? filterVisibleRemoteTreeSessions(rt.ungrouped ?? [], archivedSet).filter((s) => {
+          ? filterVisibleRemoteTreeSessions(rt.ungrouped ?? [], archivedSet, activeSessionId).filter((s) => {
               const q = searchQuery.trim().toLowerCase()
               return q === '' || (s.title ?? '').toLowerCase().includes(q) || s.sessionId.toLowerCase().includes(q)
             })
@@ -1049,7 +1080,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                       type: 'button',
                       onClick: () => {
                         setMenuHostId(null)
-                        void connectHost(host.hostId)
+                        void connectHost(host.hostId, { silent: true })
                       },
                       style: menuItemStyle,
                       children: '刷新工作区',
@@ -1143,7 +1174,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
           }
 
           // ── 三级 Worktree 树（Harness）──
-          if (isConnected || isError) {
+          if (isConnected || isError || (isConnecting && hasAnyVisibleContent)) {
             for (const proj of visibleProjects) {
               const projKey = `${host.hostId}|p:${proj.key}`
               const isProjOpen = expandedNodes[projKey] === true || searchQuery.trim() !== ''

@@ -141,6 +141,7 @@
 | 2026-12-04 | [修复远程能力透传缺失与远端新建 worktree 响应缺少 `worktreePath`](worklog/2026-12-04-remote-capabilities-and-worktree-path-fix.md) |
 | 2026-12-04 | [ds-harness-remote 侧栏独立远程主机分区需求澄清（Grill）](worklog/2026-12-04-ds-harness-remote-section-grill.md) |
 | 2026-12-04 | [ds-harness-remote 侧栏独立远程主机分区实现](worklog/2026-12-04-ds-harness-remote-section-impl.md)（[技术设计](design/2026-12-04-ds-harness-remote-section.md)） |
+| 2026-12-04 | [修复远程工作区点击新建会话导致闪断与新会话不显示](worklog/2026-12-04-remote-new-session-disconnect-fix.md) |
 
 ## 架构决策记录（ADR）
 

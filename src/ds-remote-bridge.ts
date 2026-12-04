@@ -778,12 +778,15 @@ export function createDsRemoteHostManager(
         }
       }
       const st = getOrCreateState(trimmed)
+      const isRefresh = st.phase === 'connected' && st.liveRemote !== undefined
       st.controller?.abort()
       const hostController = new AbortController()
       st.controller = hostController
-      st.phase = 'connecting'
-      delete st.error
-      delete st.errorCode
+      if (!isRefresh) {
+        st.phase = 'connecting'
+        delete st.error
+        delete st.errorCode
+      }
 
       const combined = signal !== undefined ? AbortSignal.any([signal, hostController.signal]) : hostController.signal
       const scoped = createScopedSignal(combined, 45_000)
@@ -902,9 +905,13 @@ export function createDsRemoteHostManager(
       } catch (error) {
         const classified = classifyRemoteError(error)
         if (st.controller === hostController) {
-          st.phase = 'error'
-          st.error = classified.message
-          st.errorCode = classified.code
+          if (isRefresh && st.liveRemote !== undefined) {
+            st.phase = 'connected'
+          } else {
+            st.phase = 'error'
+            st.error = classified.message
+            st.errorCode = classified.code
+          }
         }
         return { ok: false, state: snapshotOf(trimmed, st), code: classified.code, message: classified.message }
       } finally {
@@ -1076,8 +1083,9 @@ export function createDsRemoteHostManager(
                     ? nested['id']
                     : ''
               if (sessionId !== '') {
+                const routerReady = ensureRouterInstalled()
                 router.bindSession(hostId, sessionId, workspaceId)
-                return { ok: true, sessionId, nativeRouting: true }
+                return { ok: true, sessionId, nativeRouting: routerReady }
               }
             }
           }
@@ -1167,13 +1175,42 @@ export function createDsRemoteHostManager(
     },
 
     async listPresets(input, signal) {
-      if (!input.hostId?.trim()) {
+      const hostId = input.hostId?.trim() ?? ''
+      if (!hostId) {
         return { ok: false, code: 'INVALID_INPUT', message: 'hostId 不能为空' }
+      }
+      const st = states.get(hostId)
+      if (typeof st?.liveGateway?.dispatch === 'function') {
+        const scoped = createScopedSignal(signal, 20_000)
+        try {
+          const raw = await st.liveGateway.dispatch('agentPresets/list', { args: {} }, scoped.signal)
+          if (raw !== null && typeof raw === 'object') {
+            const rec = raw as Record<string, unknown>
+            if (rec['ok'] === true && rec['value'] !== null && typeof rec['value'] === 'object') {
+              const val = rec['value'] as Record<string, unknown>
+              return { ok: true, presets: Array.isArray(val['presets']) ? val['presets'] : [] }
+            }
+            if (rec['ok'] === false) {
+              const err = rec['error'] as Record<string, unknown> | undefined
+              return {
+                ok: false,
+                code: 'REMOTE_CALL_FAILED',
+                message: typeof err?.['message'] === 'string' ? err['message'] : '获取远端预设列表失败',
+              }
+            }
+          }
+          return { ok: false, code: 'REMOTE_CALL_FAILED', message: '远端预设列表响应异常' }
+        } catch (error) {
+          const classified = classifyRemoteError(error)
+          return { ok: false, code: classified.code, message: classified.message }
+        } finally {
+          scoped.cleanup()
+        }
       }
       return runTool(
         'remote_list_presets',
         {
-          hostId: input.hostId.trim(),
+          hostId,
           backend: 'harness',
           ...(typeof input.workspaceId === 'string' && input.workspaceId.trim() !== ''
             ? { workspaceId: input.workspaceId.trim() }
@@ -1184,18 +1221,53 @@ export function createDsRemoteHostManager(
     },
 
     async selectPreset(input, signal) {
-      if (!input.hostId?.trim() || !input.workspaceId?.trim() || !input.sessionId?.trim() || !input.preset?.trim()) {
+      const hostId = input.hostId?.trim() ?? ''
+      const workspaceId = input.workspaceId?.trim() ?? ''
+      const sessionId = input.sessionId?.trim() ?? ''
+      const preset = input.preset?.trim() ?? ''
+      if (!hostId || !workspaceId || !sessionId || !preset) {
         return { ok: false, code: 'INVALID_INPUT', message: '缺少预设切换必要参数' }
+      }
+      const st = states.get(hostId)
+      if (typeof st?.liveGateway?.dispatch === 'function') {
+        const scoped = createScopedSignal(signal, 20_000)
+        try {
+          const raw = await st.liveGateway.dispatch(
+            'agentPresets/select',
+            { args: { agentId: sessionId, agentPreset: preset } },
+            scoped.signal,
+          )
+          if (raw !== null && typeof raw === 'object') {
+            const rec = raw as Record<string, unknown>
+            if (rec['ok'] === true) {
+              return { ok: true, preset: typeof rec['value'] === 'string' ? rec['value'] : preset }
+            }
+            if (rec['ok'] === false) {
+              const err = rec['error'] as Record<string, unknown> | undefined
+              return {
+                ok: false,
+                code: 'REMOTE_CALL_FAILED',
+                message: typeof err?.['message'] === 'string' ? err['message'] : '切换预设失败',
+              }
+            }
+          }
+          return { ok: false, code: 'REMOTE_CALL_FAILED', message: '切换预设失败' }
+        } catch (error) {
+          const classified = classifyRemoteError(error)
+          return { ok: false, code: classified.code, message: classified.message }
+        } finally {
+          scoped.cleanup()
+        }
       }
       const res = await runTool(
         'remote_select_preset',
         {
-          hostId: input.hostId.trim(),
+          hostId,
           backend: 'harness',
-          workspaceId: input.workspaceId.trim(),
-          sessionId: input.sessionId.trim(),
+          workspaceId,
+          sessionId,
           operationId: generateOperationId('preset'),
-          preset: input.preset.trim(),
+          preset,
         },
         signal,
       )

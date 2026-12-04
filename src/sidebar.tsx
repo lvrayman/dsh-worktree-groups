@@ -252,7 +252,14 @@ export interface SidebarBridge {
   /** 在 DSH 原生会话窗口打开已绑定到远端主机的会话（先预热 `sessions.manager.get(id)`，不污染本地 `summaries`）。 */
   openNativeRemoteSession?(
     sessionId: string,
-    options?: { hostId?: string; blank?: boolean; title?: string; cwd?: string },
+    options?: {
+      hostId?: string
+      workspaceId?: string
+      workspaceTitle?: string
+      blank?: boolean
+      title?: string
+      cwd?: string
+    },
   ): void
 }
 
@@ -3575,7 +3582,9 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
           if (typeof bridge?.openNativeRemoteSession === 'function') {
             bridge.openNativeRemoteSession(target.sessionId, {
               hostId: target.hostId,
-              blank: false,
+              workspaceId: target.workspaceId,
+              workspaceTitle: target.workspaceTitle,
+              blank: target.blank === true,
               title: target.sessionTitle,
               cwd: target.workspacePath,
             })
@@ -3774,9 +3783,20 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
       activeSessionId: currentSessionId,
       onOpenNativeRemoteSession: (target: RemoteSessionTarget) => {
         sharedRemoteViewStore.setActive(null)
-        bridge?.closeRemotePanel?.()
+        try { bridge?.closeRemotePanel?.() } catch { /* 忽略面板切换异常 */ }
         setOptimisticSessionId(target.sessionId)
-        actions.openSession(target.sessionId)
+        if (typeof bridge?.openNativeRemoteSession === 'function') {
+          bridge.openNativeRemoteSession(target.sessionId, {
+            hostId: target.hostId,
+            workspaceId: target.workspaceId,
+            workspaceTitle: target.workspaceTitle,
+            blank: target.blank === true,
+            title: target.sessionTitle,
+            cwd: target.workspacePath,
+          })
+        } else {
+          actions.openSession(target.sessionId)
+        }
       },
       onOpenRemoteSession: (target: RemoteSessionTarget) => {
         sharedRemoteViewStore.setActive(target)

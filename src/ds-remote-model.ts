@@ -51,6 +51,7 @@ export interface RemoteSessionTarget {
   readonly workspacePath: string
   readonly sessionId: string
   readonly sessionTitle: string
+  readonly blank?: boolean
 }
 
 export interface RemoteChatMessage {
@@ -154,19 +155,91 @@ export function togglePinnedHostNonHarness(hosts: readonly PinnedRemoteHost[], h
   return hosts.map((h) => (h.hostId === hostId ? { ...h, includeNonHarness: !h.includeNonHarness } : h))
 }
 
+function bareRemoteSessionId(id: string): string {
+  return id.startsWith('session-') ? id.slice('session-'.length) : id
+}
+
+function sameRemoteSessionId(a: string, b?: string): boolean {
+  if (typeof b !== 'string' || b === '') return false
+  return a === b || bareRemoteSessionId(a) === bareRemoteSessionId(b)
+}
+
 export function filterVisibleRemoteTreeSessions(
   sessions: readonly SessionRow[],
   archivedSet: ReadonlySet<string>,
+  activeSessionId?: string,
 ): SessionRow[] {
   return sessions
     .filter((s) => {
       if (s.origin === 'subagent' || (typeof s.parentSessionId === 'string' && s.parentSessionId !== '')) return false
-      if (s.blank === true) return false
-      const bare = s.sessionId.startsWith('session-') ? s.sessionId.slice('session-'.length) : s.sessionId
+      if (s.blank === true && !sameRemoteSessionId(s.sessionId, activeSessionId)) return false
+      const bare = bareRemoteSessionId(s.sessionId)
       if (archivedSet.has(s.sessionId) || archivedSet.has(bare) || archivedSet.has(`session-${bare}`)) return false
       return true
     })
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+}
+
+export function insertOptimisticRemoteSession(
+  projects: readonly ProjectNode[],
+  input: {
+    readonly workspaceId?: string
+    readonly path?: string
+    readonly sessionId: string
+    readonly title?: string
+    readonly now?: number
+  },
+): ProjectNode[] {
+  const sid = input.sessionId.trim()
+  if (sid === '') return [...projects]
+  const ts = input.now ?? Date.now()
+  const row: SessionRow = {
+    sessionId: sid,
+    updatedAt: ts,
+    lastActivityAt: ts,
+    running: false,
+    blank: true,
+    ...(typeof input.path === 'string' && input.path !== '' ? { cwd: input.path } : {}),
+    ...(typeof input.title === 'string' && input.title !== '' ? { title: input.title } : {}),
+  }
+  const hasSession = (list: readonly SessionRow[]): boolean =>
+    list.some((s) => sameRemoteSessionId(s.sessionId, sid))
+
+  let inserted = false
+  const next = projects.map((proj) => {
+    if (inserted) return proj
+    if (proj.isGit) {
+      let wtMatched = false
+      const nextWorktrees = (proj.worktrees ?? []).map((wt) => {
+        if (wtMatched) return wt
+        const matchByWs =
+          typeof input.workspaceId === 'string' && input.workspaceId !== '' && wt.workspaceId === input.workspaceId
+        const matchByPath = typeof input.path === 'string' && input.path !== '' && wt.path === input.path
+        if (!matchByWs && !matchByPath) return wt
+        wtMatched = true
+        if (hasSession(wt.sessions ?? [])) return wt
+        return { ...wt, sessions: [row, ...(wt.sessions ?? [])] }
+      })
+      if (wtMatched) {
+        inserted = true
+        return { ...proj, worktrees: nextWorktrees }
+      }
+      return proj
+    }
+
+    const matchFlatWs =
+      typeof input.workspaceId === 'string' &&
+      input.workspaceId !== '' &&
+      proj.key === `ws:${input.workspaceId}`
+    const matchFlatPath = typeof input.path === 'string' && input.path !== '' && proj.mainPath === input.path
+    if (matchFlatWs || matchFlatPath) {
+      inserted = true
+      if (hasSession(proj.flatSessions ?? [])) return proj
+      return { ...proj, flatSessions: [row, ...(proj.flatSessions ?? [])] }
+    }
+    return proj
+  })
+  return next
 }
 
 function sessionMatchesQuery(s: SessionRow, query: string): boolean {
@@ -177,6 +250,7 @@ export function filterRemoteProjects(
   projects: readonly ProjectNode[],
   searchQuery: string,
   archivedSessionIds: readonly string[] = [],
+  activeSessionId?: string,
 ): ProjectNode[] {
   const archivedSet = new Set<string>()
   for (const id of archivedSessionIds) {
@@ -186,11 +260,11 @@ export function filterRemoteProjects(
   const out: ProjectNode[] = []
 
   for (const proj of projects) {
-    const cleanHistory = filterVisibleRemoteTreeSessions(proj.history ?? [], archivedSet)
-    const cleanFlat = filterVisibleRemoteTreeSessions(proj.flatSessions ?? [], archivedSet)
+    const cleanHistory = filterVisibleRemoteTreeSessions(proj.history ?? [], archivedSet, activeSessionId)
+    const cleanFlat = filterVisibleRemoteTreeSessions(proj.flatSessions ?? [], archivedSet, activeSessionId)
     const cleanWorktrees: WorktreeNode[] = (proj.worktrees ?? []).map((wt) => ({
       ...wt,
-      sessions: filterVisibleRemoteTreeSessions(wt.sessions ?? [], archivedSet),
+      sessions: filterVisibleRemoteTreeSessions(wt.sessions ?? [], archivedSet, activeSessionId),
     }))
 
     if (query === '') {
@@ -585,15 +659,61 @@ export interface ClientSessionsServiceLike {
   projectList?: () => void
 }
 
+export interface RemoteAgentPresetsServiceLike {
+  agentPresets?: {
+    list?: (...args: unknown[]) => Promise<unknown>
+  }
+}
+
+export interface ClientConnectionServiceLike {
+  rpc?: {
+    call?: (path: string, endpoint: string, payload?: unknown, signal?: AbortSignal) => Promise<unknown>
+  }
+}
+
+export interface ClientWorkspaceModelLike {
+  buildSnapshot?: () => {
+    items?: readonly Record<string, unknown>[]
+    [key: string]: unknown
+  }
+  invalidate?: () => void
+}
+
+export interface ClientWorkspacesServiceLike {
+  model?: ClientWorkspaceModelLike
+  list?: ClientWorkspaceModelLike
+}
+
+export type FetchRemoteAgentPresets = (hostId: string) => Promise<{ presets: unknown[] }>
+
 export interface RemoteSessionProjector {
   prepareForNativeOpen(
     sessionSvc: ClientSessionsServiceLike | undefined,
     sessionId: string,
-    options?: { hostId?: string; title?: string; cwd?: string; updatedAt?: number },
+    options?: {
+      hostId?: string
+      workspaceId?: string
+      workspaceTitle?: string
+      blank?: boolean
+      title?: string
+      cwd?: string
+      updatedAt?: number
+    },
   ): void
   attachModelDirectories(
     modelDirectoriesSvc: ModelDirectoriesServiceLike | undefined,
     fetcher: FetchRemoteModelCatalog,
+  ): void
+  attachWorkspaces(workspacesSvc: ClientWorkspacesServiceLike | undefined): void
+  attachAgentPresets(
+    remoteSvc: RemoteAgentPresetsServiceLike | undefined,
+    sessionSvc: ClientSessionsServiceLike | undefined,
+    fetcher: FetchRemoteAgentPresets,
+  ): void
+  attachConnectionPresets(
+    connectionSvc: ClientConnectionServiceLike | undefined,
+    sessionSvc: ClientSessionsServiceLike | undefined,
+    fetcher: FetchRemoteAgentPresets,
   ): void
   dispose(): void
 }
@@ -716,11 +836,25 @@ function createRemoteModelCatalogDirectory(
 export function createRemoteSessionProjector(): RemoteSessionProjector {
   const metas = new Map<
     string,
-    { sessionId: string; hostId?: string; title?: string; cwd?: string; updatedAt: number }
+    {
+      sessionId: string
+      hostId?: string
+      workspaceId?: string
+      workspaceTitle?: string
+      blank?: boolean
+      title?: string
+      cwd?: string
+      updatedAt: number
+    }
   >()
   const restorers = new Map<object, () => void>()
   const hostCatalogs = new Map<string, ModelCatalogDirectoryLike>()
   let catalogFetcher: FetchRemoteModelCatalog | undefined
+  let presetsFetcher: FetchRemoteAgentPresets | undefined
+  let activeSessionSvc: ClientSessionsServiceLike | undefined
+  let activeWorkspaceModel: ClientWorkspaceModelLike | undefined
+  let pendingOpenSessionId: string | undefined
+  let lastProjectedWsSignature = ''
 
   const getOrCreateHostCatalog = (hostId: string): ModelCatalogDirectoryLike | undefined => {
     if (catalogFetcher === undefined) return undefined
@@ -734,7 +868,7 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
 
   const buildRow = (
     sessionSvc: ClientSessionsServiceLike,
-    meta: { sessionId: string; title?: string; cwd?: string; updatedAt: number },
+    meta: { sessionId: string; blank?: boolean; title?: string; cwd?: string; updatedAt: number },
     retainedBy: Record<string, number>,
   ): Record<string, unknown> => {
     const record = sessionSvc.scopes instanceof Map ? sessionSvc.scopes.get(meta.sessionId) : undefined
@@ -748,12 +882,13 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
         ? projectionValues['title']
         : undefined
     const title = projectedTitle ?? (meta.title !== undefined && meta.title !== '' ? meta.title : undefined)
+    const blank = typeof snap?.blank === 'boolean' ? snap.blank : meta.blank === true
     return {
       id: meta.sessionId,
       displayTitle: title ?? meta.sessionId,
       running: snap?.running ?? false,
       retainedBy,
-      blank: false,
+      blank,
       updatedAt: meta.updatedAt,
       ...(projectionValues !== undefined ? { projectionValues } : {}),
       ...(title !== undefined ? { title } : {}),
@@ -788,6 +923,26 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
     const wrapped = function (this: ClientSessionsServiceLike): void {
       orig.call(this)
       injectRetained(this)
+      if (pendingOpenSessionId !== undefined && this.scopes instanceof Map && this.scopes.has(pendingOpenSessionId)) {
+        pendingOpenSessionId = undefined
+      }
+      if (activeWorkspaceModel !== undefined) {
+        const retainedIds: string[] = []
+        if (this.scopes instanceof Map) {
+          for (const id of metas.keys()) {
+            if (this.scopes.has(id)) retainedIds.push(id)
+          }
+        }
+        const sig = retainedIds.join(',')
+        if (sig !== lastProjectedWsSignature) {
+          lastProjectedWsSignature = sig
+          try {
+            activeWorkspaceModel.invalidate?.()
+          } catch {
+            // 忽略刷新异常
+          }
+        }
+      }
     }
     sessionSvc.projectList = wrapped
     restorers.set(sessionSvc, () => {
@@ -800,16 +955,37 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
   return {
     prepareForNativeOpen(sessionSvc, sessionId, options) {
       if (sessionSvc === undefined) return
+      activeSessionSvc = sessionSvc
+      pendingOpenSessionId = sessionId
       const hostId = typeof options?.hostId === 'string' && options.hostId.trim() !== '' ? options.hostId.trim() : undefined
+      const workspaceId =
+        typeof options?.workspaceId === 'string' && options.workspaceId.trim() !== ''
+          ? options.workspaceId.trim()
+          : undefined
+      const workspaceTitle =
+        typeof options?.workspaceTitle === 'string' && options.workspaceTitle.trim() !== ''
+          ? options.workspaceTitle.trim()
+          : undefined
+      const targetBlank = options?.blank === true
       const meta = {
         sessionId,
         ...(hostId !== undefined ? { hostId } : {}),
+        ...(workspaceId !== undefined ? { workspaceId } : {}),
+        ...(workspaceTitle !== undefined ? { workspaceTitle } : {}),
+        blank: targetBlank,
         ...(options?.title !== undefined && options.title !== '' ? { title: options.title } : {}),
         ...(options?.cwd !== undefined && options.cwd !== '' ? { cwd: options.cwd } : {}),
         updatedAt: options?.updatedAt ?? Date.now(),
       }
       metas.set(sessionId, meta)
       ensureWrapped(sessionSvc)
+      if (activeWorkspaceModel !== undefined) {
+        try {
+          activeWorkspaceModel.invalidate?.()
+        } catch {
+          // 忽略工作区刷新异常
+        }
+      }
 
       // 预热该远端主机的模型目录，使打开会话时下拉列表与思考深度立即就绪
       if (hostId !== undefined) {
@@ -822,7 +998,7 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
         try {
           const inst = mgr.get(sessionId)
           if (typeof inst?.handleBlank === 'function') {
-            inst.handleBlank(false)
+            inst.handleBlank(targetBlank)
           }
         } catch {
           // 降级继续
@@ -831,7 +1007,8 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
 
       const state = sessionSvc.list?.getSnapshot?.()
       if (state !== undefined && state !== null && typeof state.byId === 'object' && state.byId !== null) {
-        if (state.byId[sessionId] === undefined) {
+        const existing = state.byId[sessionId]
+        if (existing === undefined || existing['blank'] !== targetBlank) {
           const retainedBy =
             typeof sessionSvc.retentionSnapshot === 'function'
               ? (sessionSvc.retentionSnapshot(sessionId)?.retainedBy ?? {})
@@ -874,6 +1051,241 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
       restorers.set(modelDirectoriesSvc, () => {
         if (modelDirectoriesSvc.directoryFor === wrappedDirFor) {
           modelDirectoriesSvc.directoryFor = origDirFor
+        }
+      })
+    },
+
+    attachWorkspaces(workspacesSvc) {
+      const model = workspacesSvc?.model ?? workspacesSvc?.list
+      if (model === undefined || model === null) return
+      activeWorkspaceModel = model
+      if (restorers.has(model)) return
+      const origBuild = model.buildSnapshot
+      if (typeof origBuild !== 'function') return
+
+      const wrappedBuild = function (this: ClientWorkspaceModelLike) {
+        const base = origBuild.call(this)
+        if (base === undefined || base === null || !Array.isArray(base.items)) return base
+        const scopes = activeSessionSvc?.scopes
+        const extras: Record<string, unknown>[] = []
+        const seenWsIds = new Set<string>()
+        for (const item of base.items) {
+          if (item !== null && typeof item === 'object' && typeof item['workspaceId'] === 'string') {
+            seenWsIds.add(item['workspaceId'] as string)
+          }
+        }
+        if (pendingOpenSessionId !== undefined && scopes instanceof Map && scopes.has(pendingOpenSessionId)) {
+          pendingOpenSessionId = undefined
+        }
+        for (const [sid, meta] of metas) {
+          const isRetained = (scopes instanceof Map && scopes.has(sid)) || pendingOpenSessionId === sid
+          if (!isRetained) continue
+          const wsId = meta.workspaceId ?? `remote-ws:${meta.hostId ?? 'host'}:${sid}`
+          if (seenWsIds.has(wsId)) continue
+          seenWsIds.add(wsId)
+          const fallbackTitle =
+            meta.workspaceTitle ??
+            (typeof meta.cwd === 'string' && meta.cwd !== ''
+              ? meta.cwd.split(/[\/]/).filter(Boolean).pop() ?? meta.cwd
+              : 'Remote Workspace')
+          extras.push({
+            workspaceId: wsId,
+            path: meta.cwd ?? '',
+            title: fallbackTitle,
+            sessionIds: [sid],
+          })
+        }
+        if (extras.length === 0) return base
+        return { ...base, items: [...base.items, ...extras] }
+      }
+
+      model.buildSnapshot = wrappedBuild
+      restorers.set(model, () => {
+        if (model.buildSnapshot === wrappedBuild) {
+          model.buildSnapshot = origBuild
+        }
+        if (activeWorkspaceModel === model) {
+          activeWorkspaceModel = undefined
+        }
+      })
+    },
+
+    attachAgentPresets(remoteSvc, sessionSvc, fetcher) {
+      presetsFetcher = fetcher
+      if (sessionSvc !== undefined) activeSessionSvc = sessionSvc
+      const ap = remoteSvc?.agentPresets
+      if (ap === undefined || ap === null || restorers.has(ap)) return
+
+      const resolveActiveRemoteHost = (): string | undefined => {
+        const svc = activeSessionSvc
+        const byId = svc?.list?.getSnapshot?.()?.byId
+        if (byId === undefined || byId === null || typeof byId !== 'object') return undefined
+        for (const [id, row] of Object.entries(byId)) {
+          if (row === null || typeof row !== 'object') continue
+          const retainedBy = (row as Record<string, unknown>)['retainedBy']
+          const mainView =
+            retainedBy !== null && typeof retainedBy === 'object'
+              ? Number((retainedBy as Record<string, unknown>)['mainView'] ?? 0)
+              : 0
+          if (mainView > 0) {
+            const hostId = metas.get(id)?.hostId
+            if (hostId !== undefined) return hostId
+          }
+        }
+        return undefined
+      }
+
+      const callRemoteOrFallback = async (
+        origFn: (...a: unknown[]) => Promise<unknown>,
+        thisArg: unknown,
+        args: unknown[],
+      ): Promise<unknown> => {
+        const hostId = resolveActiveRemoteHost()
+        if (hostId !== undefined && presetsFetcher !== undefined) {
+          try {
+            const value = await presetsFetcher(hostId)
+            return { ok: true, value }
+          } catch (err) {
+            return {
+              ok: false,
+              error: {
+                code: 'gateway/internal',
+                message: err instanceof Error ? err.message : String(err),
+              },
+            }
+          }
+        }
+        return origFn.apply(thisArg, args)
+      }
+
+      // DSH RemoteNamespace 通过 Object.defineProperty(this, 'list', { configurable: true, get() { ... } })
+      // 定义 getter-only 访问器，直接 ap.list = ... 会抛 TypeError；需通过 defineProperty 包装并保留原描述符。
+      const origDesc = Object.getOwnPropertyDescriptor(ap, 'list')
+      if (origDesc === undefined || origDesc.configurable === false) return
+
+      try {
+        if (typeof origDesc.get === 'function') {
+          const origGet = origDesc.get
+          Object.defineProperty(ap, 'list', {
+            configurable: true,
+            enumerable: origDesc.enumerable ?? true,
+            get(this: unknown) {
+              const origFn = origGet.call(this)
+              if (typeof origFn !== 'function') return origFn
+              return (...args: unknown[]) =>
+                callRemoteOrFallback(origFn as (...a: unknown[]) => Promise<unknown>, this, args)
+            },
+          })
+          restorers.set(ap, () => {
+            try {
+              Object.defineProperty(ap, 'list', origDesc)
+            } catch {
+              // 忽略恢复异常
+            }
+          })
+        } else if (typeof origDesc.value === 'function') {
+          const origList = origDesc.value as (...args: unknown[]) => Promise<unknown>
+          const wrappedList = function (this: unknown, ...args: unknown[]): Promise<unknown> {
+            return callRemoteOrFallback(origList, this, args)
+          }
+          Object.defineProperty(ap, 'list', {
+            configurable: true,
+            enumerable: origDesc.enumerable ?? true,
+            writable: origDesc.writable ?? true,
+            value: wrappedList,
+          })
+          restorers.set(ap, () => {
+            try {
+              Object.defineProperty(ap, 'list', origDesc)
+            } catch {
+              // 忽略恢复异常
+            }
+          })
+        }
+      } catch {
+        // 降级跳过，绝不阻断会话打开
+      }
+    },
+
+    attachConnectionPresets(connectionSvc, sessionSvc, fetcher) {
+      presetsFetcher = fetcher
+      if (sessionSvc !== undefined) activeSessionSvc = sessionSvc
+      const rpc = connectionSvc?.rpc
+      if (rpc === undefined || rpc === null || restorers.has(rpc)) return
+      const origCall = rpc.call
+      if (typeof origCall !== 'function') return
+
+      const resolveActiveRemoteHost = (): string | undefined => {
+        const svc = activeSessionSvc
+        const byId = svc?.list?.getSnapshot?.()?.byId
+        let hasMainViewEntry = false
+        if (byId !== undefined && byId !== null && typeof byId === 'object') {
+          for (const [id, row] of Object.entries(byId)) {
+            if (row === null || typeof row !== 'object') continue
+            const retainedBy = (row as Record<string, unknown>)['retainedBy']
+            const mainView =
+              retainedBy !== null && typeof retainedBy === 'object'
+                ? Number((retainedBy as Record<string, unknown>)['mainView'] ?? 0)
+                : 0
+            if (mainView > 0) {
+              hasMainViewEntry = true
+              const hostId = metas.get(id)?.hostId
+              if (hostId !== undefined) return hostId
+            }
+          }
+        }
+        const scopes = svc?.scopes
+        if (scopes instanceof Map) {
+          if (pendingOpenSessionId !== undefined && scopes.has(pendingOpenSessionId)) {
+            pendingOpenSessionId = undefined
+          }
+          for (const [id, rec] of scopes) {
+            const mainView = Number(rec?.retention?.retainedBy?.['mainView'] ?? 0)
+            if (mainView > 0) {
+              hasMainViewEntry = true
+              const hostId = metas.get(id)?.hostId
+              if (hostId !== undefined) return hostId
+            }
+          }
+        }
+        if (!hasMainViewEntry && pendingOpenSessionId !== undefined) {
+          const hostId = metas.get(pendingOpenSessionId)?.hostId
+          if (hostId !== undefined) return hostId
+        }
+        return undefined
+      }
+
+      const wrappedCall = async function (
+        this: unknown,
+        path: string,
+        endpoint: string,
+        payload?: unknown,
+        signal?: AbortSignal,
+      ): Promise<unknown> {
+        if (endpoint === 'agentPresets/list') {
+          const hostId = resolveActiveRemoteHost()
+          if (hostId !== undefined && presetsFetcher !== undefined) {
+            try {
+              const value = await presetsFetcher(hostId)
+              return { ok: true, value }
+            } catch (err) {
+              return {
+                ok: false,
+                error: {
+                  code: 'gateway/internal',
+                  message: err instanceof Error ? err.message : String(err),
+                },
+              }
+            }
+          }
+        }
+        return origCall.call(this, path, endpoint, payload, signal)
+      }
+
+      rpc.call = wrappedCall
+      restorers.set(rpc, () => {
+        if (rpc.call === wrappedCall) {
+          rpc.call = origCall
         }
       })
     },
