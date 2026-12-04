@@ -87,6 +87,8 @@ import {
   remoteStatusMapsEqual,
 } from './remote-status.js'
 import type { RemoteRepoCapabilities, WorkspaceRemoteStatus, WorkspaceRemoteView } from './types.js'
+import { DsRemoteSections } from './ds-remote-section.js'
+import { sharedRemoteViewStore, type RemoteSessionTarget } from './ds-remote-model.js'
 
 /** primitives 无可用类型声明（esbuild external），按契约 §2.5 收窄。 */
 type Any = any
@@ -243,6 +245,15 @@ export interface SidebarBridge {
   openSessionContextMenu?(input: { sessionId: string; displayTitle: string; x: number; y: number }): boolean
   /** 关闭已打开的 DSH 原生上下文菜单（右键切到项目/worktree 自绘菜单时防止双菜单重叠）。 */
   closeContextMenu?(): void
+  /** 打开主区域内置的 `Remote Session View`（`main` 槽位 `ds-remote-session`）。 */
+  openRemotePanel?(): void
+  /** 关闭 `Remote Session View` 并返回本地对话主视图。 */
+  closeRemotePanel?(): void
+  /** 在 DSH 原生会话窗口打开已绑定到远端主机的会话（先预热 `sessions.manager.get(id)`，不污染本地 `summaries`）。 */
+  openNativeRemoteSession?(
+    sessionId: string,
+    options?: { hostId?: string; blank?: boolean; title?: string; cwd?: string },
+  ): void
 }
 
 /**
@@ -3496,6 +3507,7 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
       const rowDrag = row.parentKind === 'recent' ? undefined : sessionDrag
       sessionHandlers.set(row.key, {
         onOpen: () => {
+          sharedRemoteViewStore.setActive(null)
           setOptimisticSessionId(row.sessionId)
           actions.openSession(row.sessionId)
         },
@@ -3552,6 +3564,30 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
     }
 
     if (row.kind === 'recent') {
+      rowNodes.push(jsx(DsRemoteSections, {
+        key: 'ds-remote-sections',
+        searchQuery: query,
+        activeSessionId: currentSessionId,
+        onOpenNativeRemoteSession: (target: RemoteSessionTarget) => {
+          sharedRemoteViewStore.setActive(null)
+          try { bridge?.closeRemotePanel?.() } catch { /* 忽略面板切换异常 */ }
+          setOptimisticSessionId(target.sessionId)
+          if (typeof bridge?.openNativeRemoteSession === 'function') {
+            bridge.openNativeRemoteSession(target.sessionId, {
+              hostId: target.hostId,
+              blank: false,
+              title: target.sessionTitle,
+              cwd: target.workspacePath,
+            })
+          } else {
+            actions.openSession(target.sessionId)
+          }
+        },
+        onOpenRemoteSession: (target: RemoteSessionTarget) => {
+          sharedRemoteViewStore.setActive(target)
+          bridge?.openRemotePanel?.()
+        },
+      }))
       rowNodes.push(jsx(RecentSectionHeaderView, {
         key: row.key,
         row,
@@ -3729,6 +3765,23 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
             const point = pointOf(event, undefined)
             openMenu({ kind: 'project', x: point.x, y: point.y, title: row.label, key: row.key, extra: project })
           },
+    }))
+  }
+  if (!view.rows.some((r) => r.kind === 'recent')) {
+    rowNodes.push(jsx(DsRemoteSections, {
+      key: 'ds-remote-sections',
+      searchQuery: query,
+      activeSessionId: currentSessionId,
+      onOpenNativeRemoteSession: (target: RemoteSessionTarget) => {
+        sharedRemoteViewStore.setActive(null)
+        bridge?.closeRemotePanel?.()
+        setOptimisticSessionId(target.sessionId)
+        actions.openSession(target.sessionId)
+      },
+      onOpenRemoteSession: (target: RemoteSessionTarget) => {
+        sharedRemoteViewStore.setActive(target)
+        bridge?.openRemotePanel?.()
+      },
     }))
   }
   sessionHandlersRef.current = sessionHandlers

@@ -40,6 +40,7 @@ import {
   getRemoteRepoFactsService,
   loadRemoteRepoFacts,
 } from './remote-repo-facts.js'
+import { createDsRemoteHostManager, DS_REMOTE_ROUTE_PATHS } from './ds-remote-bridge.js'
 
 import type { LedgerArchivedProject, LedgerData, LedgerStore } from './ledger.js'
 import type {
@@ -65,6 +66,20 @@ export const ROUTE_PATHS = {
   worktreeRemove: `${ROUTE_PREFIX}/worktree-remove`,
   reveal: `${ROUTE_PREFIX}/reveal`,
   workspaceOpen: `${ROUTE_PREFIX}/workspace-open`,
+  dsRemoteHosts: DS_REMOTE_ROUTE_PATHS.hosts,
+  dsRemoteConnect: DS_REMOTE_ROUTE_PATHS.connect,
+  dsRemoteDisconnect: DS_REMOTE_ROUTE_PATHS.disconnect,
+  dsRemoteWorkspaceOpen: DS_REMOTE_ROUTE_PATHS.workspaceOpen,
+  dsRemoteSessionBind: DS_REMOTE_ROUTE_PATHS.sessionBind,
+  dsRemoteSessions: DS_REMOTE_ROUTE_PATHS.sessions,
+  dsRemoteSessionRead: DS_REMOTE_ROUTE_PATHS.sessionRead,
+  dsRemoteSessionCreate: DS_REMOTE_ROUTE_PATHS.sessionCreate,
+  dsRemoteSessionSend: DS_REMOTE_ROUTE_PATHS.sessionSend,
+  dsRemoteSessionInterrupt: DS_REMOTE_ROUTE_PATHS.sessionInterrupt,
+  dsRemotePresets: DS_REMOTE_ROUTE_PATHS.presets,
+  dsRemoteSessionPreset: DS_REMOTE_ROUTE_PATHS.sessionPreset,
+  dsRemoteModelCatalog: DS_REMOTE_ROUTE_PATHS.modelCatalog,
+  dsRemoteSwitchFull: DS_REMOTE_ROUTE_PATHS.switchFull,
 } as const
 
 /**
@@ -1704,17 +1719,19 @@ async function scanRemoteGatewayRepos(
 }
 
 /**
- * Tier 2：通过远端 `ctx.typertGateway` 收集远端机器 B 的完整树快照。
+ * Tier 2：通过给定的远端 `HostTypertGateway` 收集远端主机的完整工作区/worktree 树快照。
+ *
+ * 当 `preloadedWorkspaces` 非空时直接复用（用于后台 `withToolRemote` 连接，无需额外开 `workspace/follow` 流）。
  */
-async function collectRemoteGatewaySnapshot(
-  ctx: Context,
+async function collectRemoteGatewaySnapshotWith(
+  gateway: HostTypertGateway | undefined,
   targetKey: string,
   options: SnapshotOptions = {},
+  preloadedWorkspaces?: readonly WorkspaceRow[],
 ): Promise<TreeSnapshot> {
   const signal = options.signal
   const ledger = remoteLedgerStore(targetKey)
   const ledgerData = await ledger.read()
-  const gateway = getOptionalService<HostTypertGateway>(ctx, 'typertGateway')
 
   if (gateway === undefined) {
     return {
@@ -1735,7 +1752,9 @@ async function collectRemoteGatewaySnapshot(
   }
 
   const [{ workspaces, archivedSessionIds }, sessions] = await Promise.all([
-    readRemoteGatewayWorkspaces(gateway, signal),
+    preloadedWorkspaces !== undefined
+      ? Promise.resolve({ workspaces: [...preloadedWorkspaces], archivedSessionIds: [] as string[] })
+      : readRemoteGatewayWorkspaces(gateway, signal),
     readRemoteGatewaySessions(gateway, signal),
   ])
 
@@ -1805,6 +1824,59 @@ async function collectRemoteGatewaySnapshot(
     liveWorkspacePaths,
     nonMainWorkspacePaths: new Set(),
     trustedRemoteWorkspacePaths: new Set(),
+  }
+}
+
+/**
+ * Tier 2：通过远端 `ctx.typertGateway` 收集远端机器 B 的完整树快照。
+ */
+async function collectRemoteGatewaySnapshot(
+  ctx: Context,
+  targetKey: string,
+  options: SnapshotOptions = {},
+): Promise<TreeSnapshot> {
+  const gateway = getOptionalService<HostTypertGateway>(ctx, 'typertGateway')
+  return collectRemoteGatewaySnapshotWith(gateway, targetKey, options)
+}
+
+/**
+ * 基于给定的远端 `HostTypertGateway` 直接组装 `Project → Worktree → Session` 树载荷
+ * （供后台 `ds-harness-remote` 分区在目标主机未安装本插件时作为 Tier 2 回退使用）。
+ */
+export async function buildTreePayloadFromRemoteGateway(
+  gateway: HostTypertGateway,
+  targetKey: string,
+  preloadedWorkspaces?: readonly WorkspaceRow[],
+  signal?: AbortSignal,
+): Promise<{
+  projects: ProjectNode[]
+  ungrouped: SessionRow[]
+  workspaceByPath: Record<string, string>
+  archivedSessionIds: string[]
+}> {
+  const snapshot = await collectRemoteGatewaySnapshotWith(
+    gateway,
+    targetKey,
+    signal === undefined ? {} : { signal },
+    preloadedWorkspaces,
+  )
+  const input = {
+    workspaces: snapshot.workspaces,
+    repos: snapshot.repos,
+    repoByWorkspacePath: snapshot.repoByWorkspacePath,
+    ledger: snapshot.ledger,
+    sessions: snapshot.sessions,
+    archivedSessionIds: snapshot.archivedSessionIds,
+    liveWorkspacePaths: snapshot.liveWorkspacePaths,
+    trustedRemoteWorkspacePaths: snapshot.trustedRemoteWorkspacePaths,
+  }
+  const built = buildProjects(input)
+  const ungrouped = collectUngrouped(input, built.projects)
+  return {
+    projects: built.projects,
+    ungrouped,
+    workspaceByPath: snapshot.workspaceByPath,
+    archivedSessionIds: snapshot.archivedSessionIds,
   }
 }
 
@@ -3291,6 +3363,163 @@ export function registerRoutes(ctx: Context): void {
   register(ROUTE_PATHS.workspaceOpen, 'workspace-open', async (req, res) => {
     const body = await readBody(req)
     await handleWorkspaceOpen(ctx, res, body)
+  })
+
+  // 2026-12-04：ds-harness-remote 侧栏独立远程主机分区与内置远端会话视图端点。
+  const dsRemote = createDsRemoteHostManager(ctx, {
+    buildGatewayTree: (gateway, targetKey, preloadedWorkspaces, signal) =>
+      buildTreePayloadFromRemoteGateway(gateway as HostTypertGateway, targetKey, preloadedWorkspaces, signal),
+  })
+
+  register(ROUTE_PATHS.dsRemoteHosts, 'ds-remote-hosts', async (_req, res) => {
+    const result = await dsRemote.listHosts()
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteConnect, 'ds-remote-connect', async (req, res) => {
+    const body = await readBody(req)
+    const hostId = bodyString(body, 'hostId') ?? ''
+    const result = await dsRemote.connectHost(hostId)
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteDisconnect, 'ds-remote-disconnect', async (req, res) => {
+    const body = await readBody(req)
+    const hostId = bodyString(body, 'hostId') ?? ''
+    const result = dsRemote.disconnectHost(hostId)
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteWorkspaceOpen, 'ds-remote-workspace-open', async (req, res) => {
+    const body = await readBody(req)
+    const result = await dsRemote.openWorkspace({
+      hostId: bodyString(body, 'hostId') ?? '',
+      path: bodyString(body, 'path') ?? '',
+    })
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteSessionBind, 'ds-remote-session-bind', async (req, res) => {
+    const body = await readBody(req)
+    const workspaceId = bodyString(body, 'workspaceId')
+    const result = dsRemote.bindSession({
+      hostId: bodyString(body, 'hostId') ?? '',
+      sessionId: bodyString(body, 'sessionId') ?? '',
+      ...(workspaceId !== undefined ? { workspaceId } : {}),
+    })
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteSessions, 'ds-remote-sessions', async (req, res) => {
+    const body = await readBody(req)
+    const offset = typeof body['offset'] === 'number' ? body['offset'] : undefined
+    const limit = typeof body['limit'] === 'number' ? body['limit'] : undefined
+    const result = await dsRemote.listSessions({
+      hostId: bodyString(body, 'hostId') ?? '',
+      backend: bodyString(body, 'backend') ?? '',
+      workspaceId: bodyString(body, 'workspaceId') ?? '',
+      ...(offset !== undefined ? { offset } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    })
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteSessionRead, 'ds-remote-session-read', async (req, res) => {
+    const body = await readBody(req)
+    const rawCursor = body['cursor']
+    const cursor =
+      rawCursor !== null &&
+      typeof rawCursor === 'object' &&
+      typeof (rawCursor as Record<string, unknown>)['beforeSeq'] === 'number' &&
+      typeof (rawCursor as Record<string, unknown>)['throughSeq'] === 'number'
+        ? {
+            beforeSeq: (rawCursor as Record<string, unknown>)['beforeSeq'] as number,
+            throughSeq: (rawCursor as Record<string, unknown>)['throughSeq'] as number,
+          }
+        : undefined
+    const maxMessages = typeof body['maxMessages'] === 'number' ? body['maxMessages'] : undefined
+    const result = await dsRemote.readSession({
+      hostId: bodyString(body, 'hostId') ?? '',
+      backend: bodyString(body, 'backend') ?? '',
+      workspaceId: bodyString(body, 'workspaceId') ?? '',
+      sessionId: bodyString(body, 'sessionId') ?? '',
+      ...(cursor !== undefined ? { cursor } : {}),
+      ...(maxMessages !== undefined ? { maxMessages } : {}),
+    })
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteSessionCreate, 'ds-remote-session-create', async (req, res) => {
+    const body = await readBody(req)
+    const preset = bodyString(body, 'preset')
+    const result = await dsRemote.createSession({
+      hostId: bodyString(body, 'hostId') ?? '',
+      backend: bodyString(body, 'backend') ?? '',
+      workspaceId: bodyString(body, 'workspaceId') ?? '',
+      ...(preset !== undefined ? { preset } : {}),
+    })
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteSessionSend, 'ds-remote-session-send', async (req, res) => {
+    const body = await readBody(req)
+    const result = await dsRemote.sendMessage({
+      hostId: bodyString(body, 'hostId') ?? '',
+      backend: bodyString(body, 'backend') ?? '',
+      workspaceId: bodyString(body, 'workspaceId') ?? '',
+      sessionId: bodyString(body, 'sessionId') ?? '',
+      message: typeof body['message'] === 'string' ? body['message'] : '',
+    })
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteSessionInterrupt, 'ds-remote-session-interrupt', async (req, res) => {
+    const body = await readBody(req)
+    const result = await dsRemote.interruptSession({
+      hostId: bodyString(body, 'hostId') ?? '',
+      backend: bodyString(body, 'backend') ?? '',
+      workspaceId: bodyString(body, 'workspaceId') ?? '',
+      sessionId: bodyString(body, 'sessionId') ?? '',
+    })
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemotePresets, 'ds-remote-presets', async (req, res) => {
+    const body = await readBody(req)
+    const workspaceId = bodyString(body, 'workspaceId')
+    const result = await dsRemote.listPresets({
+      hostId: bodyString(body, 'hostId') ?? '',
+      ...(workspaceId !== undefined ? { workspaceId } : {}),
+    })
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteSessionPreset, 'ds-remote-session-preset', async (req, res) => {
+    const body = await readBody(req)
+    const result = await dsRemote.selectPreset({
+      hostId: bodyString(body, 'hostId') ?? '',
+      workspaceId: bodyString(body, 'workspaceId') ?? '',
+      sessionId: bodyString(body, 'sessionId') ?? '',
+      preset: bodyString(body, 'preset') ?? '',
+    })
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteModelCatalog, 'ds-remote-model-catalog', async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    let hostId = url.searchParams.get('hostId') ?? ''
+    if (hostId === '' && req.method === 'POST') {
+      const body = await readBody(req)
+      hostId = bodyString(body, 'hostId') ?? ''
+    }
+    const result = await dsRemote.getModelCatalog(hostId)
+    json(res, 200, result)
+  })
+
+  register(ROUTE_PATHS.dsRemoteSwitchFull, 'ds-remote-switch-full', async (req, res) => {
+    const body = await readBody(req)
+    const result = await dsRemote.switchFullRemote(bodyString(body, 'hostId') ?? '')
+    json(res, 200, result)
   })
 }
 

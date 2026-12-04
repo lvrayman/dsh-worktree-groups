@@ -1,0 +1,894 @@
+/**
+ * `ds-harness-remote` 侧栏远程主机分区与内置远端会话视图的纯前端模型。
+ *
+ * 零 React / DOM / 宿主依赖，可直接被 `node --test` 单测验证。
+ */
+
+import type { ProjectNode, SessionRow, WorktreeNode } from './types.js'
+
+export const PINNED_REMOTE_HOSTS_KEY = 'dsh-worktree-groups:ds-remote-hosts:v1'
+export const REMOTE_SESSION_BASE_LIMIT = 5
+export const REMOTE_PANEL_KEY = 'ds-remote-session'
+export const PENDING_REMOTE_WORKSPACE_KEY = 'dsh-remote:pending-workspace-selection'
+
+export interface StorageLike {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem?(key: string): void
+}
+
+export interface PinnedRemoteHost {
+  readonly hostId: string
+  readonly name: string
+  readonly platform?: string
+  readonly collapsed: boolean
+  readonly includeNonHarness: boolean
+}
+
+export interface RemoteWorkspaceItem {
+  readonly backend: string
+  readonly workspaceId: string
+  readonly path: string
+  readonly title: string
+}
+
+export interface RemoteSessionItem {
+  readonly sessionId: string
+  readonly title?: string
+  readonly updatedAt?: number
+  readonly createdAt?: number
+  readonly running?: boolean
+  readonly status?: string
+  readonly blank?: boolean
+}
+
+export interface RemoteSessionTarget {
+  readonly hostId: string
+  readonly hostName: string
+  readonly backend: string
+  readonly workspaceId: string
+  readonly workspaceTitle: string
+  readonly workspacePath: string
+  readonly sessionId: string
+  readonly sessionTitle: string
+}
+
+export interface RemoteChatMessage {
+  readonly id: string
+  readonly seq: number
+  readonly role: 'user' | 'assistant' | 'tool' | 'system'
+  readonly text: string
+  readonly toolName?: string
+  readonly truncated?: boolean
+}
+
+export function remoteWorkspaceKey(backend: string, workspaceId: string): string {
+  return `${backend}:${workspaceId}`
+}
+
+export function loadPinnedRemoteHosts(storage?: StorageLike | null): PinnedRemoteHost[] {
+  if (storage === undefined || storage === null) return []
+  try {
+    const raw = storage.getItem(PINNED_REMOTE_HOSTS_KEY)
+    if (typeof raw !== 'string' || raw.trim() === '') return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const out: PinnedRemoteHost[] = []
+    const seen = new Set<string>()
+    for (const item of parsed) {
+      if (item === null || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      const hostId = typeof rec['hostId'] === 'string' ? rec['hostId'].trim() : ''
+      if (hostId === '' || seen.has(hostId)) continue
+      seen.add(hostId)
+      const name = typeof rec['name'] === 'string' && rec['name'].trim() !== '' ? rec['name'].trim() : hostId
+      const platform = typeof rec['platform'] === 'string' ? rec['platform'] : undefined
+      out.push({
+        hostId,
+        name,
+        ...(platform !== undefined ? { platform } : {}),
+        collapsed: rec['collapsed'] !== false,
+        includeNonHarness: rec['includeNonHarness'] === true,
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+export function savePinnedRemoteHosts(storage: StorageLike | null | undefined, hosts: readonly PinnedRemoteHost[]): void {
+  if (storage === undefined || storage === null) return
+  try {
+    storage.setItem(PINNED_REMOTE_HOSTS_KEY, JSON.stringify(hosts))
+  } catch {
+    // 存储配额满或隐私模式静默退化
+  }
+}
+
+export function pinRemoteHost(
+  hosts: readonly PinnedRemoteHost[],
+  input: { hostId: string; name: string; platform?: string },
+): PinnedRemoteHost[] {
+  const hostId = input.hostId.trim()
+  if (hostId === '') return [...hosts]
+  const name = input.name.trim() || hostId
+  const idx = hosts.findIndex((h) => h.hostId === hostId)
+  if (idx >= 0) {
+    const existing = hosts[idx]!
+    const next = [...hosts]
+    next[idx] = {
+      ...existing,
+      name,
+      ...(input.platform !== undefined ? { platform: input.platform } : {}),
+    }
+    return next
+  }
+  return [
+    ...hosts,
+    {
+      hostId,
+      name,
+      ...(input.platform !== undefined ? { platform: input.platform } : {}),
+      collapsed: true,
+      includeNonHarness: false,
+    },
+  ]
+}
+
+export function unpinRemoteHost(hosts: readonly PinnedRemoteHost[], hostId: string): PinnedRemoteHost[] {
+  return hosts.filter((h) => h.hostId !== hostId)
+}
+
+export function togglePinnedHostCollapsed(
+  hosts: readonly PinnedRemoteHost[],
+  hostId: string,
+  forceCollapsed?: boolean,
+): PinnedRemoteHost[] {
+  return hosts.map((h) =>
+    h.hostId === hostId ? { ...h, collapsed: forceCollapsed !== undefined ? forceCollapsed : !h.collapsed } : h,
+  )
+}
+
+export function togglePinnedHostNonHarness(hosts: readonly PinnedRemoteHost[], hostId: string): PinnedRemoteHost[] {
+  return hosts.map((h) => (h.hostId === hostId ? { ...h, includeNonHarness: !h.includeNonHarness } : h))
+}
+
+export function filterVisibleRemoteTreeSessions(
+  sessions: readonly SessionRow[],
+  archivedSet: ReadonlySet<string>,
+): SessionRow[] {
+  return sessions
+    .filter((s) => {
+      if (s.origin === 'subagent' || (typeof s.parentSessionId === 'string' && s.parentSessionId !== '')) return false
+      if (s.blank === true) return false
+      const bare = s.sessionId.startsWith('session-') ? s.sessionId.slice('session-'.length) : s.sessionId
+      if (archivedSet.has(s.sessionId) || archivedSet.has(bare) || archivedSet.has(`session-${bare}`)) return false
+      return true
+    })
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+}
+
+function sessionMatchesQuery(s: SessionRow, query: string): boolean {
+  return (s.title ?? '').toLowerCase().includes(query) || s.sessionId.toLowerCase().includes(query)
+}
+
+export function filterRemoteProjects(
+  projects: readonly ProjectNode[],
+  searchQuery: string,
+  archivedSessionIds: readonly string[] = [],
+): ProjectNode[] {
+  const archivedSet = new Set<string>()
+  for (const id of archivedSessionIds) {
+    if (typeof id === 'string' && id !== '') archivedSet.add(id)
+  }
+  const query = searchQuery.trim().toLowerCase()
+  const out: ProjectNode[] = []
+
+  for (const proj of projects) {
+    const cleanHistory = filterVisibleRemoteTreeSessions(proj.history ?? [], archivedSet)
+    const cleanFlat = filterVisibleRemoteTreeSessions(proj.flatSessions ?? [], archivedSet)
+    const cleanWorktrees: WorktreeNode[] = (proj.worktrees ?? []).map((wt) => ({
+      ...wt,
+      sessions: filterVisibleRemoteTreeSessions(wt.sessions ?? [], archivedSet),
+    }))
+
+    if (query === '') {
+      out.push({
+        ...proj,
+        worktrees: cleanWorktrees,
+        history: cleanHistory,
+        flatSessions: cleanFlat,
+      })
+      continue
+    }
+
+    const projMatch =
+      proj.title.toLowerCase().includes(query) || (proj.mainPath ?? '').toLowerCase().includes(query)
+    if (projMatch) {
+      out.push({
+        ...proj,
+        worktrees: cleanWorktrees,
+        history: cleanHistory,
+        flatSessions: cleanFlat,
+      })
+      continue
+    }
+
+    const matchedWorktrees: WorktreeNode[] = []
+    for (const wt of cleanWorktrees) {
+      const wtMatch =
+        wt.title.toLowerCase().includes(query) ||
+        (wt.branch ?? '').toLowerCase().includes(query) ||
+        wt.path.toLowerCase().includes(query)
+      if (wtMatch) {
+        matchedWorktrees.push(wt)
+      } else {
+        const matchedSessions = wt.sessions.filter((s) => sessionMatchesQuery(s, query))
+        if (matchedSessions.length > 0) {
+          matchedWorktrees.push({ ...wt, sessions: matchedSessions })
+        }
+      }
+    }
+    const matchedHistory = cleanHistory.filter((s) => sessionMatchesQuery(s, query))
+    const matchedFlat = cleanFlat.filter((s) => sessionMatchesQuery(s, query))
+
+    if (matchedWorktrees.length > 0 || matchedHistory.length > 0 || matchedFlat.length > 0) {
+      out.push({
+        ...proj,
+        worktrees: matchedWorktrees,
+        history: matchedHistory,
+        flatSessions: matchedFlat,
+      })
+    }
+  }
+
+  return out
+}
+
+export function filterRemoteWorkspaces(
+  workspaces: readonly RemoteWorkspaceItem[],
+  includeNonHarness: boolean,
+  searchQuery: string,
+  sessionsByWorkspaceKey: Readonly<Record<string, readonly RemoteSessionItem[]>> = {},
+): RemoteWorkspaceItem[] {
+  const query = searchQuery.trim().toLowerCase()
+  const byBackend = includeNonHarness ? workspaces : workspaces.filter((ws) => ws.backend === 'harness')
+  if (query === '') return [...byBackend]
+
+  return byBackend.filter((ws) => {
+    if (ws.title.toLowerCase().includes(query) || ws.path.toLowerCase().includes(query)) {
+      return true
+    }
+    const sessions = sessionsByWorkspaceKey[remoteWorkspaceKey(ws.backend, ws.workspaceId)]
+    if (sessions !== undefined) {
+      for (const s of sessions) {
+        if ((s.title ?? '').toLowerCase().includes(query) || s.sessionId.toLowerCase().includes(query)) {
+          return true
+        }
+      }
+    }
+    return false
+  })
+}
+
+/** 渐进式展开：默认 5 条，第 k 次展开追加 5*k 条。 */
+export function visibleRemoteSessions(
+  sessions: readonly RemoteSessionItem[],
+  expandSteps: number,
+): {
+  visible: RemoteSessionItem[]
+  hiddenCount: number
+  nextBatchCount: number
+  expandedAll: boolean
+} {
+  const safeSteps = Number.isFinite(expandSteps) && expandSteps > 0 ? Math.floor(expandSteps) : 0
+  let limit = REMOTE_SESSION_BASE_LIMIT
+  for (let k = 1; k <= safeSteps; k += 1) {
+    limit += REMOTE_SESSION_BASE_LIMIT * k
+  }
+  const total = sessions.length
+  if (total <= limit) {
+    return {
+      visible: [...sessions],
+      hiddenCount: 0,
+      nextBatchCount: 0,
+      expandedAll: total > REMOTE_SESSION_BASE_LIMIT,
+    }
+  }
+  const hiddenCount = total - limit
+  const nextStepSize = REMOTE_SESSION_BASE_LIMIT * (safeSteps + 1)
+  return {
+    visible: sessions.slice(0, limit),
+    hiddenCount,
+    nextBatchCount: Math.min(hiddenCount, nextStepSize),
+    expandedAll: false,
+  }
+}
+
+function extractTextFromValue(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    const chunks: string[] = []
+    for (const part of value) {
+      if (typeof part === 'string') {
+        chunks.push(part)
+      } else if (part !== null && typeof part === 'object') {
+        const rec = part as Record<string, unknown>
+        if (typeof rec['text'] === 'string') chunks.push(rec['text'])
+        else if (typeof rec['content'] === 'string') chunks.push(rec['content'])
+        else if (typeof rec['thinking'] === 'string') chunks.push(rec['thinking'])
+      }
+    }
+    return chunks.join('\n').trim()
+  }
+  if (value !== null && typeof value === 'object') {
+    const rec = value as Record<string, unknown>
+    if (typeof rec['text'] === 'string') return rec['text']
+    if (typeof rec['content'] === 'string') return rec['content']
+    if (typeof rec['message'] === 'string') return rec['message']
+    if (Array.isArray(rec['parts'])) return extractTextFromValue(rec['parts'])
+    if (Array.isArray(rec['content'])) return extractTextFromValue(rec['content'])
+  }
+  return ''
+}
+
+function compactJsonPreview(value: unknown, maxLen = 240): string {
+  try {
+    const str = typeof value === 'string' ? value : JSON.stringify(value)
+    if (str === undefined) return ''
+    return str.length > maxLen ? `${str.slice(0, maxLen)}…` : str
+  } catch {
+    return ''
+  }
+}
+
+export function parseRemoteSessionRecords(records: unknown): RemoteChatMessage[] {
+  if (!Array.isArray(records)) return []
+  const out: RemoteChatMessage[] = []
+  let fallbackSeq = 0
+
+  for (const raw of records) {
+    fallbackSeq += 1
+    if (raw === null || typeof raw !== 'object') continue
+    const row = raw as Record<string, unknown>
+    const truncated = row['truncated'] === true
+    const ev =
+      row['type'] === 'event' && row['event'] !== null && typeof row['event'] === 'object'
+        ? (row['event'] as Record<string, unknown>)
+        : row
+
+    const seq = typeof ev['seq'] === 'number' && Number.isFinite(ev['seq']) ? ev['seq'] : fallbackSeq
+    const evType = typeof ev['type'] === 'string' ? ev['type'].toLowerCase() : ''
+    const roleHint = typeof ev['role'] === 'string' ? ev['role'].toLowerCase() : ''
+
+    if (
+      evType.includes('user') ||
+      roleHint === 'user' ||
+      evType === 'prompt' ||
+      evType === 'message_user'
+    ) {
+      const text =
+        extractTextFromValue(ev['content']) ||
+        extractTextFromValue(ev['parts']) ||
+        extractTextFromValue(ev['text']) ||
+        extractTextFromValue(ev['message'])
+      if (text !== '') {
+        out.push({ id: `u-${seq}-${out.length}`, seq, role: 'user', text, ...(truncated ? { truncated } : {}) })
+      }
+      continue
+    }
+
+    if (
+      evType.includes('assistant') ||
+      roleHint === 'assistant' ||
+      evType === 'response' ||
+      evType === 'agent_message' ||
+      row['type'] === 'chunks'
+    ) {
+      const text =
+        extractTextFromValue(ev['content']) ||
+        extractTextFromValue(ev['parts']) ||
+        extractTextFromValue(ev['text']) ||
+        extractTextFromValue(ev['message']) ||
+        extractTextFromValue(row['chunks'])
+      if (text !== '') {
+        out.push({ id: `a-${seq}-${out.length}`, seq, role: 'assistant', text, ...(truncated ? { truncated } : {}) })
+      }
+      continue
+    }
+
+    if (evType.includes('tool') || evType.includes('call') || typeof ev['toolName'] === 'string') {
+      const toolName =
+        typeof ev['toolName'] === 'string'
+          ? ev['toolName']
+          : typeof ev['name'] === 'string'
+            ? ev['name']
+            : 'tool'
+      const text =
+        extractTextFromValue(ev['output']) ||
+        extractTextFromValue(ev['result']) ||
+        extractTextFromValue(ev['content']) ||
+        compactJsonPreview(ev['input'] ?? ev['arguments'] ?? ev['args'])
+      out.push({
+        id: `t-${seq}-${out.length}`,
+        seq,
+        role: 'tool',
+        toolName,
+        text: text || `[${toolName}]`,
+        ...(truncated ? { truncated } : {}),
+      })
+      continue
+    }
+
+    if (evType.includes('approval') || evType.includes('question') || evType.includes('error')) {
+      const text =
+        extractTextFromValue(ev['message']) ||
+        extractTextFromValue(ev['content']) ||
+        extractTextFromValue(ev['text']) ||
+        compactJsonPreview(ev)
+      if (text !== '') {
+        out.push({ id: `s-${seq}-${out.length}`, seq, role: 'system', text, ...(truncated ? { truncated } : {}) })
+      }
+    }
+  }
+
+  return out
+}
+
+export function isRemoteSessionRunning(status: unknown): boolean {
+  if (typeof status === 'string') {
+    const lower = status.toLowerCase()
+    return lower === 'running' || lower === 'busy' || lower === 'streaming' || lower === 'in_progress'
+  }
+  if (status !== null && typeof status === 'object') {
+    const rec = status as Record<string, unknown>
+    if (rec['running'] === true) return true
+    if (typeof rec['state'] === 'string') return isRemoteSessionRunning(rec['state'])
+    if (typeof rec['phase'] === 'string') return isRemoteSessionRunning(rec['phase'])
+  }
+  return false
+}
+
+export function doesRemoteSessionNeedInput(status: unknown, records: unknown): boolean {
+  const statusStr =
+    typeof status === 'string'
+      ? status.toLowerCase()
+      : status !== null && typeof status === 'object' && typeof (status as Record<string, unknown>)['state'] === 'string'
+        ? ((status as Record<string, unknown>)['state'] as string).toLowerCase()
+        : ''
+
+  if (
+    statusStr === 'needs_user_input' ||
+    statusStr === 'waiting_approval' ||
+    statusStr === 'awaiting_approval' ||
+    statusStr === 'pending_approval'
+  ) {
+    return true
+  }
+  if (status !== null && typeof status === 'object') {
+    const rec = status as Record<string, unknown>
+    if (rec['needsUserInput'] === true || rec['pendingApproval'] === true) return true
+  }
+
+  // 若会话处于运行态且最后一条记录是审批/提问请求，则提示用户
+  if (isRemoteSessionRunning(status) && Array.isArray(records) && records.length > 0) {
+    const last = records[records.length - 1]
+    if (last !== null && typeof last === 'object') {
+      const row = last as Record<string, unknown>
+      const ev =
+        row['type'] === 'event' && row['event'] !== null && typeof row['event'] === 'object'
+          ? (row['event'] as Record<string, unknown>)
+          : row
+      const evType = typeof ev['type'] === 'string' ? ev['type'].toLowerCase() : ''
+      if (evType.includes('approval_request') || evType.includes('user_question') || evType.includes('ask_user')) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export interface RemoteViewStore {
+  getActive(): RemoteSessionTarget | null
+  setActive(target: RemoteSessionTarget | null): void
+  subscribe(listener: () => void): () => void
+}
+
+export function createRemoteViewStore(): RemoteViewStore {
+  let active: RemoteSessionTarget | null = null
+  const listeners = new Set<() => void>()
+  return {
+    getActive: () => active,
+    setActive(target) {
+      active = target
+      for (const fn of listeners) {
+        try {
+          fn()
+        } catch {
+          // 单个订阅者异常不影响其余订阅者
+        }
+      }
+    },
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  }
+}
+
+/** 跨侧栏与 `main` 面板共享的当前打开远端会话状态。 */
+export const sharedRemoteViewStore: RemoteViewStore = createRemoteViewStore()
+
+export interface NativeRemoteSessionMeta {
+  readonly sessionId: string
+  readonly hostId?: string
+  readonly title?: string
+  readonly cwd?: string
+  readonly updatedAt?: number
+}
+
+export interface RemoteModelCatalogState {
+  value: Record<string, unknown> | null
+  status: 'idle' | 'loading' | 'ready' | 'error'
+  error: string | null
+}
+
+export interface ModelCatalogDirectoryLike {
+  store: {
+    getSnapshot(): RemoteModelCatalogState
+    subscribe(listener: () => void): () => void
+  }
+  reasoning: Map<string, unknown>
+  reasoningFor(selection: { provider: string; model: string }): unknown
+  load(): Promise<Record<string, unknown>>
+  invalidate(clear?: boolean): void
+  refresh(): void
+  resetGeneration(): void
+}
+
+export interface ModelDirectoriesServiceLike {
+  catalog?: unknown
+  directoryFor?: (sessionId: string) => unknown
+}
+
+export type FetchRemoteModelCatalog = (hostId: string) => Promise<Record<string, unknown>>
+
+export interface ClientSessionsServiceLike {
+  list?: {
+    getSnapshot?: () => {
+      ids?: readonly string[]
+      byId?: Record<string, Record<string, unknown>>
+      phase?: unknown
+      projectionsBySession?: unknown
+      [key: string]: unknown
+    }
+    set?: (next: Record<string, unknown>) => void
+  }
+  manager?: {
+    get?: (sessionId: string) => {
+      handleBlank?: (blank: boolean) => void
+      getSnapshot?: () => { running?: boolean; blank?: boolean }
+    }
+    projectionValues?: (sessionId: string) => Record<string, unknown> | undefined
+  }
+  scopes?: Map<
+    string,
+    {
+      retention?: { retainedBy?: Record<string, number> }
+      session?: { getSnapshot?: () => { running?: boolean; blank?: boolean } }
+    }
+  >
+  retentionSnapshot?: (sessionId: string) => { retainedBy?: Record<string, number> }
+  projectList?: () => void
+}
+
+export interface RemoteSessionProjector {
+  prepareForNativeOpen(
+    sessionSvc: ClientSessionsServiceLike | undefined,
+    sessionId: string,
+    options?: { hostId?: string; title?: string; cwd?: string; updatedAt?: number },
+  ): void
+  attachModelDirectories(
+    modelDirectoriesSvc: ModelDirectoriesServiceLike | undefined,
+    fetcher: FetchRemoteModelCatalog,
+  ): void
+  dispose(): void
+}
+
+function createRemoteModelCatalogDirectory(
+  hostId: string,
+  fetcher: FetchRemoteModelCatalog,
+): ModelCatalogDirectoryLike {
+  let snapshot: RemoteModelCatalogState = { value: null, status: 'idle', error: null }
+  const listeners = new Set<() => void>()
+  const reasoning = new Map<string, unknown>()
+  let generation = 0
+  let inflight: Promise<Record<string, unknown>> | undefined
+
+  const notify = (): void => {
+    for (const fn of listeners) {
+      try {
+        fn()
+      } catch {
+        // 忽略单个订阅者异常
+      }
+    }
+  }
+
+  const setSnapshot = (next: RemoteModelCatalogState): void => {
+    snapshot = next
+    notify()
+  }
+
+  const load = (): Promise<Record<string, unknown>> => {
+    if (snapshot.status === 'ready' && snapshot.value !== null) {
+      return Promise.resolve(snapshot.value)
+    }
+    if (inflight !== undefined) return inflight
+    const gen = generation
+    setSnapshot({ ...snapshot, status: 'loading', error: null })
+    const op = fetcher(hostId)
+      .then((value) => {
+        if (gen === generation) {
+          reasoning.clear()
+          const groups = Array.isArray(value['groups']) ? value['groups'] : []
+          for (const g of groups) {
+            if (g === null || typeof g !== 'object') continue
+            const group = g as Record<string, unknown>
+            const groupId = group['id']
+            const models = Array.isArray(group['models']) ? group['models'] : []
+            for (const m of models) {
+              if (m === null || typeof m !== 'object') continue
+              const model = m as Record<string, unknown>
+              reasoning.set(JSON.stringify([groupId, model['id']]), model['reasoning'])
+            }
+          }
+          setSnapshot({ value, status: 'ready', error: null })
+        }
+        return value
+      })
+      .catch((err) => {
+        if (gen === generation) {
+          setSnapshot({
+            ...snapshot,
+            status: 'error',
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
+        throw err
+      })
+      .finally(() => {
+        if (gen === generation && inflight === op) {
+          inflight = undefined
+        }
+      })
+    inflight = op
+    return op
+  }
+
+  const invalidate = (clear = false): void => {
+    generation += 1
+    inflight = undefined
+    setSnapshot({ value: clear ? null : snapshot.value, status: 'idle', error: null })
+  }
+
+  return {
+    store: {
+      getSnapshot: () => snapshot,
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+        }
+      },
+    },
+    reasoning,
+    reasoningFor(selection) {
+      return reasoning.get(JSON.stringify([selection.provider, selection.model]))
+    },
+    load,
+    invalidate,
+    refresh() {
+      invalidate(false)
+      load().catch(() => {})
+    },
+    resetGeneration() {
+      reasoning.clear()
+      invalidate(true)
+      load().catch(() => {})
+    },
+  }
+}
+
+/**
+ * 为原生 DSH 主对话窗口投影远端会话条目到 `sessions.list.byId`（不写入 `sessions.list.ids`），
+ * 并按 `hostId` 为远端会话替换 `modelDirectories.directoryFor(sessionId)` 的模型目录。
+ *
+ * 根因：
+ * 1. DSH `dsh-client-ui-session` 的 `publishMain()` 通过遍历 `Object.values(sessions.list.byId)`
+ *    查找 `retainedBy.mainView > 0` 的条目来决定当前主视图会话；
+ * 2. DSH `dsh-client-ui-model-selection` 的 `ModelDirectoryResolver` 全局共享一个本地 `catalog`
+ *    （调用无参 `session/modelCatalog`），导致远端会话下拉模型列表显示本地模型。
+ */
+export function createRemoteSessionProjector(): RemoteSessionProjector {
+  const metas = new Map<
+    string,
+    { sessionId: string; hostId?: string; title?: string; cwd?: string; updatedAt: number }
+  >()
+  const restorers = new Map<object, () => void>()
+  const hostCatalogs = new Map<string, ModelCatalogDirectoryLike>()
+  let catalogFetcher: FetchRemoteModelCatalog | undefined
+
+  const getOrCreateHostCatalog = (hostId: string): ModelCatalogDirectoryLike | undefined => {
+    if (catalogFetcher === undefined) return undefined
+    let cat = hostCatalogs.get(hostId)
+    if (cat === undefined) {
+      cat = createRemoteModelCatalogDirectory(hostId, catalogFetcher)
+      hostCatalogs.set(hostId, cat)
+    }
+    return cat
+  }
+
+  const buildRow = (
+    sessionSvc: ClientSessionsServiceLike,
+    meta: { sessionId: string; title?: string; cwd?: string; updatedAt: number },
+    retainedBy: Record<string, number>,
+  ): Record<string, unknown> => {
+    const record = sessionSvc.scopes instanceof Map ? sessionSvc.scopes.get(meta.sessionId) : undefined
+    const snap = typeof record?.session?.getSnapshot === 'function' ? record.session.getSnapshot() : undefined
+    const projectionValues =
+      typeof sessionSvc.manager?.projectionValues === 'function'
+        ? sessionSvc.manager.projectionValues(meta.sessionId)
+        : undefined
+    const projectedTitle =
+      projectionValues !== undefined && typeof projectionValues['title'] === 'string' && projectionValues['title'] !== ''
+        ? projectionValues['title']
+        : undefined
+    const title = projectedTitle ?? (meta.title !== undefined && meta.title !== '' ? meta.title : undefined)
+    return {
+      id: meta.sessionId,
+      displayTitle: title ?? meta.sessionId,
+      running: snap?.running ?? false,
+      retainedBy,
+      blank: false,
+      updatedAt: meta.updatedAt,
+      ...(projectionValues !== undefined ? { projectionValues } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(meta.cwd !== undefined && meta.cwd !== '' ? { cwd: meta.cwd } : {}),
+    }
+  }
+
+  const injectRetained = (sessionSvc: ClientSessionsServiceLike): void => {
+    const state = sessionSvc.list?.getSnapshot?.()
+    if (state === undefined || state === null || typeof state.byId !== 'object' || state.byId === null) return
+    if (!(sessionSvc.scopes instanceof Map)) return
+    let nextById: Record<string, Record<string, unknown>> | undefined
+    for (const [id, meta] of metas) {
+      if (state.byId[id] !== undefined) continue
+      if (!sessionSvc.scopes.has(id)) continue
+      const retainedBy =
+        typeof sessionSvc.retentionSnapshot === 'function'
+          ? (sessionSvc.retentionSnapshot(id)?.retainedBy ?? {})
+          : (sessionSvc.scopes.get(id)?.retention?.retainedBy ?? {})
+      nextById ??= { ...state.byId }
+      nextById[id] = buildRow(sessionSvc, meta, retainedBy)
+    }
+    if (nextById !== undefined) {
+      sessionSvc.list?.set?.({ ...state, byId: nextById })
+    }
+  }
+
+  const ensureWrapped = (sessionSvc: ClientSessionsServiceLike): void => {
+    if (restorers.has(sessionSvc)) return
+    const orig = sessionSvc.projectList
+    if (typeof orig !== 'function') return
+    const wrapped = function (this: ClientSessionsServiceLike): void {
+      orig.call(this)
+      injectRetained(this)
+    }
+    sessionSvc.projectList = wrapped
+    restorers.set(sessionSvc, () => {
+      if (sessionSvc.projectList === wrapped) {
+        sessionSvc.projectList = orig
+      }
+    })
+  }
+
+  return {
+    prepareForNativeOpen(sessionSvc, sessionId, options) {
+      if (sessionSvc === undefined) return
+      const hostId = typeof options?.hostId === 'string' && options.hostId.trim() !== '' ? options.hostId.trim() : undefined
+      const meta = {
+        sessionId,
+        ...(hostId !== undefined ? { hostId } : {}),
+        ...(options?.title !== undefined && options.title !== '' ? { title: options.title } : {}),
+        ...(options?.cwd !== undefined && options.cwd !== '' ? { cwd: options.cwd } : {}),
+        updatedAt: options?.updatedAt ?? Date.now(),
+      }
+      metas.set(sessionId, meta)
+      ensureWrapped(sessionSvc)
+
+      // 预热该远端主机的模型目录，使打开会话时下拉列表与思考深度立即就绪
+      if (hostId !== undefined) {
+        const remoteCatalog = getOrCreateHostCatalog(hostId)
+        remoteCatalog?.load().catch(() => {})
+      }
+
+      const mgr = sessionSvc.manager
+      if (typeof mgr?.get === 'function') {
+        try {
+          const inst = mgr.get(sessionId)
+          if (typeof inst?.handleBlank === 'function') {
+            inst.handleBlank(false)
+          }
+        } catch {
+          // 降级继续
+        }
+      }
+
+      const state = sessionSvc.list?.getSnapshot?.()
+      if (state !== undefined && state !== null && typeof state.byId === 'object' && state.byId !== null) {
+        if (state.byId[sessionId] === undefined) {
+          const retainedBy =
+            typeof sessionSvc.retentionSnapshot === 'function'
+              ? (sessionSvc.retentionSnapshot(sessionId)?.retainedBy ?? {})
+              : {}
+          sessionSvc.list?.set?.({
+            ...state,
+            byId: {
+              ...state.byId,
+              [sessionId]: buildRow(sessionSvc, meta, retainedBy),
+            },
+          })
+        }
+      }
+    },
+
+    attachModelDirectories(modelDirectoriesSvc, fetcher) {
+      catalogFetcher = fetcher
+      if (modelDirectoriesSvc === undefined || restorers.has(modelDirectoriesSvc)) return
+      const origDirFor = modelDirectoriesSvc.directoryFor
+      if (typeof origDirFor !== 'function') return
+      const wrappedDirFor = function (this: ModelDirectoriesServiceLike, sessionId: string): unknown {
+        const meta = metas.get(sessionId)
+        const hostId = meta?.hostId
+        if (hostId !== undefined) {
+          const remoteCatalog = getOrCreateHostCatalog(hostId)
+          if (remoteCatalog !== undefined) {
+            remoteCatalog.load().catch(() => {})
+            const prevCatalog = this.catalog
+            this.catalog = remoteCatalog
+            try {
+              return origDirFor.call(this, sessionId)
+            } finally {
+              this.catalog = prevCatalog
+            }
+          }
+        }
+        return origDirFor.call(this, sessionId)
+      }
+      modelDirectoriesSvc.directoryFor = wrappedDirFor
+      restorers.set(modelDirectoriesSvc, () => {
+        if (modelDirectoriesSvc.directoryFor === wrappedDirFor) {
+          modelDirectoriesSvc.directoryFor = origDirFor
+        }
+      })
+    },
+
+    dispose() {
+      for (const restore of restorers.values()) {
+        try {
+          restore()
+        } catch {
+          // 忽略恢复异常
+        }
+      }
+      restorers.clear()
+      hostCatalogs.clear()
+      metas.clear()
+    },
+  }
+}

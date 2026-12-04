@@ -44,4 +44,17 @@ _Avoid_: History, Activity log, Last prompt
 The "show more" behavior of every session container (Worktree, History Bucket, non-Git Workspace, Ungrouped, Recent Section): 5 conversations by default; the k-th click reveals 5·k more; "collapse" returns to 5; collapsing the parent row resets it.
 _Avoid_: Expand all, Show all
 
+**Remote Host (远程主机)**:
+A peer DSH machine exposed through `ds-harness-remote` that owns its own Workspaces and conversations independently of the local DSH instance.
+_Avoid_: Remote space, Remote workspace (when referring to the machine)
+
+**Remote Host Section (远程主机分区)**:
+A manually pinned, collapsible section in the left sidebar (`Remote-<HostName>`) that connects to and displays a single Remote Host's Workspaces and conversations without switching the local DSH instance.
+_Avoid_: Remote panel, Remote group
+
+**Remote Session View (远端会话视图)**:
+An inline main-area conversation view for reading and interacting with a Remote Host's conversation while keeping the rest of DSH in local mode, with an escape hatch to switch into full `ds-harness-remote` mode when needed.
+_Avoid_: Remote tab, Full remote mode
+
+
 

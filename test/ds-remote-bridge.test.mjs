@@ -1,0 +1,472 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { createDsRemoteHostManager, generateOperationId } from '../lib/ds-remote-bridge.js'
+
+function mockCtx(client) {
+  return {
+    get(name) {
+      if (name === 'dshRemoteClient') return client
+      return undefined
+    },
+  }
+}
+
+test('ds-remote-bridge: dshRemoteClient 缺席时优雅降级返回 REMOTE_PLUGIN_UNAVAILABLE', async () => {
+  const manager = createDsRemoteHostManager(mockCtx(undefined))
+  const hostsRes = await manager.listHosts()
+  assert.equal(hostsRes.ok, false)
+  assert.equal(hostsRes.available, false)
+  assert.equal(hostsRes.code, 'REMOTE_PLUGIN_UNAVAILABLE')
+  assert.deepEqual(hostsRes.hosts, [])
+  assert.equal(hostsRes.globalMode, 'local')
+
+  const connRes = await manager.connectHost('host-1')
+  assert.equal(connRes.ok, false)
+  assert.equal(connRes.code, 'REMOTE_PLUGIN_UNAVAILABLE')
+})
+
+test('ds-remote-bridge: 未登录错误归一化为 REMOTE_NOT_SIGNED_IN', async () => {
+  const client = {
+    status: () => ({ mode: 'local', connected: false }),
+    devices: async () => {
+      throw new Error('Sign in through the local Remote panel first')
+    },
+  }
+  const manager = createDsRemoteHostManager(mockCtx(client))
+  const res = await manager.listHosts()
+  assert.equal(res.ok, false)
+  assert.equal(res.available, true)
+  assert.equal(res.code, 'REMOTE_NOT_SIGNED_IN')
+})
+
+test('ds-remote-bridge: listHosts + connectHost + disconnectHost 状态机与缓存', async () => {
+  let discoverCalls = 0
+  const client = {
+    status: () => ({ mode: 'local', connected: false }),
+    devices: async () => [
+      { deviceId: 'host-mbp14', name: 'MBP14', platform: 'darwin', online: true },
+      { deviceId: 'host-linux', name: 'LinuxBox', platform: 'linux', online: false },
+    ],
+    discoverToolWorkspaces: async (hostId) => {
+      discoverCalls += 1
+      assert.equal(hostId, 'host-mbp14')
+      return {
+        workspaces: [
+          { backend: 'harness', workspaceId: 'ws-1', path: '/Users/dev/app', title: 'app' },
+          { backend: 'codex', workspaceId: 'cx-1', path: '/Users/dev/cx', title: 'cx' },
+        ],
+        unavailable: [],
+      }
+    },
+  }
+  const manager = createDsRemoteHostManager(mockCtx(client))
+
+  const listed = await manager.listHosts()
+  assert.equal(listed.ok, true)
+  assert.equal(listed.available, true)
+  assert.equal(listed.globalMode, 'local')
+  assert.equal(listed.hosts.length, 2)
+  assert.equal(listed.hosts[0].hostId, 'host-mbp14')
+  assert.equal(listed.hosts[0].name, 'MBP14')
+
+  const connected = await manager.connectHost('host-mbp14')
+  assert.equal(connected.ok, true)
+  assert.equal(connected.state.phase, 'connected')
+  assert.equal(connected.state.workspaces.length, 2)
+  assert.equal(discoverCalls, 1)
+
+  const disconnected = manager.disconnectHost('host-mbp14')
+  assert.equal(disconnected.ok, true)
+  assert.equal(disconnected.state.phase, 'disconnected')
+})
+
+test('ds-remote-bridge: 会话列表/读取/新建/发送/中断/预设转发并生成合法 operationId', async () => {
+  const calls = []
+  const client = {
+    status: () => ({ mode: 'local', connected: false }),
+    runSessionTool: async (op, args) => {
+      calls.push({ op, args })
+      if (op === 'remote_list_sessions') {
+        return {
+          hostId: args.hostId,
+          backend: args.backend,
+          workspaceId: args.workspaceId,
+          sessions: [{ sessionId: 's-1', title: 'Fix bug', updatedAt: 1000, running: false }],
+          nextOffset: null,
+        }
+      }
+      if (op === 'remote_read_session') {
+        return {
+          hostId: args.hostId,
+          backend: args.backend,
+          workspaceId: args.workspaceId,
+          sessionId: args.sessionId,
+          status: 'idle',
+          agentPreset: 'default',
+          records: [{ type: 'event', event: { seq: 1, type: 'user_message', content: 'hi' } }],
+          hasMore: false,
+          nextCursor: null,
+        }
+      }
+      if (op === 'remote_create_session') {
+        return { status: 'accepted', sessionId: 's-new', operationId: args.operationId }
+      }
+      if (op === 'remote_send_message') {
+        return { status: 'accepted', operationId: args.operationId }
+      }
+      if (op === 'remote_interrupt_session') {
+        return { status: 'accepted', operationId: args.operationId }
+      }
+      if (op === 'remote_list_presets') {
+        return { presets: [{ id: 'default', name: 'Default' }] }
+      }
+      if (op === 'remote_select_preset') {
+        return { status: 'accepted', operationId: args.operationId }
+      }
+      throw new Error(`unexpected op: ${op}`)
+    },
+    setMode: async (mode, hostId) => {
+      calls.push({ op: 'setMode', mode, hostId })
+      return { mode, connected: true, target: { deviceId: hostId } }
+    },
+  }
+
+  const manager = createDsRemoteHostManager(mockCtx(client))
+
+  const opId = generateOperationId()
+  assert.match(opId, /^[A-Za-z0-9_-]{16,128}$/)
+
+  const sessions = await manager.listSessions({ hostId: 'h1', backend: 'harness', workspaceId: 'ws1' })
+  assert.equal(sessions.ok, true)
+  assert.equal(sessions.sessions.length, 1)
+
+  const read = await manager.readSession({ hostId: 'h1', backend: 'harness', workspaceId: 'ws1', sessionId: 's-1' })
+  assert.equal(read.ok, true)
+  assert.equal(read.sessionId, 's-1')
+  assert.equal(read.records.length, 1)
+
+  const created = await manager.createSession({ hostId: 'h1', backend: 'harness', workspaceId: 'ws1', preset: 'default' })
+  assert.equal(created.ok, true)
+  assert.equal(created.sessionId, 's-new')
+
+  const sent = await manager.sendMessage({ hostId: 'h1', backend: 'harness', workspaceId: 'ws1', sessionId: 's-new', message: 'hello' })
+  assert.equal(sent.ok, true)
+
+  const interrupted = await manager.interruptSession({ hostId: 'h1', backend: 'harness', workspaceId: 'ws1', sessionId: 's-new' })
+  assert.equal(interrupted.ok, true)
+
+  const presets = await manager.listPresets({ hostId: 'h1', workspaceId: 'ws1' })
+  assert.equal(presets.ok, true)
+  assert.equal(presets.presets.length, 1)
+
+  const selected = await manager.selectPreset({ hostId: 'h1', workspaceId: 'ws1', sessionId: 's-new', preset: 'default' })
+  assert.equal(selected.ok, true)
+
+  const switched = await manager.switchFullRemote('h1')
+  assert.equal(switched.ok, true)
+
+  const createCall = calls.find((c) => c.op === 'remote_create_session')
+  assert.match(createCall.args.operationId, /^[A-Za-z0-9_-]{16,128}$/)
+})
+
+test('ds-remote-bridge: connectHost 优先走 Tier 1 获取远端 worktree 三级树', async () => {
+  const tier1Projects = [
+    {
+      kind: 'git',
+      projectKey: '/Users/mbp/repo/.git',
+      name: 'repo',
+      repoPath: '/Users/mbp/repo',
+      worktrees: [
+        {
+          path: '/Users/mbp/repo',
+          branch: 'main',
+          isMain: true,
+          workspaceId: 'ws-main',
+          sessions: [{ sessionId: 's-1', title: 'Main chat', updatedAt: 100 }],
+        },
+        {
+          path: '/Users/mbp/repo-feat',
+          branch: 'feat/x',
+          isMain: false,
+          workspaceId: undefined,
+          sessions: [],
+        },
+      ],
+      historySessions: [],
+    },
+  ]
+  const client = {
+    status: () => ({ mode: 'local', connected: false }),
+    discoverToolWorkspaces: async () => ({
+      workspaces: [
+        { backend: 'harness', workspaceId: 'ws-main', path: '/Users/mbp/repo', title: 'repo' },
+        { backend: 'codex', workspaceId: 'cx-1', path: '/Users/mbp/cx', title: 'cx' },
+      ],
+      unavailable: [],
+    }),
+    withToolRemote: async (_hostId, signal, fn) =>
+      fn(
+        {
+          features: { remoteGateway: true, pluginRoute: true },
+          client: {
+            rpc: async (method, payload) => {
+              if (method === 'plugin.route.call' && payload?.route === 'dsh-worktree-groups') {
+                return {
+                  status: 200,
+                  json: {
+                    ok: true,
+                    projects: tier1Projects,
+                    ungrouped: [],
+                    workspaceByPath: { '/Users/mbp/repo': 'ws-main' },
+                    archivedSessionIds: [],
+                  },
+                }
+              }
+              throw new Error(`unexpected rpc: ${method}`)
+            },
+          },
+        },
+        signal,
+      ),
+  }
+
+  const manager = createDsRemoteHostManager(mockCtx(client))
+  const res = await manager.connectHost('host-mbp14')
+  assert.equal(res.ok, true)
+  assert.equal(res.state.treeMode, 'tier1')
+  assert.equal(res.state.projects.length, 1)
+  assert.equal(res.state.projects[0].worktrees.length, 2)
+  assert.equal(res.state.workspaceByPath['/Users/mbp/repo'], 'ws-main')
+  assert.equal(res.state.workspaces.length, 2)
+})
+
+test('ds-remote-bridge: Tier 1 不可用时回退 Tier 2 网关建树，并支持 openWorkspace 懒注册远端 worktree', async () => {
+  let gatewayInvoked = false
+  const client = {
+    status: () => ({ mode: 'local', connected: false }),
+    discoverToolWorkspaces: async () => ({
+      workspaces: [{ backend: 'harness', workspaceId: 'ws-main', path: '/Users/mbp/repo', title: 'repo' }],
+      unavailable: [],
+    }),
+    withToolRemote: async (_hostId, signal, fn) =>
+      fn(
+        {
+          features: { remoteGateway: true, pluginRoute: true },
+          client: {
+            rpc: async (method, payload) => {
+              if (method === 'plugin.route.call') {
+                return { status: 404, json: { ok: false, error: 'not found' } }
+              }
+              if (method === 'harness.remote.call' && payload?.endpoint === 'workspace/create') {
+                return { ok: true, value: { workspace: { workspaceId: 'ws-new-wt' } } }
+              }
+              if (method === 'harness.remote.call') {
+                gatewayInvoked = true
+                return { ok: true, value: { sessions: [] } }
+              }
+              throw new Error(`unexpected rpc: ${method}`)
+            },
+          },
+        },
+        signal,
+      ),
+  }
+
+  const manager = createDsRemoteHostManager(mockCtx(client), {
+    buildGatewayTree: async (gateway, targetKey, workspaces) => {
+      assert.equal(targetKey, 'ds-remote:host-mbp14')
+      assert.equal(workspaces.length, 1)
+      await gateway.invoke({ namespace: 'session', method: 'list', args: {} })
+      return {
+        projects: [
+          {
+            kind: 'git',
+            projectKey: '/Users/mbp/repo/.git',
+            name: 'repo',
+            repoPath: '/Users/mbp/repo',
+            worktrees: [
+              { path: '/Users/mbp/repo', branch: 'main', isMain: true, workspaceId: 'ws-main', sessions: [] },
+            ],
+            historySessions: [],
+          },
+        ],
+        ungrouped: [],
+        workspaceByPath: { '/Users/mbp/repo': 'ws-main' },
+        archivedSessionIds: [],
+      }
+    },
+  })
+
+  const res = await manager.connectHost('host-mbp14')
+  assert.equal(res.ok, true)
+  assert.equal(gatewayInvoked, true)
+  assert.equal(res.state.treeMode, 'tier2')
+  assert.equal(res.state.projects.length, 1)
+
+  const opened = await manager.openWorkspace({ hostId: 'host-mbp14', path: '/Users/mbp/repo-feat' })
+  assert.equal(opened.ok, true)
+  assert.equal(opened.workspaceId, 'ws-new-wt')
+})
+
+test('ds-remote-bridge: 单一持久化后台连接复用不重复握手，并自动绑定会话到原生 typertGateway 路由', async () => {
+  let connectCalls = 0
+  let closedCalls = 0
+  const remoteDispatches = []
+  const localDispatches = []
+
+  const hostTypertGateway = {
+    dispatchRpc: async (endpoint) => {
+      localDispatches.push(endpoint)
+      return { ok: true, value: { source: 'local' } }
+    },
+  }
+
+  const client = {
+    identity: { deviceId: 'local-client' },
+    status: () => ({ mode: 'local', connected: false }),
+    connection: {
+      connect: async () => {
+        connectCalls += 1
+        return {
+          features: { remoteGateway: true, pluginRoute: true },
+          client: {
+            rpc: async (method, payload) => {
+              if (method === 'plugin.route.call' && payload?.route === 'dsh-worktree-groups') {
+                return {
+                  status: 200,
+                  json: {
+                    ok: true,
+                    projects: [
+                      {
+                        key: '/mbp/repo/.git',
+                        isGit: true,
+                        title: 'repo',
+                        mainPath: '/mbp/repo',
+                        worktrees: [
+                          {
+                            path: '/mbp/repo',
+                            branch: 'develop',
+                            isMain: true,
+                            exists: true,
+                            workspaceId: 'ws-mbp-1',
+                            title: 'develop',
+                            sessions: [
+                              {
+                                sessionId: 'sess-remote-1',
+                                title: 'Remote chat',
+                                updatedAt: 100,
+                                lastActivityAt: 100,
+                                running: false,
+                                blank: false,
+                              },
+                            ],
+                          },
+                        ],
+                        history: [],
+                        flatSessions: [],
+                      },
+                    ],
+                    ungrouped: [],
+                    workspaceByPath: { '/mbp/repo': 'ws-mbp-1' },
+                    archivedSessionIds: [],
+                  },
+                }
+              }
+              throw new Error(`unexpected rpc: ${method}`)
+            },
+            close: async () => {
+              closedCalls += 1
+            },
+            onClose: () => () => undefined,
+          },
+        }
+      },
+    },
+    remoteTypertGateway: () => ({
+      dispatch: async (endpoint) => {
+        remoteDispatches.push(endpoint)
+        return { ok: true, value: { source: 'remote-mbp14' } }
+      },
+      open: async () => (async function* () {})(),
+      invoke: async () => ({ source: 'remote-mbp14' }),
+    }),
+  }
+
+  const ctx = {
+    get(name) {
+      if (name === 'dshRemoteClient') return client
+      if (name === 'typertGateway') return hostTypertGateway
+      return undefined
+    },
+  }
+
+  const manager = createDsRemoteHostManager(ctx)
+  const r1 = await manager.connectHost('host-mbp14')
+  const r2 = await manager.connectHost('host-mbp14')
+  assert.equal(r1.ok, true)
+  assert.equal(r2.ok, true)
+  assert.equal(connectCalls, 1, '二次刷新必须复用同一持久化连接，不得触发重复连接')
+
+  const routed = await hostTypertGateway.dispatchRpc('session/prompt', {
+    args: { request: { address: { sessionId: 'sess-remote-1' } } },
+  })
+  assert.equal(routed.value.source, 'remote-mbp14')
+  assert.equal(remoteDispatches.length, 1)
+
+  manager.disconnectHost('host-mbp14')
+  assert.equal(closedCalls, 1)
+
+  const afterDisconnect = await hostTypertGateway.dispatchRpc('session/prompt', {
+    args: { request: { address: { sessionId: 'sess-remote-1' } } },
+  })
+  assert.equal(afterDisconnect.value.source, 'local')
+  assert.equal(localDispatches.length, 1)
+})
+
+test('ds-remote-bridge: ctx.get("typertGateway") 返回 undefined 时可经 dshRemoteClient.gatewaySwitch.runtime 兜底挂载路由器', async () => {
+  const hostTypertGateway = {
+    dispatchRpc: async () => ({ ok: true, value: { source: 'local' } }),
+  }
+  const client = {
+    identity: { deviceId: 'local-client' },
+    status: () => ({ mode: 'local', connected: false }),
+    gatewaySwitch: { runtime: hostTypertGateway },
+    connection: {
+      connect: async () => ({
+        features: { remoteGateway: true, pluginRoute: false },
+        client: {
+          rpc: async () => ({ ok: true, value: {} }),
+          close: async () => undefined,
+          onClose: () => () => undefined,
+        },
+      }),
+    },
+    remoteTypertGateway: () => ({
+      dispatch: async () => ({ ok: true, value: { source: 'remote-via-switch-runtime' } }),
+      open: async () => (async function* () {})(),
+      invoke: async () => ({ source: 'remote-via-switch-runtime' }),
+    }),
+  }
+  // 模拟 Cordis 子 fiber 严格模式下 ctx.get('typertGateway') 返回 undefined
+  const ctx = {
+    get(name) {
+      if (name === 'dshRemoteClient') return client
+      return undefined
+    },
+  }
+  const manager = createDsRemoteHostManager(ctx)
+  await manager.connectHost('host-mbp14')
+  const bound = manager.bindSession({ hostId: 'host-mbp14', sessionId: 'sess-fallback-1' })
+  assert.equal(bound.ok, true)
+  assert.equal(bound.routerReady, true)
+  assert.equal(bound.hasLiveGateway, true)
+  assert.equal(bound.nativeRouting, true)
+
+  const res = await hostTypertGateway.dispatchRpc('session/prompt', {
+    args: { request: { address: { sessionId: 'sess-fallback-1' } } },
+  })
+  assert.equal(res.value.source, 'remote-via-switch-runtime')
+})
+
+

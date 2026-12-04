@@ -68,6 +68,12 @@ import {
   type StartSessionOptions,
 } from './sidebar.js'
 import { zh } from './locales.js'
+import { RemoteSessionPanel } from './ds-remote-panel.js'
+import {
+  REMOTE_PANEL_KEY,
+  createRemoteSessionProjector,
+  type RemoteSessionProjector,
+} from './ds-remote-model.js'
 
 /**
  * 客户端槽位服务的**最小**结构类型。
@@ -150,7 +156,7 @@ function serviceOf(ctx: Context, name: string): any {
  * @param ctx 客户端根 Context。
  * @returns 桥接门面；服务缺席时对应方法静默 no-op / 抛明确错误。
  */
-function createBridge(ctx: Context): SidebarBridge {
+function createBridge(ctx: Context, remoteProjector: RemoteSessionProjector): SidebarBridge {
   /** 取 `uiWorkspace`（提供 startSession / openSession / forkSession / archiveSession / pickDirectory）。 */
   const uiWorkspace = (): any => serviceOf(ctx, 'uiWorkspace')
   /** 取 `workspaces`（提供 create / rename / delete / archiveSession）。 */
@@ -286,6 +292,47 @@ function createBridge(ctx: Context): SidebarBridge {
     closeContextMenu() {
       contextMenus()?.close?.()
     },
+
+    openRemotePanel() {
+      serviceOf(ctx, 'layout')?.selectPanel?.(REMOTE_PANEL_KEY)
+    },
+
+    closeRemotePanel() {
+      serviceOf(ctx, 'layout')?.selectPanel?.(null)
+    },
+
+    openNativeRemoteSession(sessionId, options) {
+      // DSH `dsh-client-ui-session` 的 `publishMain()` 通过遍历 `sessions.list.byId` 查找
+      // `retainedBy.mainView > 0` 的条目来发布主对话视图；同时 `sessions.retain(id)` 要求
+      // `sessions.manager.sessions.has(id)`。这里通过 `remoteProjector` 仅向 `byId` 投影
+      // 远端会话（绝不写入 `ids`），并按 `hostId` 为 `modelDirectories.directoryFor(sessionId)`
+      // 注入远端主机的模型目录，既让原生主对话界面与模型下拉完全指向远端，又不污染本地。
+      const sessionSvc = sessions()
+      const modelDirs = serviceOf(ctx, 'modelDirectories')
+      remoteProjector.attachModelDirectories(modelDirs, async (hostId) => {
+        const resp = await fetch(
+          `/dsh-worktree-groups/ds-remote/model-catalog?hostId=${encodeURIComponent(hostId)}`,
+          { method: 'GET' },
+        )
+        const text = await resp.text()
+        const data = text.trim() === '' ? {} : (JSON.parse(text) as Record<string, unknown>)
+        if (data['ok'] !== true || typeof data['catalog'] !== 'object' || data['catalog'] === null) {
+          throw new Error(typeof data['message'] === 'string' ? data['message'] : '获取远端模型目录失败')
+        }
+        return data['catalog'] as Record<string, unknown>
+      })
+      remoteProjector.prepareForNativeOpen(sessionSvc, sessionId, {
+        ...(options?.hostId !== undefined ? { hostId: options.hostId } : {}),
+        ...(options?.title !== undefined ? { title: options.title } : {}),
+        ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+      })
+      const workspace = uiWorkspace()
+      if (typeof workspace?.openSession === 'function') {
+        workspace.openSession(sessionId)
+        return
+      }
+      sessionSvc?.open?.(sessionId)
+    },
   }
 }
 
@@ -299,7 +346,11 @@ function createBridge(ctx: Context): SidebarBridge {
  * @param ctx 客户端根 Context（`inject` 保证 `slots` 已可用）。
  */
 export function apply(ctx: Context): void {
-  const bridge = createBridge(ctx)
+  const remoteProjector = createRemoteSessionProjector()
+  ctx.effect(() => () => {
+    remoteProjector.dispose()
+  })
+  const bridge = createBridge(ctx, remoteProjector)
 
   // 词典注册：命名空间是自有的，不会与别的插件撞 `locale namespace "..." already
   // has locale "zh"`。
@@ -375,6 +426,20 @@ export function apply(ctx: Context): void {
           locale: LOCALE_NS,
         },
         ArchivedWorkspacesSettingItem as any,
+      ),
+    )
+
+    // 2026-12-04：在 `main` 槽位注册内置 `Remote Session View`（不切换本地 DSH 全局连接）。
+    innerSlots.inject('main', () =>
+      innerSlots.register(
+        {
+          name: 'main',
+          key: REMOTE_PANEL_KEY,
+          inject: () => ({
+            onClosePanel: () => bridge.closeRemotePanel?.(),
+          }),
+        },
+        RemoteSessionPanel as any,
       ),
     )
   })

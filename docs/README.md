@@ -139,6 +139,14 @@
 | 2026-12-01 | [远程工作区在侧栏树中的归组与状态呈现（v1 契约 P0/P1/P2）](worklog/2026-12-01-remote-workspace-grouping-and-status.md) |
 | 2026-12-03 | [远程 git 工作区以 worktree 展示（v3 契约 Phase 1 + Phase 2 能力探测委托）](worklog/2026-12-03-remote-git-worktree-display.md) |
 | 2026-12-04 | [修复远程能力透传缺失与远端新建 worktree 响应缺少 `worktreePath`](worklog/2026-12-04-remote-capabilities-and-worktree-path-fix.md) |
+| 2026-12-04 | [ds-harness-remote 侧栏独立远程主机分区需求澄清（Grill）](worklog/2026-12-04-ds-harness-remote-section-grill.md) |
+| 2026-12-04 | [ds-harness-remote 侧栏独立远程主机分区实现](worklog/2026-12-04-ds-harness-remote-section-impl.md)（[技术设计](design/2026-12-04-ds-harness-remote-section.md)） |
+
+## 架构决策记录（ADR）
+
+| 编号 | 决策 |
+| --- | --- |
+| ADR-0001 | [使用基于 `dshRemoteClient` 的内置远端会话视图替代全局切换模式](adr/0001-inline-remote-session-view.md) |
 
 ## 新增文档归档约定
 
