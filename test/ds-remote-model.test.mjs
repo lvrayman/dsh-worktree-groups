@@ -947,4 +947,83 @@ test('ds-remote-model: findRemoteHostForSession 与 remoteSessionNeedsSync 精�
   assert.equal(remoteSessionNeedsSync(runtimeByHost['host-a'], 'session-done-1'), false)
 })
 
+test('ds-remote-model: attachModelDirectories 在远端 directory.select 成功后即时同步本地 modelSelection 投影', async () => {
+  const applied = []
+  let currentProj = { lastUsed: null, next: null }
+  let currentSeq = 0
+  const projections = {
+    get: (key) => (key === 'modelSelection' ? currentProj : undefined),
+    seqOf: (key) => (key === 'modelSelection' ? currentSeq : undefined),
+    apply: (key, val, seq) => {
+      applied.push({ key, val, seq })
+      if (key === 'modelSelection') {
+        currentProj = val
+        currentSeq = seq
+      }
+    },
+  }
+
+  let selectResult = { ok: true, value: undefined }
+  let syncCalls = 0
+  const remoteDir = {
+    async select() {
+      return selectResult
+    },
+    syncInputs() {
+      syncCalls += 1
+    },
+  }
+  const localDir = {
+    async select() {
+      return { ok: true, value: undefined }
+    },
+    syncInputs() {},
+  }
+
+  const scopes = new Map([
+    ['session-remote-ms', { retention: { retainedBy: { mainView: 1 } }, session: { projections } }],
+  ])
+  const sessionSvc = {
+    list: { getSnapshot: () => ({ ids: [], byId: {} }), set: () => {} },
+    scopes,
+  }
+  const modelDirs = {
+    catalog: { id: 'local' },
+    directoryFor(sessionId) {
+      return sessionId === 'session-remote-ms' ? remoteDir : localDir
+    },
+  }
+
+  const projector = createRemoteSessionProjector()
+  projector.attachModelDirectories(modelDirs, async () => ({ groups: [] }))
+  projector.prepareForNativeOpen(sessionSvc, 'session-remote-ms', {
+    hostId: 'host-mbp',
+    blank: true,
+  })
+
+  // 1. 远端 select 成功时，立即写入 modelSelection 投影并触发 syncInputs
+  const dir = modelDirs.directoryFor('session-remote-ms')
+  const okRes = await dir.select({ provider: 'magpie-responses', model: 'group/smart', reasoningEffort: 'high' })
+  assert.equal(okRes.ok, true)
+  assert.equal(applied.length, 1)
+  assert.equal(applied[0].key, 'modelSelection')
+  assert.deepEqual(applied[0].val, {
+    lastUsed: null,
+    next: { provider: 'magpie-responses', model: 'group/smart', reasoningEffort: 'high' },
+  })
+  assert.equal(syncCalls, 1)
+
+  // 2. 远端 select 失败时，不得污染投影
+  selectResult = { ok: false, error: { code: 'session/model-unavailable', message: 'nope' } }
+  const errRes = await dir.select({ provider: 'bad', model: 'bad' })
+  assert.equal(errRes.ok, false)
+  assert.equal(applied.length, 1)
+
+  // 3. 本地会话的 directory.select 不被拦截
+  const lDir = modelDirs.directoryFor('session-local-1')
+  assert.equal(lDir, localDir)
+
+  projector.dispose()
+})
+
 

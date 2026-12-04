@@ -329,7 +329,7 @@ test('ds-remote-router: 预存 remoteEventClients 推送、多客户端 next 聚
       remoteDispatches.push({ endpoint, payload })
       return { ok: true, value: undefined }
     },
-    open: async () => remoteEvents,
+    open: async (endpoint) => (endpoint === '$events' ? remoteEvents : (async function* () {})()),
   }
 
   const router = createSessionScopedTypertRouter({
@@ -380,6 +380,80 @@ test('ds-remote-router: 预存 remoteEventClients 推送、多客户端 next 聚
   assert.ok(tab1Frames.some((f) => f.type === 'cancel' && f.eventId === 'ev-dangling'))
   assert.ok(tab2Frames.some((f) => f.type === 'cancel' && f.eventId === 'ev-dangling'))
 
+  dispose()
+})
+
+test('ds-remote-router: 桥接远端 session/control 投影增量帧（modelSelection 等）并过滤远端 baseline', async () => {
+  const localControl = createPushStream()
+  const remoteControl = createPushStream()
+  const remoteEvents = createPushStream()
+
+  const gateway = {
+    dispatchRpc: async () => ({ ok: true, value: undefined }),
+    openWireStream: async (endpoint) => {
+      if (endpoint === 'session/control') return localControl
+      return (async function* () {})()
+    },
+  }
+
+  const remoteGateway = {
+    dispatch: async () => ({ ok: true, value: undefined }),
+    open: async (endpoint) => {
+      if (endpoint === 'session/control') return remoteControl
+      if (endpoint === '$events') return remoteEvents
+      return (async function* () {})()
+    },
+  }
+
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (hostId) => (hostId === 'mbp-ctrl' ? remoteGateway : undefined),
+  })
+  const dispose = router.install(gateway)
+
+  const mergedControl = await gateway.openWireStream(
+    'session/control',
+    { args: {} },
+    undefined,
+    undefined,
+    new AbortController().signal,
+  )
+  const received = []
+  const readerDone = (async () => {
+    for await (const frame of mergedControl) received.push(frame)
+  })()
+
+  localControl.push({ type: 'baseline', value: { projections: { 'local-1': { asOfSeq: 1, values: {} } } } })
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(received.length, 1)
+  assert.equal(received[0].type, 'baseline')
+
+  router.attachHostEvents('mbp-ctrl')
+  // 远端 baseline 必须过滤，不得覆盖本地基线
+  remoteControl.push({ type: 'baseline', value: { projections: { 'session-r1': { asOfSeq: 0, values: {} } } } })
+  // 远端 delta（如 modelSelection 切换）必须转发到本机 session/control 流
+  remoteControl.push({
+    type: 'delta',
+    sessionId: 'session-r1',
+    seq: 1,
+    changes: [
+      {
+        key: 'modelSelection',
+        val: { lastUsed: null, next: { provider: 'magpie-responses', model: 'group/smart' } },
+      },
+    ],
+  })
+  await new Promise((r) => setTimeout(r, 25))
+
+  assert.equal(received.length, 2)
+  assert.equal(received[1].type, 'delta')
+  assert.equal(received[1].sessionId, 'session-r1')
+  assert.equal(received[1].changes[0].key, 'modelSelection')
+  assert.equal(received[1].changes[0].val.next.model, 'group/smart')
+
+  router.unbindHost('mbp-ctrl')
+  localControl.close()
+  await readerDone
   dispose()
 })
 

@@ -149,6 +149,7 @@ export function createSessionScopedTypertRouter(
   let sinkSeq = 0
   let installedGateway: HostTypertGatewayMutable | undefined
   const activeEventSinks = new Set<LocalEventSink>()
+  const activeControlSinks = new Set<LocalEventSink>()
   const hostEventBridges = new Map<string, { gw: RemoteLiveGatewayLike; ac: AbortController }>()
   const remoteEventRoutes = new Map<string, RemoteEventRoute>()
 
@@ -185,7 +186,11 @@ export function createSessionScopedTypertRouter(
     }
   }
 
-  const multiplexLocalEventStream = (localStream: AsyncIterable<unknown>): AsyncIterable<unknown> => {
+  const multiplexLocalStream = (
+    localStream: AsyncIterable<unknown>,
+    sinkSet: Set<LocalEventSink>,
+    captureReadyClientId: boolean,
+  ): AsyncIterable<unknown> => {
     const queue: unknown[] = []
     let waiter: (() => void) | null = null
     let localDone = false
@@ -208,12 +213,13 @@ export function createSessionScopedTypertRouter(
         wake()
       },
     }
-    activeEventSinks.add(sink)
+    sinkSet.add(sink)
 
     const pumpLocal = (async () => {
       try {
         for await (const frame of localStream) {
           if (
+            captureReadyClientId &&
             isPlainObject(frame) &&
             frame['type'] === 'ready' &&
             typeof frame['clientId'] === 'string' &&
@@ -229,7 +235,7 @@ export function createSessionScopedTypertRouter(
         hasLocalError = true
       } finally {
         localDone = true
-        activeEventSinks.delete(sink)
+        sinkSet.delete(sink)
         wake()
       }
     })()
@@ -251,12 +257,20 @@ export function createSessionScopedTypertRouter(
           }
         } finally {
           localDone = true
-          activeEventSinks.delete(sink)
+          sinkSet.delete(sink)
           void pumpLocal.catch(() => undefined)
         }
       },
     }
   }
+
+  const multiplexLocalEventStream = (localStream: AsyncIterable<unknown>): AsyncIterable<unknown> =>
+    multiplexLocalStream(localStream, activeEventSinks, true)
+
+  const multiplexLocalControlStream = (localStream: AsyncIterable<unknown>): AsyncIterable<unknown> =>
+    multiplexLocalStream(localStream, activeControlSinks, false)
+
+
 
   const bindSession = (hostId: string, sessionId?: string, workspaceId?: string): void => {
     const h = hostId.trim()
@@ -347,6 +361,25 @@ export function createSessionScopedTypertRouter(
           hostEventBridges.delete(h)
         }
         cancelHostPendingEvents(h)
+      }
+    })()
+
+    // 同步桥接远端 session/control 投影增量帧（modelSelection / title / permissionPreset 等），过滤远端 baseline
+    void (async () => {
+      try {
+        const controlStream = await remoteGw.open!('session/control', { args: {} }, ac.signal)
+        for await (const frame of controlStream) {
+          if (ac.signal.aborted) break
+          if (options.isFullRemoteMode()) continue
+          if (!isPlainObject(frame)) continue
+          if (frame['type'] === 'baseline') continue
+          if (typeof frame['sessionId'] !== 'string' || !Array.isArray(frame['changes'])) continue
+          for (const sink of activeControlSinks) {
+            sink.push(frame)
+          }
+        }
+      } catch {
+        // 远端断连或不支持 session/control 时静默退出
       }
     })()
   }
@@ -509,6 +542,10 @@ export function createSessionScopedTypertRouter(
             if (!options.isFullRemoteMode() && ep === '$events') {
               const localStream = await Reflect.apply(origOpen, gateway, arguments)
               return multiplexLocalEventStream(localStream)
+            }
+            if (!options.isFullRemoteMode() && ep === 'session/control') {
+              const localStream = await Reflect.apply(origOpen, gateway, arguments)
+              return multiplexLocalControlStream(localStream)
             }
             const hostId = resolveHostForPayload(ep, payload)
             if (hostId !== undefined) {

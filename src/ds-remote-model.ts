@@ -860,9 +860,27 @@ export interface ClientSessionsServiceLike {
     string,
     {
       retention?: { retainedBy?: Record<string, number> }
-      session?: { getSnapshot?: () => { running?: boolean; blank?: boolean } }
+      session?: {
+        getSnapshot?: () => { running?: boolean; blank?: boolean }
+        projections?: {
+          get?: (key: string) => unknown
+          seqOf?: (key: string) => number | undefined
+          apply?: (key: string, value: unknown, seq: number) => void
+        }
+      }
     }
   >
+  binding?: (sessionId: string) =>
+    | {
+        session?: {
+          projections?: {
+            get?: (key: string) => unknown
+            seqOf?: (key: string) => number | undefined
+            apply?: (key: string, value: unknown, seq: number) => void
+          }
+        }
+      }
+    | undefined
   retentionSnapshot?: (sessionId: string) => { retainedBy?: Record<string, number> }
   projectList?: () => void
 }
@@ -1270,6 +1288,50 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
       if (modelDirectoriesSvc === undefined || restorers.has(modelDirectoriesSvc)) return
       const origDirFor = modelDirectoriesSvc.directoryFor
       if (typeof origDirFor !== 'function') return
+      const wrappedDirectories = new WeakSet<object>()
+      const wrapRemoteDirectorySelect = (dir: unknown, sessionId: string): unknown => {
+        if (dir === null || typeof dir !== 'object') return dir
+        const rec = dir as {
+          select?: (selection: {
+            provider: string
+            model: string
+            reasoningEffort?: string
+          }) => Promise<{ ok?: boolean; value?: unknown; error?: unknown } | undefined>
+          syncInputs?: () => void
+        }
+        if (wrappedDirectories.has(rec) || typeof rec.select !== 'function') return dir
+        const origSelect = rec.select
+        rec.select = async function (selection) {
+          const res = await origSelect.call(this, selection)
+          if (res !== undefined && res !== null && res.ok === true && selection !== undefined && selection !== null) {
+            const projections =
+              activeSessionSvc?.scopes?.get(sessionId)?.session?.projections ??
+              activeSessionSvc?.binding?.(sessionId)?.session?.projections
+            if (typeof projections?.apply === 'function') {
+              const prev = projections.get?.('modelSelection') as
+                | { lastUsed?: unknown; next?: unknown }
+                | undefined
+              const prevSeq = typeof projections.seqOf === 'function' ? (projections.seqOf('modelSelection') ?? 0) : 0
+              const nextSel = {
+                provider: selection.provider,
+                model: selection.model,
+                ...(selection.reasoningEffort !== undefined ? { reasoningEffort: selection.reasoningEffort } : {}),
+              }
+              projections.apply(
+                'modelSelection',
+                { lastUsed: prev?.lastUsed ?? null, next: nextSel },
+                prevSeq + 1,
+              )
+              if (typeof rec.syncInputs === 'function') {
+                rec.syncInputs()
+              }
+            }
+          }
+          return res
+        }
+        wrappedDirectories.add(rec)
+        return dir
+      }
       const wrappedDirFor = function (this: ModelDirectoriesServiceLike, sessionId: string): unknown {
         const meta = metas.get(sessionId)
         const hostId = meta?.hostId
@@ -1280,7 +1342,7 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
             const prevCatalog = this.catalog
             this.catalog = remoteCatalog
             try {
-              return origDirFor.call(this, sessionId)
+              return wrapRemoteDirectorySelect(origDirFor.call(this, sessionId), sessionId)
             } finally {
               this.catalog = prevCatalog
             }
