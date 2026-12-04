@@ -937,6 +937,28 @@ interface TreeResponse {
   remoteCapabilities?: RemoteRepoCapabilities
 }
 
+/**
+ * 将 `POST /dsh-worktree-groups/tree` 响应载荷规范化为客户端 `TreeResponse` 状态。
+ *
+ * 按字段白名单提取，确保 `remoteCapabilities` 等可选字段在 `setTree` 时不被静默丢弃。
+ */
+export function parseTreeResponse(body: Any): TreeResponse {
+  return {
+    projects: Array.isArray(body?.projects) ? (body.projects as ProjectNodeLike[]) : [],
+    ungrouped: Array.isArray(body?.ungrouped) ? (body.ungrouped as SessionRowLike[]) : [],
+    archivedSessionIds: Array.isArray(body?.archivedSessionIds) ? (body.archivedSessionIds as string[]) : [],
+    ...(Array.isArray(body?.archivedProjects)
+      ? { archivedProjects: body.archivedProjects as ArchivedWorkspaceItem[] }
+      : {}),
+    ...(typeof body?.workspaceByPath === 'object' && body.workspaceByPath !== null
+      ? { workspaceByPath: body.workspaceByPath as Record<string, string> }
+      : {}),
+    ...(typeof body?.remoteCapabilities === 'object' && body.remoteCapabilities !== null
+      ? { remoteCapabilities: body.remoteCapabilities as RemoteRepoCapabilities }
+      : {}),
+  }
+}
+
 /** worktree 行的附加数据（`RenderRow.worktree` 不带这些字段，需回查原始树）。 */
 interface WorktreeExtra {
   /** 该 worktree 的绝对路径（`workspace-open` / `worktree-remove` / `reveal` 的目标）。 */
@@ -2810,19 +2832,9 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
         if (body?.ok !== true) {
           throw new Error(typeof body?.message === 'string' ? body.message : t('error.load'))
         }
-        const projects = Array.isArray(body.projects) ? (body.projects as ProjectNodeLike[]) : []
-        latestKnownProjects = projects
-        setTree({
-          projects,
-          ungrouped: Array.isArray(body.ungrouped) ? (body.ungrouped as SessionRowLike[]) : [],
-          archivedSessionIds: Array.isArray(body.archivedSessionIds) ? (body.archivedSessionIds as string[]) : [],
-          ...(Array.isArray(body.archivedProjects)
-            ? { archivedProjects: body.archivedProjects as ArchivedWorkspaceItem[] }
-            : {}),
-          ...(typeof body.workspaceByPath === 'object' && body.workspaceByPath !== null
-            ? { workspaceByPath: body.workspaceByPath as Record<string, string> }
-            : {}),
-        })
+        const parsedTree = parseTreeResponse(body)
+        latestKnownProjects = parsedTree.projects
+        setTree(parsedTree)
         setLoadError(null)
       })
       .catch((error: unknown) => {

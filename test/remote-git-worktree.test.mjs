@@ -522,6 +522,7 @@ test('2026-12-03/AC11 routes › Phase 2 provider 提供可选写方法时 5 条
   await handleWorktreeCreate(ctx, rCreate.res, { repoPath: remoteMain, branch: 'new-b' }, opts)
   assert.equal(rCreate.result().status, 200)
   assert.equal(rCreate.result().body.path, '/remote/host-a/Kit-new')
+  assert.equal(rCreate.result().body.worktreePath, '/remote/host-a/Kit-new', '远端创建响应必须包含 worktreePath 供客户端 onCreated 自动展开')
   assert.equal(rCreate.result().body.workspaceId, 'ws-remote-ensured')
 
   // 3. removeWorktree (needsForce 透传 + force 成功 + 不碰本机 registry.delete)

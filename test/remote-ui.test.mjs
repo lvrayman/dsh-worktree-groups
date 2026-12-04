@@ -381,3 +381,92 @@ test('2026-12-03/AC10 client › buildTreeView 透传 remote 到 ProjectExtra/Wo
   assert.equal(localWtMenu.some((i) => i.id === 'reveal'), true)
   assert.equal(localWtMenu.some((i) => i.id === 'remove-worktree'), true)
 })
+
+test('2026-12-04/BUG1 client › parseTreeResponse 保留 remoteCapabilities 并透传至 buildMenuItems，且 setTree 经其接线', async () => {
+  const { parseTreeResponse, buildTreeView, buildMenuItems } = await loadSidebarModule()
+  assert.equal(typeof parseTreeResponse, 'function', 'src/sidebar.tsx 应导出 parseTreeResponse')
+
+  const remoteView = {
+    providerId: 'dsh-ssh-remote',
+    hostId: 'ssh:iotbuild',
+    hostLabel: 'iotbuild',
+    status: 'connected',
+  }
+  const fullCaps = {
+    branches: true,
+    createWorktree: true,
+    removeWorktree: true,
+    reveal: true,
+    ensureWorkspace: true,
+  }
+  const parsed = parseTreeResponse({
+    ok: true,
+    projects: [
+      {
+        key: 'ssh:iotbuild|/remote/Kit/.git',
+        isGit: true,
+        title: 'Kit',
+        mainPath: '/remote/Kit',
+        remote: remoteView,
+        worktrees: [
+          { path: '/remote/Kit', branch: 'develop', isMain: true, exists: true, workspaceId: 'ws-r-main', title: 'develop', sessions: [] },
+          { path: '/remote/Kit-feat', branch: 'feat', isMain: false, exists: true, title: 'feat', sessions: [] },
+        ],
+        history: [],
+        flatSessions: [],
+      },
+    ],
+    ungrouped: [],
+    archivedSessionIds: [],
+    workspaceByPath: { '/remote/Kit': 'ws-r-main' },
+    remoteCapabilities: fullCaps,
+  })
+
+  assert.deepEqual(parsed.remoteCapabilities, fullCaps, 'parseTreeResponse 不得丢弃 remoteCapabilities')
+
+  // 纯本地 / 缺失 remoteCapabilities 时不得平白塞入 undefined 键
+  const localParsed = parseTreeResponse({
+    ok: true,
+    projects: [],
+    ungrouped: [],
+    archivedSessionIds: [],
+  })
+  assert.equal('remoteCapabilities' in localParsed, false, '缺失 remoteCapabilities 时应省略该键')
+
+  // 端到端串联：parsed.remoteCapabilities 直接喂给 buildMenuItems
+  const view = buildTreeView(parsed, {
+    projects: parsed.projects,
+    ungrouped: [],
+    archivedSessionIds: [],
+    collapsed: new Set(),
+    expandedBuckets: new Set(),
+    searchQuery: '',
+    currentSessionId: undefined,
+  })
+  const projMenu = buildMenuItems(
+    { kind: 'project', x: 0, y: 0, title: 'Kit', key: 'p:ssh:iotbuild|/remote/Kit/.git', extra: view.projects.get('p:ssh:iotbuild|/remote/Kit/.git') },
+    { orderIsManual: false, t, remoteCapabilities: parsed.remoteCapabilities },
+  )
+  assert.equal(projMenu.some((i) => i.id === 'new-worktree'), true, '远程项目经 setTree 解析后应出现新建 worktree')
+
+  const regWtMenu = buildMenuItems(
+    { kind: 'worktree', x: 0, y: 0, title: 'develop', extra: view.worktrees.get('w:/remote/Kit') },
+    { orderIsManual: false, t, remoteCapabilities: parsed.remoteCapabilities },
+  )
+  assert.equal(regWtMenu.some((i) => i.id === 'reveal'), true, '远程 worktree 经 setTree 解析后应出现打开目录')
+  assert.equal(regWtMenu.some((i) => i.id === 'remove-worktree'), true, '远程 worktree 经 setTree 解析后应出现移除 worktree')
+
+  const unregWtMenu = buildMenuItems(
+    { kind: 'worktree', x: 0, y: 0, title: 'feat', extra: view.worktrees.get('w:/remote/Kit-feat') },
+    { orderIsManual: false, t, remoteCapabilities: parsed.remoteCapabilities },
+  )
+  assert.equal(unregWtMenu.some((i) => i.id === 'new-session'), true, '未注册远程 worktree 经 setTree 解析后应出现新建会话')
+
+  // 源码接线守卫：reload() 必须经由 parseTreeResponse 组装 state 再传入 setTree
+  const source = readFileSync(SIDEBAR_PATH, 'utf8')
+  assert.match(
+    source,
+    /const\s+(\w+)\s*=\s*parseTreeResponse\(body\)[\s\S]{0,120}setTree\(\1\)|setTree\(\s*parseTreeResponse\(/,
+    'sidebar.tsx reload() 中 setTree 必须经由 parseTreeResponse 写入 state',
+  )
+})

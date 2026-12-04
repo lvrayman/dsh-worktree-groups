@@ -138,6 +138,7 @@
 | 2026-11-26 | [修复新建 Worktree 弹窗显示不全并重构为 IDEA 风格交互](worklog/2026-11-26-create-worktree-idea-ux.md) |
 | 2026-12-01 | [远程工作区在侧栏树中的归组与状态呈现（v1 契约 P0/P1/P2）](worklog/2026-12-01-remote-workspace-grouping-and-status.md) |
 | 2026-12-03 | [远程 git 工作区以 worktree 展示（v3 契约 Phase 1 + Phase 2 能力探测委托）](worklog/2026-12-03-remote-git-worktree-display.md) |
+| 2026-12-04 | [修复远程能力透传缺失与远端新建 worktree 响应缺少 `worktreePath`](worklog/2026-12-04-remote-capabilities-and-worktree-path-fix.md) |
 
 ## 新增文档归档约定
 

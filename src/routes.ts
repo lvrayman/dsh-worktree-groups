@@ -3534,7 +3534,7 @@ export async function handleWorktreeCreate(
             workspaceWarning = failMessage(error)
           }
         }
-        const payload: Record<string, unknown> = { ok: true, path: createdPath }
+        const payload: Record<string, unknown> = { ok: true, path: createdPath, worktreePath: createdPath }
         if (workspaceId !== undefined) payload.workspaceId = workspaceId
         if (workspaceWarning !== undefined) payload.workspaceWarning = workspaceWarning
         return json(res, 200, payload)
