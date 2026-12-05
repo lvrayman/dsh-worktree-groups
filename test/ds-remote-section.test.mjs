@@ -66,7 +66,8 @@ function setup({ hostStates = { [hostId]: connected }, props = {}, respond = () 
       effects.push(() => { slot.cleanup?.(); slot.cleanup = callback() })
     },
   }
-  const primitives = { Menu: 'host-menu', Modal: 'host-modal', Button: 'host-button', StateDot: props => React.createElement('host-state-dot', props), writeClipboard: async (text) => { clipboard.push(text) } }
+  const iconStub = name => props => React.createElement('host-icon', { ...props, name })
+  const primitives = { Menu: 'host-menu', Modal: 'host-modal', Button: 'host-button', StateDot: props => React.createElement('host-state-dot', props), IconFolderOpenOutlineRegular: iconStub('folderOpen'), IconFolderCloseRegular: iconStub('folderClose'), IconBranchOutlineRegular: iconStub('branch'), IconClockOutlineRegular: iconStub('clock'), writeClipboard: async (text) => { clipboard.push(text) } }
   const module = { exports: {} }
   const require = (id) => id === 'react' ? react : id === 'react/jsx-runtime' ? jsxRuntime : primitives
   const fetch = async (url, init) => {
@@ -213,6 +214,83 @@ const gitProject = {
 }
 const gitState = { ...connected, projects: [gitProject], actions: { ...connected.actions, worktreeBranches: true, worktreeCreate: true, worktreeRemove: true } }
 const button = (nodes, label) => find(nodes, node => node.type === 'host-button' && node.props.children === label)
+
+function descendants(node) {
+  if (Array.isArray(node)) return node.flatMap(descendants)
+  if (!React.isValidElement(node)) return []
+  if (typeof node.type === 'function') return descendants(node.type(node.props))
+  return [node, ...descendants(node.props.children)]
+}
+
+function assertFolderBadge(container, iconName) {
+  const children = descendants(container)
+  assert.ok(children.some(node => node.type === 'host-icon' && node.props.name === iconName), iconName)
+  const badge = find(children, node => node.props['data-remote-badge'] === 'true')
+  const iconAncestor = container.props.children[0]
+  const wrapper = iconAncestor.props.children
+  assert.notEqual(container.props.style?.overflow, 'hidden')
+  assert.notEqual(iconAncestor.props.style?.overflow, 'hidden')
+  assert.notEqual(wrapper.props.style?.overflow, 'hidden')
+  assert.equal(badge.props['aria-hidden'], 'true')
+  assert.equal(badge.props.style.width, 12)
+  assert.equal(badge.props.style.height, 12)
+  const shapes = descendants(badge)
+  assert.ok(shapes.some(node => node.type === 'circle' && node.props.fill === '#fff' && node.props.stroke === 'currentColor'))
+  assert.ok(shapes.some(node => node.type === 'ellipse' && node.props.stroke === 'currentColor'))
+  assert.ok(shapes.some(node => node.type === 'line' && node.props.stroke === 'currentColor'))
+}
+
+test('fixed remote folder rows retain globe badges through toggles and filtering', async t => {
+  const acp = { backend: 'acp', workspaceId: 'acp1', title: 'Remote ACP', path: '/remote/acp' }
+  const git = { ...gitProject, history: [{ ...session, sessionId: 'history' }] }
+  const state = { ...connected, projects: [git, project], workspaces: [workspace, acp], ungrouped: [{ ...session, sessionId: 'ungrouped', title: 'Loose' }] }
+  const app = setup({ hostStates: { [hostId]: state }, pinnedHosts: [{ hostId, name: 'MBP', collapsed: false, includeNonHarness: true }] })
+  t.after(() => app.dispose())
+  let nodes = await app.settle()
+  for (const title of [git.mainPath, workspace.path, acp.path, 'section.ungrouped']) {
+    assertFolderBadge(row(nodes, title), 'folderClose')
+    row(nodes, title).props.onClick()
+    nodes = app.render()
+    assertFolderBadge(row(nodes, title), 'folderOpen')
+    row(nodes, title).props.onClick()
+    nodes = app.render()
+    assertFolderBadge(row(nodes, title), 'folderClose')
+  }
+  row(nodes, git.mainPath).props.onClick()
+  nodes = app.render()
+  for (const [title, iconName] of [['/remote/repo-feature', 'branch'], ['history.label', 'clock']]) {
+    const children = descendants(row(nodes, title))
+    assert.ok(children.some(node => node.type === 'host-icon' && node.props.name === iconName))
+    assert.equal(children.some(node => node.props['data-remote-badge'] !== undefined), false)
+  }
+  const filtered = setup({ hostStates: { [hostId]: state }, props: { searchQuery: 'Loose' } })
+  t.after(() => filtered.dispose())
+  assertFolderBadge(row(await filtered.settle(), 'section.ungrouped'), 'folderOpen')
+  const flat = setup({ hostStates: { [hostId]: { ...connected, treeMode: 'flat', projects: undefined } } })
+  t.after(() => flat.dispose())
+  let flatNodes = await flat.settle()
+  assertFolderBadge(row(flatNodes, workspace.path), 'folderClose')
+  row(flatNodes, workspace.path).props.onClick()
+  flatNodes = flat.render()
+  assertFolderBadge(row(flatNodes, workspace.path), 'folderOpen')
+  row(flatNodes, workspace.path).props.onClick()
+  assertFolderBadge(row(flat.render(), workspace.path), 'folderClose')
+
+  const running = { ...session, running: true }
+  const runningGit = { ...gitProject, worktrees: [{ ...gitProject.worktrees[0], sessions: [running] }] }
+  const runningProject = { ...project, flatSessions: [running] }
+  const runningApp = setup({ hostStates: { [hostId]: { ...connected, projects: [runningGit, runningProject] } } })
+  t.after(() => runningApp.dispose())
+  const runningNodes = await runningApp.settle()
+  for (const title of [runningGit.mainPath, workspace.path]) {
+    const runningRow = row(runningNodes, title)
+    assertFolderBadge(runningRow, 'folderClose')
+    assert.equal(runningRow.props.children[0].props.style.color, 'var(--dsw-alias-state-business-primary, #4176e6)')
+    const circle = find(descendants(runningRow), node => node.type === 'circle' && node.props.stroke === 'currentColor')
+    assert.equal(circle.props.fill, '#fff')
+    assert.equal(circle.props.stroke, 'currentColor')
+  }
+})
 const fullTier1 = {
   ...gitState, projects: [project, gitProject],
   actions: {

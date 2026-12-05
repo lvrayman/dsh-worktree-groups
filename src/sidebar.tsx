@@ -27,6 +27,7 @@ import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import { Component, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { jsx as jsxRaw, jsxs as jsxsRaw } from 'react/jsx-runtime'
+import { renderRemoteGlobeBadge } from './remote-badge.js'
 
 import { createSeatT, createT, dsRemoteTranslate, zh, type Translate } from './locales.js'
 import { iconSize, resolveIcon, type IconName } from './icons.js'
@@ -1102,44 +1103,6 @@ function isReducedMotionPreferred(): boolean {
   } catch {
     return false
   }
-}
-
-/** 文件夹图标右下角 12×12 远程小地球角标（白色 1.5px 描边 + 浅底阴影，`aria-hidden="true"`）。 */
-function renderRemoteGlobeBadge(): ReactNode {
-  return jsx('span', {
-    key: 'remote-badge',
-    'data-remote-badge': 'true',
-    'aria-hidden': 'true',
-    style: {
-      position: 'absolute',
-      right: -2,
-      bottom: -2,
-      width: 12,
-      height: 12,
-      display: 'inline-flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      pointerEvents: 'none',
-      filter: 'drop-shadow(0 0 1px rgba(0,0,0,.45))',
-    },
-    children: jsx('svg', {
-      width: 12,
-      height: 12,
-      viewBox: '0 0 12 12',
-      fill: 'none',
-      'aria-hidden': 'true',
-      children: jsxs('g', {
-        stroke: '#fff',
-        strokeWidth: 1.5,
-        style: { paintOrder: 'stroke' },
-        children: [
-          jsx('circle', { key: 'outer', cx: 6, cy: 6, r: 4.5, fill: 'currentColor' }),
-          jsx('ellipse', { key: 'meridian', cx: 6, cy: 6, rx: 2.1, ry: 4.5, fill: 'none', stroke: '#fff', strokeWidth: 0.9 }),
-          jsx('line', { key: 'equator', x1: 1.6, y1: 6, x2: 10.4, y2: 6, stroke: '#fff', strokeWidth: 0.9 }),
-        ],
-      }),
-    }),
-  })
 }
 
 export function ContainerRowView(props: ContainerRowProps): ReactNode {

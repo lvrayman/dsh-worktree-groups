@@ -9,6 +9,7 @@ import { ConfirmActionDialog, CreateWorktreeDialog, RemoveWorktreeDialog, Rename
 import { jsx as jsxRaw, jsxs as jsxsRaw } from 'react/jsx-runtime'
 
 import { iconSize, resolveIcon, type IconName } from './icons.js'
+import { renderRemoteFolderIcon } from './remote-badge.js'
 import {
   applyRemoteLiveSessions,
   buildRemoteMenuItems,
@@ -2043,7 +2044,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                   key: projKey,
                   depth: 0,
                   expanded: isProjOpen,
-                  leadIcon: icon(isProjOpen ? 'folderOpen' : 'folderClose'),
+                  leadIcon: renderRemoteFolderIcon(icon(isProjOpen ? 'folderOpen' : 'folderClose')),
                   label: proj.title,
                   title: projectPath ?? proj.title,
                   runningHighlight: hasRunning,
@@ -2140,7 +2141,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                   key: ugKey,
                   depth: 0,
                   expanded: isUgOpen,
-                  leadIcon: icon(isUgOpen ? 'folderOpen' : 'folderClose'),
+                  leadIcon: renderRemoteFolderIcon(icon(isUgOpen ? 'folderOpen' : 'folderClose')),
                   label: t('section.ungrouped'),
                   bold: false,
                   dimmed: true,
@@ -2171,7 +2172,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                   key: wsKey,
                   depth: 0,
                   expanded: isWsOpen,
-                  leadIcon: icon(isWsOpen ? 'folderOpen' : 'folderClose'),
+                  leadIcon: renderRemoteFolderIcon(icon(isWsOpen ? 'folderOpen' : 'folderClose')),
                   label: ws.title,
                   ...(ws.backend !== 'harness' ? { badge: backendBadgeText(ws.backend) } : {}),
                   title: ws.path,

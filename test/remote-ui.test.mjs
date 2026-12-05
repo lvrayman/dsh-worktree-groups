@@ -7,7 +7,7 @@
  *  - 用例 13：`prefers-reduced-motion: reduce` 下 `connecting` 无 `animation`；
  *  - 用例 14：缺失 `remote` 时本地项目行 DOM 与 0.1.6 逐字节一致（零回归）；
  *  - 用例 15：`hostLabel` 在窄侧栏下省略（`max-width:30%` / `text-overflow:ellipsis`）、
- *            名称 `max-width:55%`、角标 12×12 带白描边且 `aria-hidden="true"`、状态点在 spacer 后 actions 前；
+ *            名称 `max-width:55%`、角标 12×12 白底且线框继承颜色， `aria-hidden="true"`、状态点在 spacer 后 actions 前；
  *  - 接线：轮询受 `hasRemoteProjects` 门控、5s 周期、单飞 `AbortController`、可见性/聚焦停启、`<style>` 含 `prefers-reduced-motion`。
  */
 
@@ -212,7 +212,7 @@ test('2026-12-01/C14 client › 缺失 remote 字段时项目行 DOM 与 0.1.6 �
   assert.equal(html.includes('role="img"'), false, '本地项目不得出现远程状态点 role="img"')
 })
 
-test('2026-12-01/C15 client › hostLabel 在窄侧栏下省略而不挤出状态点，角标 12x12 带白描边', async () => {
+test('2026-12-01/C15 client › hostLabel 在窄侧栏下省略而不挤出状态点，角标 12x12 白底与继承颜色线框', async () => {
   const { ContainerRowView } = await loadSidebarModule()
   const html = renderRow(
     ContainerRowView,
@@ -235,11 +235,13 @@ test('2026-12-01/C15 client › hostLabel 在窄侧栏下省略而不挤出状�
   assert.ok(html.includes('Mingjin.mac'), '必须渲染 hostLabel')
   assert.ok(html.includes('max-width:30%'), 'hostLabel 必须限制 max-width:30%')
   assert.ok(html.includes('text-overflow:ellipsis'), 'hostLabel 必须支持省略号')
-  // 角标 12×12 + 白色 1.5px 描边 + aria-hidden
+  // 角标 12×12 + 白底 + 继承颜色线框 + aria-hidden
   assert.ok(html.includes('data-remote-badge="true"'), '必须渲染远程角标')
   assert.ok(html.includes('aria-hidden="true"'), '角标必须设置 aria-hidden="true"')
   assert.ok(html.includes('width="12"') && html.includes('height="12"'), '角标必须为 12×12')
-  assert.ok(html.includes('stroke="#fff"') || html.includes('stroke:#fff'), '角标必须带白色描边')
+  assert.match(html, /<circle[^>]*fill="#fff"[^>]*stroke="currentColor"/, '角标外圆必须为白底及继承颜色的轮廓')
+  assert.match(html, /<ellipse[^>]*stroke="currentColor"/, '经线必须继承颜色')
+  assert.match(html, /<line[^>]*stroke="currentColor"/, '纬线必须继承颜色')
   // 状态点位置：在 spacer 之后、actions 之前
   const spacerIdx = html.indexOf('flex:1;min-width:0')
   const dotIdx = html.indexOf('data-remote-status="connected"')
