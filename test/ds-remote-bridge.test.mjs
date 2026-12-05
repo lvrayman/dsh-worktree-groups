@@ -146,7 +146,7 @@ test('ds-remote-bridge: 会话列表/读取/新建/发送/中断/预设转发并
   assert.equal(read.sessionId, 's-1')
   assert.equal(read.records.length, 1)
 
-  const created = await manager.createSession({ hostId: 'h1', backend: 'harness', workspaceId: 'ws1', preset: 'default' })
+  const created = await manager.createSession({ hostId: 'h1', backend: 'acp', workspaceId: 'ws1', preset: 'default' })
   assert.equal(created.ok, true)
   assert.equal(created.sessionId, 's-new')
 
@@ -309,13 +309,43 @@ test('ds-remote-bridge: Tier 1 不可用时回退 Tier 2 网关建树，并支�
   assert.equal(opened.workspaceId, 'ws-new-wt')
 })
 
-test('ds-remote-bridge: 单一持久化后台连接复用不重复握手，并自动绑定会话到原生 typertGateway 路由', async () => {
+test('overlapping connects to the same host share the pending connection', async () => {
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const signals = []
+  const manager = createDsRemoteHostManager(mockCtx({
+    connection: { async connect(hostId, signal) {
+      assert.equal(hostId, 'host-a')
+      signals.push(signal)
+      started.resolve()
+      await release.promise
+      signal.throwIfAborted()
+      return { client: { async rpc() {
+        return { status: 200, json: { ok: true, projects: [], workspaceByPath: { '/repo': 'ws' } } }
+      } } }
+    } },
+  }))
+
+  const first = manager.connectHost('host-a')
+  await started.promise
+  const second = manager.connectHost(' host-a ')
+  release.resolve()
+  const results = await Promise.all([first, second])
+  assert.deepEqual(results.map(({ ok }) => ok), [true, true])
+  assert.deepEqual(results[0], results[1])
+  assert.equal(results[0].state.phase, 'connected')
+  assert.equal(signals.length, 1)
+  assert.equal(signals[0].aborted, false)
+})
+
+test('ds-remote-bridge: 单一持久化后台连接复用不重复握手，显式绑定后走原生 typertGateway 路由', async () => {
   let connectCalls = 0
   let closedCalls = 0
   const remoteDispatches = []
   const localDispatches = []
 
   const hostTypertGateway = {
+    openWireStream: async () => (async function* () {})(),
     dispatchRpc: async (endpoint) => {
       localDispatches.push(endpoint)
       return { ok: true, value: { source: 'local' } }
@@ -408,24 +438,29 @@ test('ds-remote-bridge: 单一持久化后台连接复用不重复握手，并�
   assert.equal(r2.ok, true)
   assert.equal(connectCalls, 1, '二次刷新必须复用同一持久化连接，不得触发重复连接')
 
-  const routed = await hostTypertGateway.dispatchRpc('session/prompt', {
+  const prompt = () => hostTypertGateway.dispatchRpc('session/prompt', {
     args: { request: { address: { sessionId: 'sess-remote-1' } } },
   })
+  assert.equal((await prompt()).value.source, 'local')
+  assert.deepEqual(remoteDispatches, [])
+  const bound = await manager.bindSession({ hostId: 'host-mbp14', sessionId: 'sess-remote-1' })
+  assert.equal(bound.nativeRouting, true)
+  const routed = await prompt()
   assert.equal(routed.value.source, 'remote-mbp14')
   assert.equal(remoteDispatches.length, 1)
 
   manager.disconnectHost('host-mbp14')
   assert.equal(closedCalls, 1)
 
-  const afterDisconnect = await hostTypertGateway.dispatchRpc('session/prompt', {
-    args: { request: { address: { sessionId: 'sess-remote-1' } } },
-  })
-  assert.equal(afterDisconnect.value.source, 'local')
-  assert.equal(localDispatches.length, 1)
+  const afterDisconnect = await prompt()
+  assert.equal(afterDisconnect.ok, false)
+  assert.match(afterDisconnect.error.message, /断开/)
+  assert.deepEqual(localDispatches, ['session/prompt'])
 })
 
 test('ds-remote-bridge: ctx.get("typertGateway") 返回 undefined 时可经 dshRemoteClient.gatewaySwitch.runtime 兜底挂载路由器', async () => {
   const hostTypertGateway = {
+    openWireStream: async () => (async function* () {})(),
     dispatchRpc: async () => ({ ok: true, value: { source: 'local' } }),
   }
   const client = {
@@ -443,7 +478,9 @@ test('ds-remote-bridge: ctx.get("typertGateway") 返回 undefined 时可经 dshR
       }),
     },
     remoteTypertGateway: () => ({
-      dispatch: async () => ({ ok: true, value: { source: 'remote-via-switch-runtime' } }),
+      dispatch: async (endpoint) => ({ ok: true, value: endpoint === 'session/list'
+        ? { items: [{ id: 'sess-fallback-1' }] }
+        : { source: 'remote-via-switch-runtime' } }),
       open: async () => (async function* () {})(),
       invoke: async () => ({ source: 'remote-via-switch-runtime' }),
     }),
@@ -457,7 +494,7 @@ test('ds-remote-bridge: ctx.get("typertGateway") 返回 undefined 时可经 dshR
   }
   const manager = createDsRemoteHostManager(ctx)
   await manager.connectHost('host-mbp14')
-  const bound = manager.bindSession({ hostId: 'host-mbp14', sessionId: 'sess-fallback-1' })
+  const bound = await manager.bindSession({ hostId: 'host-mbp14', sessionId: 'sess-fallback-1' })
   assert.equal(bound.ok, true)
   assert.equal(bound.routerReady, true)
   assert.equal(bound.hasLiveGateway, true)
@@ -477,6 +514,7 @@ test('ds-remote-bridge: 已连接主机刷新时保持 connected 态，且刷新
   })
   let failSecondRpc = false
   const hostTypertGateway = {
+    openWireStream: async () => (async function* () {})(),
     dispatchRpc: async () => ({ ok: true, value: { source: 'local' } }),
   }
   const client = {
@@ -596,3 +634,51 @@ test('ds-remote-bridge: 已连接主机 listPresets 优先走持久化 liveGatew
 })
 
 
+
+
+test('Tier 1 preserves the RemoteClient receiver and returns the whole host tree', async () => {
+  class RemoteClient {
+    tree = {
+      ok: true,
+      projects: [{ key: 'ws:one', flatSessions: [] }],
+      ungrouped: [],
+      workspaceByPath: { '/one': 'one' },
+      archivedSessionIds: ['hidden'],
+      archivedProjects: [{ projectKey: 'archived', path: '/archived' }],
+      pinnedSessionIds: ['pinned'],
+    }
+    async rpc(method) {
+      assert.equal(method, 'plugin.route.call')
+      return { status: 200, json: this.tree }
+    }
+  }
+  const manager = createDsRemoteHostManager(mockCtx({
+    connection: { connect: async () => ({ client: new RemoteClient() }) },
+  }), { buildGatewayTree: async () => ({ projects: [], ungrouped: [], workspaceByPath: {}, archivedSessionIds: [] }) })
+  const { state } = await manager.connectHost('remote')
+  assert.equal(state.treeMode, 'tier1')
+  assert.deepEqual(state.projects, [{ key: 'ws:one', flatSessions: [] }])
+  assert.deepEqual(state.archivedProjects, [{ projectKey: 'archived', path: '/archived' }])
+  assert.deepEqual(state.pinnedSessionIds, ['pinned'])
+})
+
+
+test('failed tree refresh retains the last snapshot of a live connection', async () => {
+  let fail = false
+  const manager = createDsRemoteHostManager(mockCtx({
+    connection: { connect: async () => ({ client: {
+      async rpc() {
+        if (fail) throw new Error('transient tree failure')
+        return { status: 200, json: { ok: true, projects: [], workspaceByPath: { '/repo': 'ws' }, pinnedSessionIds: ['pinned'] } }
+      },
+    } }) },
+  }))
+  assert.equal((await manager.connectHost('remote')).ok, true)
+  fail = true
+  const result = await manager.connectHost('remote')
+  assert.equal(result.ok, false)
+  assert.equal(result.state.connected, true)
+  assert.equal(result.state.tier, 1)
+  assert.deepEqual(result.state.pinnedSessionIds, ['pinned'])
+  assert.deepEqual(result.state.workspaceByPath, { '/repo': 'ws' })
+})

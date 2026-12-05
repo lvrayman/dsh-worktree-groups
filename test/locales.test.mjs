@@ -51,7 +51,7 @@ test('locales/createSeatT: seat 已解析时逐字透传（不覆盖宿主译文
   const t = createSeatT(seat)
   assert.equal(t('menu.fork'), 'Fork session')
   // 未解析的仍然兜底
-  assert.equal(t('menu.archive'), '归档')
+  assert.equal(t('menu.archive'), '归档会话')
 })
 
 test('locales/createSeatT: 兜底路径同样替换占位符', () => {
@@ -187,3 +187,18 @@ test('2026-12-03/v3 locales: 远程 worktree 只读与离线词条存在', () =>
   assert.equal(seatT('remote.worktreeOffline'), zh['remote.worktreeOffline'])
 })
 
+
+test('fixed remote menus, shared forms and feedback support Chinese and English', async () => {
+  const { dsRemoteTranslate, en } = await import('../lib/locales.js')
+  const english = dsRemoteTranslate('en-US', createT())
+  const chinese = dsRemoteTranslate('zh-CN', createT())
+  assert.equal(english('menu.newSession'), 'New session')
+  assert.equal(chinese('menu.newSession'), '新建会话')
+  assert.equal(english('dsRemote.sessionArchived', { name: 'Session' }), 'Archived “Session”.')
+  assert.equal(chinese('dsRemote.sessionArchived', { name: '会话' }), '已归档“会话”。')
+  assert.equal(english('dsRemote.restartActions'), 'Restart DSH for full remote actions')
+  assert.equal(chinese('dsRemote.restartActions'), '需重启 DSH 以启用完整远程操作')
+  assert.match(english('dsRemote.restartRequired'), /Restart DSH/)
+  assert.match(chinese('dsRemote.restartRequired'), /重启 DSH/)
+  assert.ok(Object.keys(zh).filter(key => key.startsWith('dsRemote.')).every(key => en[key]))
+})

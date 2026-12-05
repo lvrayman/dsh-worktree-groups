@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createT, en } from '../lib/locales.js'
 
 import {
   applyRemoteLiveSessions,
@@ -24,6 +25,42 @@ import {
   visibleRemoteSessions,
 } from '../lib/ds-remote-model.js'
 
+test('remote menu exposes host-scoped actions by row, backend and negotiated tier', async () => {
+  const { buildRemoteMenuItems } = await import('../lib/ds-remote-model.js')
+  const actions = Object.fromEntries(['workspaceRename', 'workspaceArchive', 'worktreeBranches', 'worktreeCreate', 'worktreeRemove', 'sessionPin', 'sessionRename', 'sessionFork', 'sessionArchive', 'sessionCreate', 'acpSessionCreate'].map(key => [key, true]))
+  const ids = (kind, target, connected = true, tier = 1) =>
+    buildRemoteMenuItems({ hostId: 'mbp', kind, backend: 'harness', ...target }, { connected, tier, actions }, key => key).map(item => item.id)
+  assert.deepEqual(ids('host', { canSwitch: true }), ['disconnect', 'refresh', 'toggleBackends', 'switchFull', 'unpinHost'])
+  assert.deepEqual(ids('host', { canSwitch: true }, false), ['connect', 'toggleBackends', 'switchFull', 'unpinHost'])
+  assert.deepEqual(ids('project', { projectKey: 'git', path: '/repo' }), ['copyPath', 'worktreeCreate', 'workspaceArchive'])
+  assert.deepEqual(ids('project', { projectKey: 'git', path: '/repo' }, true, 2), ['copyPath'])
+  assert.deepEqual(ids('worktree', { workspaceId: 'ws', path: '/repo/wt' }), ['sessionCreate', 'copyPath', 'workspaceRename', 'worktreeRemove'])
+  assert.deepEqual(ids('worktree', { workspaceId: 'ws', path: '/repo', isMain: true }), ['sessionCreate', 'copyPath', 'workspaceRename'])
+  assert.deepEqual(ids('worktree', { path: '/repo/wt' }), ['sessionCreate', 'copyPath'])
+  assert.deepEqual(ids('workspace', { workspaceId: 'ws', path: '/ws', projectKey: 'ws:ws' }), ['sessionCreate', 'copyPath', 'workspaceRename', 'workspaceArchive'])
+  assert.deepEqual(ids('workspace', { backend: 'acp', workspaceId: 'ws', path: '/ws' }), ['sessionCreate', 'copyPath'])
+  assert.deepEqual(ids('workspace', { backend: 'codex', workspaceId: 'ws', path: '/ws' }), ['copyPath'])
+  assert.deepEqual(ids('session', { sessionId: 's' }), ['sessionPin', 'sessionRename', 'sessionFork', 'copySessionId', 'sessionArchive'])
+  assert.deepEqual(ids('session', { sessionId: 's', pinned: true })[0], 'sessionUnpin')
+  assert.deepEqual(ids('session', { sessionId: 's', backend: 'acp' }), ['copySessionId'])
+  assert.deepEqual(ids('session', { sessionId: 's' }, false), ['copySessionId'])
+  assert.deepEqual(buildRemoteMenuItems({ kind: 'project', hostId: 'mbp', projectKey: 'git', path: '/repo' }, { connected: true, tier: 1, actions: { worktreeCreate: true } }, key => key).map(item => item.id), ['copyPath'])
+})
+
+test('T-34 remote session menu uses the native Chinese labels', async () => {
+  const { buildRemoteMenuItems } = await import('../lib/ds-remote-model.js')
+  const target = { hostId: 'mbp', kind: 'session', backend: 'harness', sessionId: 's', title: 'Conversation' }
+  const actions = { sessionRename: true, sessionFork: true, sessionArchive: true }
+  const labels = t => Object.fromEntries(buildRemoteMenuItems(target, { connected: true, tier: 1, actions }, t)
+    .filter(({ id }) => Object.hasOwn(actions, id)).map(({ id, label }) => [id, label]))
+  assert.deepEqual(labels(createT()), {
+    sessionRename: '重命名', sessionFork: '分叉会话', sessionArchive: '归档会话',
+  })
+  assert.deepEqual(labels(createT(en)), {
+    sessionRename: 'Rename session', sessionFork: 'Fork session', sessionArchive: 'Archive',
+  })
+})
+
 function createMemoryStorage() {
   const map = new Map()
   return {
@@ -32,6 +69,58 @@ function createMemoryStorage() {
     removeItem: (k) => map.delete(k),
   }
 }
+
+test('remote UI persistence isolates hosts and backends and survives invalid storage', async () => {
+  const { createRemoteUiStorage, REMOTE_UI_KEY } = await import('../lib/ds-remote-model.js')
+  const storage = createMemoryStorage()
+  storage.setItem(REMOTE_UI_KEY, JSON.stringify({ version: 1, hosts: {
+    a: { connectionIntent: 'disconnect', collapsed: true, backends: {
+      harness: { nodes: { same: { collapsed: true, expandLevel: -1 } } },
+      acp: { nodes: { same: { collapsed: false, expandLevel: 2 } } },
+    } },
+    b: { connectionIntent: 'connect', backends: { harness: { nodes: { same: { expandLevel: 3 } } } } },
+    invalid: [],
+  } }))
+  const store = createRemoteUiStorage(storage)
+  assert.deepEqual(store.read(), { version: 1, hosts: {
+    a: { connectionIntent: 'disconnect', collapsed: true, backends: {
+      harness: { nodes: { same: { collapsed: true } } },
+      acp: { nodes: { same: { collapsed: false, expandLevel: 2 } } },
+    } },
+    b: { connectionIntent: 'connect', backends: { harness: { nodes: { same: { expandLevel: 3 } } } } },
+  } })
+  store.updateHost('c', () => ({ connectionIntent: 'disconnect' }))
+  assert.equal(createRemoteUiStorage(storage).read().hosts.c.connectionIntent, 'disconnect')
+  storage.setItem(REMOTE_UI_KEY, '{broken')
+  assert.deepEqual(createRemoteUiStorage(storage).read().hosts, {})
+  storage.setItem(REMOTE_UI_KEY, JSON.stringify({version: 2, hosts: {a: {collapsed: false}}}))
+  assert.deepEqual(createRemoteUiStorage(storage).read().hosts, {})
+  const unavailable = createRemoteUiStorage({ getItem() { throw Error('denied') }, setItem() { throw Error('quota') } })
+  unavailable.updateHost('a', () => ({ connectionIntent: 'disconnect' }))
+  assert.equal(unavailable.read().hosts.a.connectionIntent, 'disconnect')
+})
+
+test('remote tree projects explicit session states and sorts before pagination', () => {
+  const row = (sessionId, updatedAt, extra = {}) => ({ sessionId, updatedAt, running: false, blank: false, ...extra })
+  const projects = [{ key: 'repo', isGit: true, title: 'Repo', worktrees: [
+    { path: '/repo', sessions: [row('newest', 50), row('running', 20, { running: true }),
+      row('old-pinned', 10, { completed: true }), row('running-later', 30, { running: true, pendingInteraction: 'approval' }),
+      row('tie', 50), row('missing-time', undefined), row('second-pin', 40, { pinned: true, runningSubagents: 2 })] },
+    { path: '/repo/wt', sessions: [row('child', 60, { parentSessionId: 'session-running', origin: 'subagent', running: true }),
+      row('grandchild', 70, { parentSessionId: 'child', origin: 'subagent', running: true }), row('idle-child', 80, { parentSessionId: 'running', origin: 'subagent' })] },
+  ], history: [], flatSessions: [] }]
+  const rows = filterRemoteProjects(projects, '', [], undefined, { pinnedSessionIds: ['session-old-pinned'] })[0].worktrees[0].sessions
+  assert.deepEqual(visibleRemoteSessions(rows, 0).visible.map(s => s.sessionId), ['second-pin', 'old-pinned', 'running-later', 'running', 'newest'])
+  assert.deepEqual(rows.slice(5).map(s => s.sessionId), ['tie', 'missing-time'])
+  assert.equal(rows[3].runningSubagents, 2)
+  assert.equal(rows[0].runningSubagents, 2)
+  assert.equal(rows[1].pinned, true)
+  assert.equal(rows[1].completed, true)
+  assert.equal(rows[2].pendingInteraction, 'approval')
+  assert.equal(rows[3].completed, undefined)
+  const separateHost = filterRemoteProjects([{ ...projects[0], worktrees: [projects[0].worktrees[0]] }], '')[0]
+  assert.equal(separateHost.worktrees[0].sessions.find(s => s.sessionId === 'running').runningSubagents, undefined)
+})
 
 test('ds-remote-model: 固定远程主机持久化增删改与容错', () => {
   const storage = createMemoryStorage()
@@ -1026,4 +1115,18 @@ test('ds-remote-model: attachModelDirectories 在远端 directory.select 成功�
   projector.dispose()
 })
 
-
+test('only subagents are hidden or counted in an ancestor capsule', () => {
+  const row = (sessionId, extra = {}) => ({ sessionId, running: true, blank: false, ...extra })
+  const source = [{ key: 'ws:any', isGit: false, title: 'AnyWork', history: [], worktrees: [], flatSessions: [
+    row('parent'),
+    row('fork', { origin: 'fork', parentSessionId: 'parent' }),
+    row('legacy', { parentSessionId: 'parent' }),
+    row('child', { origin: 'subagent', parentSessionId: 'session-parent' }),
+    row('grandchild', { origin: 'subagent', parentSessionId: 'child' }),
+    row('fork-child', { origin: 'subagent', parentSessionId: 'fork' }),
+  ] }]
+  const [project] = filterRemoteProjects(source, '')
+  assert.deepEqual(project.flatSessions.map(({ sessionId, runningSubagents }) => [sessionId, runningSubagents]), [
+    ['parent', 2], ['fork', 1], ['legacy', undefined],
+  ])
+})

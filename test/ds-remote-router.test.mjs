@@ -31,6 +31,10 @@ test('ds-remote-router: 仅拦截已绑定的远端会话 RPC/流，本地会话
       localCalls.push(`invoke:${req.namespace}/${req.method}`)
       return { source: 'local' }
     },
+    stream: async () => {
+      localCalls.push('stream:invoke')
+      return (async function* () {})()
+    },
     dispatchRpc: async (endpoint, payload) => {
       localCalls.push(`dispatch:${endpoint}`)
       return { ok: true, value: { source: 'local', endpoint, payload } }
@@ -102,16 +106,54 @@ test('ds-remote-router: 仅拦截已绑定的远端会话 RPC/流，本地会话
   assert.equal(p1.value.source, 'local')
   fullRemote = false
 
-  // 4. unbindHost 后不再拦截
+  // 4. 已打开的远端会话在断线后仍不得落入本机。
+  const localCallsBeforeDisconnect = localCalls.length
   router.unbindHost('mbp14')
-  const afterUnbind = await gateway.dispatchRpc('session/prompt', {
-    args: { request: { address: { sessionId: 'abc' } } },
-  })
-  assert.equal(afterUnbind.value.source, 'local')
+  const args = { request: { address: { sessionId: 'abc' } } }
+  const afterUnbind = await gateway.dispatchRpc('session/prompt', { args })
+  assert.equal(afterUnbind.ok, false)
+  assert.match(afterUnbind.error.message, /断开/)
+  await assert.rejects(gateway.invoke({ namespace: 'session', method: 'prompt', args }), /断开/)
+  await assert.rejects(gateway.stream({ namespace: 'session', method: 'follow', args }), /断开/)
+  await assert.rejects(gateway.openWireStream('session/follow', { args }), /断开/)
+  assert.equal(localCalls.length - localCallsBeforeDisconnect, 0)
+
+  router.bindSession('mbp14', 'session-abc', 'ws-remote-1')
+  const reconnected = await gateway.dispatchRpc('session/prompt', { args })
+  assert.equal(reconnected.value.source, 'remote-mbp14')
 
   dispose()
-  assert.ok(remoteCalls.length === 3)
-  assert.ok(localCalls.length === 4)
+  assert.equal(remoteCalls.length, 4)
+  assert.equal(localCalls.length, 3)
+})
+
+test('native routing keeps an unbound catalog collision local for RPC and streams', async () => {
+  const calls = []
+  const emptyStream = async function* () {}
+  const gateway = {
+    dispatchRpc: async () => { calls.push('local RPC'); return { ok: true } },
+    openWireStream: async () => { calls.push('local stream'); return emptyStream() },
+  }
+  const remote = {
+    dispatch: async () => { calls.push('remote RPC'); return { ok: true } },
+    open: async () => { calls.push('remote stream'); return emptyStream() },
+  }
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: () => remote,
+  })
+  router.install(gateway)
+  router.bindWorkspace('remote', 'workspace-collision')
+  router.replaceHostSessions('remote', ['session-collision'])
+  const payload = { args: { sessionId: 'collision', workspaceId: 'workspace-collision' } }
+  assert.equal((await gateway.dispatchRpc('session/prompt', payload)).ok, true)
+  await gateway.openWireStream('session/follow', payload)
+  assert.deepEqual(calls, ['local RPC', 'local stream'])
+
+  assert.equal(router.bindSession('remote', 'collision'), undefined)
+  assert.equal((await gateway.dispatchRpc('session/prompt', payload)).ok, true)
+  await gateway.openWireStream('session/follow', payload)
+  assert.deepEqual(calls.slice(2), ['remote RPC', 'remote stream'])
 })
 
 test('ds-remote-router: wrapped openWireStream 保持 5 参 arity（.length === 5）并完整透传 peer 与 signal', async () => {
@@ -238,7 +280,8 @@ test('ds-remote-router: 桥接远端 $events waterfall（user-questions/request�
   assert.equal(received.length, 1)
   assert.equal(received[0].clientId, 'local-client-1')
 
-  // 2. 挂载远端主机的 $events 桥接；远端发送 ready、emit（应丢弃）与 waterfall（应转发）
+  // 2. 显式打开会话后，远端 waterfall 可以进入本机流。
+  assert.equal(router.bindSession('mbp-remote', 'session-remote-ask'), undefined)
   router.attachHostEvents('mbp-remote')
   remoteEvents.push({ type: 'ready', clientId: 'remote-client-99', host: { home: '/Users/remote' } })
   remoteEvents.push({ type: 'emit', event: 'settings/document-updated', args: [] })
@@ -258,7 +301,7 @@ test('ds-remote-router: 桥接远端 $events waterfall（user-questions/request�
   assert.equal(received[1].eventId, 'ev-ask-1')
   assert.equal(received[1].agentId, 'session-remote-ask')
 
-  // 同时该 agentId 应已自动绑定至 mbp-remote，确保后续 userQuestions/attachWait 走远端
+  // 已显式绑定的会话继续将 userQuestions/attachWait 送至远端。
   assert.equal(
     router.resolveHostForPayload('userQuestions/attachWait', { args: { agentId: 'session-remote-ask', callId: 'c1' } }),
     'mbp-remote',
@@ -337,6 +380,7 @@ test('ds-remote-router: 预存 remoteEventClients 推送、多客户端 next 聚
     resolveHostGateway: (hostId) => (hostId === 'mbp-2' ? remoteGateway : undefined),
   })
   const dispose = router.install(gateway)
+  assert.equal(router.bindSession('mbp-2', 'session-r2'), undefined)
   router.attachHostEvents('mbp-2')
 
   remoteEvents.push({ type: 'ready', clientId: 'remote-c2', host: { home: '/Users/r2' } })
@@ -381,6 +425,47 @@ test('ds-remote-router: 预存 remoteEventClients 推送、多客户端 next 聚
   assert.ok(tab2Frames.some((f) => f.type === 'cancel' && f.eventId === 'ev-dangling'))
 
   dispose()
+})
+
+test('waterfall forwards only explicitly bound, unambiguous sessions from the owning host', async () => {
+  const received = []
+  const gateway = {
+    remoteEventClients: new Map([['local', { answers: true, queue: { push: (frame) => received.push(frame) } }]]),
+  }
+  const eventsA = createPushStream()
+  const eventsB = createPushStream()
+  const hosts = new Map([
+    ['a', { open: async (endpoint) => endpoint === '$events' ? eventsA : createPushStream() }],
+    ['b', { open: async (endpoint) => endpoint === '$events' ? eventsB : createPushStream() }],
+  ])
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (host) => hosts.get(host),
+  })
+  router.install(gateway)
+  router.replaceHostSessions('a', ['unopened'])
+  assert.equal(router.bindSession('a', 'open'), undefined)
+  assert.equal(router.bindSession('a', 'ambiguous'), undefined)
+  router.replaceHostSessions('b', ['ambiguous'])
+  router.attachHostEvents('a')
+  router.attachHostEvents('b')
+  const waterfall = (eventId, agentId) => ({ type: 'waterfall', eventId, agentId })
+  eventsA.push({ type: 'ready', clientId: 'a' })
+  eventsA.push(waterfall('allowed', 'session-open'))
+  eventsA.push(waterfall('unopened-event', 'unopened'))
+  eventsA.push(waterfall('ambiguous-event', 'ambiguous'))
+  eventsA.push(waterfall('missing-agent', undefined))
+  await new Promise(setImmediate)
+  eventsB.push({ type: 'ready', clientId: 'b' })
+  eventsB.push(waterfall('wrong-host', 'open'))
+  eventsB.push({ type: 'cancel', eventId: 'allowed' })
+  await new Promise(setImmediate)
+  const forwarded = received.map(({ type, eventId }) => [type, eventId])
+  const unopenedHost = router.resolveHostForPayload('session/read', { args: { sessionId: 'unopened' } })
+  eventsA.close()
+  eventsB.close()
+  assert.deepEqual(forwarded, [['waterfall', 'allowed']])
+  assert.equal(unopenedHost, undefined)
 })
 
 test('ds-remote-router: 桥接远端 session/control 投影增量帧（modelSelection 等）并过滤远端 baseline', async () => {
@@ -428,6 +513,7 @@ test('ds-remote-router: 桥接远端 session/control 投影增量帧（modelSele
   assert.equal(received.length, 1)
   assert.equal(received[0].type, 'baseline')
 
+  assert.equal(router.bindSession('mbp-ctrl', 'session-r1'), undefined)
   router.attachHostEvents('mbp-ctrl')
   // 远端 baseline 必须过滤，不得覆盖本地基线
   remoteControl.push({ type: 'baseline', value: { projections: { 'session-r1': { asOfSeq: 0, values: {} } } } })
@@ -457,3 +543,157 @@ test('ds-remote-router: 桥接远端 session/control 投影增量帧（modelSele
   dispose()
 })
 
+
+
+test('control forwards only explicitly bound, unambiguous sessions from the owning host', async () => {
+  const local = createPushStream()
+  const controls = new Map([['a', createPushStream()], ['b', createPushStream()]])
+  const hosts = new Map([...controls].map(([host, stream]) => [host, {
+    open: async (endpoint) => endpoint === 'session/control' ? stream : createPushStream(),
+  }]))
+  const gateway = { openWireStream: async () => local }
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (host) => hosts.get(host),
+  })
+  router.install(gateway)
+  router.replaceHostSessions('a', ['unopened'])
+  assert.equal(router.bindSession('a', 'open'), undefined)
+  assert.equal(router.bindSession('a', 'ambiguous'), undefined)
+  router.replaceHostSessions('b', ['ambiguous'])
+  const merged = await gateway.openWireStream('session/control', { args: {} })
+  const received = []
+  const done = (async () => { for await (const frame of merged) received.push(frame) })()
+  router.attachHostEvents('a')
+  router.attachHostEvents('b')
+  const delta = (sessionId, title) => ({ type: 'delta', sessionId, changes: [{ key: 'title', val: title }] })
+  const accepted = delta('session-open', 'correct owner')
+  controls.get('a').push(accepted)
+  controls.get('a').push(delta('unopened', 'catalog only'))
+  controls.get('a').push(delta('ambiguous', 'ambiguous owner'))
+  controls.get('b').push(delta('open', 'incorrect owner'))
+  controls.get('b').push(delta('ambiguous', 'ambiguous wrong host'))
+  await new Promise(setImmediate)
+  controls.get('a').close()
+  controls.get('b').close()
+  local.close()
+  await done
+  assert.deepEqual(received, [accepted])
+})
+
+test('native fork retains a disconnected child tombstone for reads, writes, and streams', async () => {
+  for (const route of ['invoke', 'dispatch']) {
+    let localCalls = 0
+    const local = async () => { localCalls += 1; return { ok: true } }
+    const gateway = { invoke: local, dispatchRpc: local, openWireStream: local }
+    let disconnected = false
+    const completeFork = () => {
+      disconnected = true
+      router.unbindHost('source')
+      return { sessionId: 'session-child' }
+    }
+    const remote = {
+      invoke: async () => completeFork(),
+      dispatch: async () => ({ ok: true, value: completeFork() }),
+    }
+    const router = createSessionScopedTypertRouter({
+      isFullRemoteMode: () => false,
+      resolveHostGateway: () => disconnected ? undefined : remote,
+    })
+    router.install(gateway)
+    assert.equal(router.bindSession('source', 'parent'), undefined)
+    const args = { sessionId: 'parent' }
+    const result = route === 'invoke'
+      ? await gateway.invoke({ namespace: 'session', method: 'fork', args })
+      : (await gateway.dispatchRpc('session/fork', { args })).value
+    assert.deepEqual(result, { sessionId: 'session-child' })
+    const child = { args: { sessionId: 'child' } }
+    const write = await gateway.dispatchRpc('session/prompt', child)
+    const read = await gateway.invoke({ namespace: 'session', method: 'read', ...child }).catch((error) => error)
+    const stream = await gateway.openWireStream('session/follow', child).catch((error) => error)
+    assert.equal(localCalls, 0, route)
+    assert.equal(write.ok, false)
+    assert.match(write.error.message, /断开/)
+    assert.match(read.message, /断开/)
+    assert.match(stream.message, /断开/)
+  }
+})
+
+test('a late fork receipt cannot route a colliding child ID to another bound host', async () => {
+  const calls = []
+  const gateway = { dispatchRpc: async () => { calls.push('local'); return { ok: true } } }
+  const hosts = new Map([
+    ['a', { dispatch: async () => {
+      hosts.delete('a')
+      router.unbindHost('a')
+      return { ok: true, value: 'child' }
+    } }],
+    ['b', { dispatch: async () => { calls.push('b'); return { ok: true } } }],
+  ])
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (host) => hosts.get(host),
+  })
+  router.install(gateway)
+  assert.equal(router.bindSession('a', 'parent'), undefined)
+  assert.equal(router.bindSession('b', 'child'), undefined)
+  assert.equal((await gateway.dispatchRpc('session/fork', { args: { sessionId: 'parent' } })).value, 'child')
+  const routed = await gateway.dispatchRpc('session/prompt', { args: { sessionId: 'child' } })
+  assert.deepEqual(calls, [])
+  assert.equal(routed.ok, false)
+  assert.match(routed.error.message, /冲突/)
+})
+
+test('a fork receipt received before disconnect still blocks a child ID bound to another host', async () => {
+  const calls = []
+  const hosts = new Map([
+    ['a', { dispatch: async () => ({ ok: true, value: { sessionId: 'session-child' } }) }],
+    ['b', { dispatch: async () => { calls.push('b'); return { ok: true } } }],
+  ])
+  const gateway = { dispatchRpc: async () => { calls.push('local'); return { ok: true } } }
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (hostId) => hosts.get(hostId),
+  })
+  router.install(gateway)
+  assert.equal(router.bindSession('a', 'parent'), undefined)
+  assert.equal(router.bindSession('b', 'child'), undefined)
+  assert.deepEqual(await gateway.dispatchRpc('session/fork', { args: { sessionId: 'parent' } }), {
+    ok: true, value: { sessionId: 'session-child' },
+  })
+  hosts.delete('a')
+  router.unbindHost('a')
+
+  const routed = await gateway.dispatchRpc('session/prompt', { args: { sessionId: 'child' } })
+  assert.equal(routed.ok, false)
+  assert.match(routed.error.message, /冲突/)
+  assert.deepEqual(calls, [])
+})
+
+test('native fork binds string and object results through invoke and dispatch', async () => {
+  for (const shape of ['string', 'object']) {
+    for (const route of ['invoke', 'dispatch']) {
+      const forked = shape === 'string' ? 'child' : { sessionId: 'child' }
+      const gateway = {
+        invoke: async () => 'local',
+        dispatchRpc: async () => ({ ok: true, value: 'local' }),
+      }
+      const remote = {
+        invoke: async ({ method }) => method === 'fork' ? forked : 'source-host',
+        dispatch: async (endpoint) => ({ ok: true, value: endpoint === 'session/fork' ? forked : 'source-host' }),
+      }
+      const router = createSessionScopedTypertRouter({
+        isFullRemoteMode: () => false,
+        resolveHostGateway: (hostId) => hostId === 'source-host' ? remote : undefined,
+      })
+      router.install(gateway)
+      router.bindSession('source-host', 'parent')
+      const parent = { address: { sessionId: 'parent' } }
+      const result = route === 'invoke'
+        ? await gateway.invoke({ namespace: 'session', method: 'fork', args: { request: parent } })
+        : (await gateway.dispatchRpc('session/fork', { args: { request: parent } })).value
+      assert.deepEqual(result, forked)
+      assert.equal(await gateway.invoke({ namespace: 'session', method: 'read', args: { sessionId: 'child' } }), 'source-host', shape + ' via ' + route)
+    }
+  }
+})

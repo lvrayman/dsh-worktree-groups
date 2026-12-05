@@ -2302,14 +2302,15 @@ test('2026-11-25/AC1-AC2 接线：MenuLayer 向 P.Menu 传入 CSS 锚定 anchorP
 })
 
 test('2026-11-26/AC1-AC3 CreateWorktreeDialog：无固定过宽 minWidth 裁切，且接线 IDEA 表单与全量分支查询', () => {
+  const dialogs = parse(path.join(path.dirname(SIDEBAR_PATH), 'sidebar-dialogs.tsx'))
   let createDialogFn = null
-  walk(sidebar.sourceFile, (node) => {
+  walk(dialogs.sourceFile, (node) => {
     if (ts.isFunctionDeclaration(node) && node.name?.text === 'CreateWorktreeDialog') {
       createDialogFn = node
     }
   })
   assert.ok(createDialogFn !== null, '必须定义 CreateWorktreeDialog')
-  const text = createDialogFn.getText(sidebar.sourceFile)
+  const text = createDialogFn.getText(dialogs.sourceFile)
 
   // AC1：禁止固定 > 0 的 minWidth 撑破宿主 P.Modal
   assert.doesNotMatch(
@@ -2352,3 +2353,17 @@ test('2026-11-26/AC1-AC3 CreateWorktreeDialog：无固定过宽 minWidth 裁切�
 })
 
 
+
+test('fixed remote menus coordinate with host and shared sidebar menus at both mounts', () => {
+  const mounts = jsxTagProps(sidebar.sourceFile, 'DsRemoteSections')
+  assert.equal(mounts.length, 2)
+  for (const { props } of mounts) {
+    const names = props.properties.map(property => property.name?.getText())
+    assert.ok(names.includes('onRemoteMenuOpen'), 'remote menu must close the local and native menus')
+    assert.ok(names.includes('closeMenuSignal'), 'local and native menus must close the remote menu')
+  }
+  const text = sidebar.sourceFile.getFullText()
+  assert.match(text, /const onRemoteMenuOpen = \(\) => \{\s*setMenuTarget\(null\)\s*actions\.closeContextMenu\(\)/)
+  assert.match(text, /const openMenu = [^\n]+\n\s*closeRemoteMenu\(\)/)
+  assert.match(text, /closeRemoteMenu\(\)\s*if \(actions\.openSessionContextMenu\(/)
+})

@@ -14,7 +14,7 @@
 | 文档 | 用途 | 大型内容导航 |
 | --- | --- | --- |
 | [PRD](PRD.md) | 项目需求、决策、用户故事及验收 | §5 决策；§6 用户故事与验收；§8–9 宿主契约与修订；§10 交付状态；§11 后续 |
-| [接口契约](INTERFACES.md) | 模块边界、类型、函数签名与契约裁定 | §1 宿主；§2 客户端；§2.5–2.7 依赖规则与裁定；§3 构建约束；§4 测试要求 |
+| [接口契约](INTERFACES.md) | 模块边界、类型、函数签名与契约裁定 | §1 宿主；§1.8 固定远程分区；§2 客户端；§2.5–2.7 依赖规则与裁定；§3 构建约束；§4 测试要求 |
 | [宿主契约核实报告](HOST-CONTRACTS.md) | 宿主 API、插件接入约束与核实证据 | A 宿主服务；B 客户端；C 依赖与安装；D 结论；末尾硬约束与未确认项 |
 
 以上导航对应原文标题与编号，保留原路径以免破坏现有引用。报告中的环境、版本和测试数字应按其记录时间理解，不能替代当前验证。
@@ -98,6 +98,14 @@
 | [PRD §17](PRD.md) | PX1–PX6 决策 |
 | [契约 §1.5 / §2.2 / §2.3 / §2.3.4](INTERFACES.md) | `/tree` 性能契约、more 行新字段与 `expandLevels`、reload 调度、`mergeLiveSessions` |
 
+## 本次修复（2026-12-05）：固定远程分区菜单与交互对齐
+
+| 文档 | 用途 |
+| --- | --- |
+| [技术设计](design/2026-12-05-remote-section-context-menu-and-ux-parity.md) | 主机隔离、菜单能力矩阵、状态水合与持久化、降级、TDD 和真机验收 |
+| [接口契约 §1.8](INTERFACES.md#fixed-remote-api) | 固定分区连接与能力、工作区与 worktree 操作、Harness 和 ACP 创建、显式路由绑定与回执不确定语义 |
+| [工作记录](worklog/2026-12-05-remote-context-menu-and-ux-parity.md) | 已完成。含 TDD、宿主重启后的三态路由发现修复和完整 Tier 1 CUA 实机验收。T-40 终审通过放行（0 Blocker / 0 Important），全量 794 项测试（790 通过 / 0 失败 / 4 跳过） |
+
 ## 历史审查与复核
 
 以下为不同阶段的审查记录，不代表本次重新验证或当前问题仍然存在。
@@ -145,6 +153,7 @@
 | 2026-12-04 | [修复远端新建会话标题不同步及切换会话后消失](worklog/2026-12-04-remote-session-title-sync-and-switch-vanish-fix.md) |
 | 2026-12-04 | [修复远端会话 askHuman / 提问面板在本机不弹出](worklog/2026-12-04-remote-ask-human-question-panel-fix.md) |
 | 2026-12-04 | [修复远端新建会话打开模型选择后切换其他模型无效](worklog/2026-12-04-remote-model-select-control-stream-fix.md) |
+| 2026-12-05 | [固定远程分区菜单与交互对齐](worklog/2026-12-05-remote-context-menu-and-ux-parity.md) |
 
 ## 架构决策记录（ADR）
 

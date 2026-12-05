@@ -11,11 +11,12 @@ import { randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   createSessionScopedTypertRouter,
+  forkSessionId,
   type HostTypertGatewayMutable,
   type RemoteLiveGatewayLike,
   type SessionScopedTypertRouter,
 } from './ds-remote-router.js'
-import type { ProjectNode, SessionRow, WorkspaceRow } from './types.js'
+import type { ArchivedProjectRow, DsRemoteSessionCreateActions, ProjectNode, SessionRow, WorkspaceRow } from './types.js'
 
 export const DS_REMOTE_SERVICE_NAME = 'dshRemoteClient'
 
@@ -36,6 +37,27 @@ export const DS_REMOTE_ROUTE_PATHS = {
   switchFull: '/dsh-worktree-groups/ds-remote/switch-full',
 } as const
 
+export const DS_REMOTE_ACTION_ROUTES = {
+  sessionUnarchive: '/dsh-worktree-groups/ds-remote/session/unarchive',
+  sessionArchive: '/dsh-worktree-groups/ds-remote/session/archive',
+  sessionFork: '/dsh-worktree-groups/ds-remote/session/fork',
+  sessionRename: '/dsh-worktree-groups/ds-remote/session/rename',
+  sessionPin: '/dsh-worktree-groups/ds-remote/session/pin',
+  worktreeRemove: '/dsh-worktree-groups/ds-remote/worktree/remove',
+  worktreeCreate: '/dsh-worktree-groups/ds-remote/worktree/create',
+  worktreeBranches: '/dsh-worktree-groups/ds-remote/worktree/branches',
+  workspaceUnarchive: '/dsh-worktree-groups/ds-remote/workspace/unarchive',
+  workspaceArchive: '/dsh-worktree-groups/ds-remote/workspace/archive',
+  workspaceRename: '/dsh-worktree-groups/ds-remote/workspace/rename',
+} as const
+
+const actionRoutes = Object.entries(DS_REMOTE_ACTION_ROUTES) as [DsRemoteAction, string][]
+type DsRemoteAction = keyof typeof DS_REMOTE_ACTION_ROUTES
+
+function isTier1Action(action: DsRemoteAction): boolean {
+  return action.startsWith('worktree') || action === 'workspaceArchive' || action === 'workspaceUnarchive'
+}
+
 export type DsRemoteErrorCode =
   | 'REMOTE_PLUGIN_UNAVAILABLE'
   | 'REMOTE_NOT_SIGNED_IN'
@@ -44,7 +66,7 @@ export type DsRemoteErrorCode =
 
 export type DsRemoteHostPhase = 'disconnected' | 'connecting' | 'connected' | 'error'
 
-export interface DsRemoteHostInfo {
+export interface DsRemoteHostInfo extends DsRemoteHostSummary {
   readonly hostId: string
   readonly name: string
   readonly platform?: string
@@ -65,14 +87,25 @@ export interface DsRemoteUnavailableBackend {
 
 export type DsRemoteTreeMode = 'tier1' | 'tier2' | 'flat'
 
+export interface DsRemoteHostSummary {
+  readonly connected: boolean
+  readonly tier: 1 | 2 | null
+  readonly bridgeCapabilities?: DsRemoteToolRemoteHandle['features']
+  readonly actions?: Partial<Record<DsRemoteAction, boolean> & DsRemoteSessionCreateActions>
+  readonly archivedProjects?: readonly ArchivedProjectRow[]
+  readonly pinnedSessionIds?: readonly string[]
+}
+
 export interface DsRemoteTreeData {
   readonly projects: readonly ProjectNode[]
   readonly ungrouped: readonly SessionRow[]
   readonly workspaceByPath: Readonly<Record<string, string>>
   readonly archivedSessionIds: readonly string[]
+  readonly archivedProjects?: readonly ArchivedProjectRow[]
+  readonly pinnedSessionIds?: readonly string[]
 }
 
-export interface DsRemoteHostStateSnapshot {
+export interface DsRemoteHostStateSnapshot extends DsRemoteHostSummary {
   readonly hostId: string
   readonly phase: DsRemoteHostPhase
   readonly workspaces: readonly DsRemoteWorkspace[]
@@ -141,6 +174,8 @@ export interface DsRemoteUnaryGateway {
 }
 
 export interface DsRemoteHostManagerOptions {
+  /** 旧版 Tier 1 未提供置顶信息时，读取同一主机的工作区 baseline。 */
+  readonly readGatewayWorkspacePins?: (gateway: DsRemoteUnaryGateway, signal: AbortSignal) => Promise<readonly string[] | undefined>
   /** Tier 2 回退建树器：当远端主机未安装 `dsh-worktree-groups` 时，经远端网关扫描重建 worktree 树。 */
   readonly buildGatewayTree?: (
     gateway: DsRemoteUnaryGateway,
@@ -159,13 +194,28 @@ interface InternalHostState {
   ungrouped?: SessionRow[]
   workspaceByPath?: Record<string, string>
   archivedSessionIds?: string[]
+  archivedProjects?: ArchivedProjectRow[]
+  pinnedSessionIds?: string[]
   fetchedAt?: number
   error?: string
   errorCode?: DsRemoteErrorCode
   controller?: AbortController
+  pendingConnection?: ReturnType<DsRemoteHostManager['connectHost']>
+  connectionGen?: number
+  liveLifetime?: AbortController
+  treeVersion?: number
   liveRemote?: DsRemoteToolRemoteHandle
   liveGateway?: RemoteLiveGatewayLike
   unsubClose?: () => void
+}
+
+function supportsNativeWrites(remote: DsRemoteToolRemoteHandle, gateway: RemoteLiveGatewayLike | undefined): boolean {
+  return remote.features?.remoteGateway !== false &&
+    (typeof gateway?.dispatch === 'function' || typeof gateway?.invoke === 'function')
+}
+
+function supportsTier1Writes(remote: DsRemoteToolRemoteHandle, mode: DsRemoteTreeMode | undefined): boolean {
+  return mode === 'tier1' && remote.features?.pluginRoute !== false && typeof remote.client?.rpc === 'function'
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000
@@ -243,9 +293,9 @@ function readGlobalMode(client: DsRemoteClientLike | undefined): {
   return { globalMode: 'local' }
 }
 
-function normalizeHosts(raw: unknown): DsRemoteHostInfo[] {
+function normalizeHosts(raw: unknown): Omit<DsRemoteHostInfo, keyof DsRemoteHostSummary>[] {
   if (!Array.isArray(raw)) return []
-  const out: DsRemoteHostInfo[] = []
+  const out: Omit<DsRemoteHostInfo, keyof DsRemoteHostSummary>[] = []
   for (const item of raw) {
     if (item === null || typeof item !== 'object') continue
     const rec = item as Record<string, unknown>
@@ -328,6 +378,7 @@ export interface DsRemoteHostManager {
     globalMode: 'local' | 'remote'
     activeTargetDeviceId?: string
     hosts: DsRemoteHostInfo[]
+    supportedRoutes: string[]
     states: Record<string, DsRemoteHostStateSnapshot>
     code?: DsRemoteErrorCode
     message?: string
@@ -338,26 +389,27 @@ export interface DsRemoteHostManager {
   ): Promise<{
     ok: boolean
     state?: DsRemoteHostStateSnapshot
+    connectionGen?: number
     code?: DsRemoteErrorCode
     message?: string
   }>
-  disconnectHost(hostId: string): {
-    ok: boolean
-    state: DsRemoteHostStateSnapshot
-  }
+  disconnectHost(hostId: string, expectedConnectionGen?: number):
+    | { ok: true; state: DsRemoteHostStateSnapshot }
+    | { ok: true; ignoredStale: true }
   openWorkspace(
     input: { hostId: string; path: string },
     signal?: AbortSignal,
-  ): Promise<{ ok: boolean; workspaceId?: string; code?: DsRemoteErrorCode; message?: string }>
-  bindSession(input: { hostId: string; sessionId: string; workspaceId?: string }): {
+  ): Promise<{ ok: boolean; workspaceId?: string; code?: DsRemoteErrorCode; message?: string; error?: string; uncertainOutcome?: true }>
+  bindSession(input: { hostId: string; sessionId: string; workspaceId?: string }): Promise<{
     ok: boolean
     nativeRouting: boolean
     routerReady?: boolean
     hasLiveGateway?: boolean
     code?: DsRemoteErrorCode
     message?: string
-  }
+  }>
   readonly router: SessionScopedTypertRouter
+  performAction(action: DsRemoteAction, input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>
   listSessions(
     input: { hostId: string; backend: string; workspaceId: string; offset?: number; limit?: number },
     signal?: AbortSignal,
@@ -374,7 +426,14 @@ export interface DsRemoteHostManager {
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>>
   createSession(
-    input: { hostId: string; backend: string; workspaceId: string; preset?: string },
+    input: {
+      hostId: string
+      backend: string
+      workspaceId: string
+      preset?: string
+      reuseBlank?: boolean
+      currentSessionId?: string
+    },
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>>
   sendMessage(
@@ -403,6 +462,279 @@ export interface DsRemoteHostManager {
   ): Promise<{ ok: boolean; code?: DsRemoteErrorCode; message?: string }>
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+}
+
+function actionString(input: Record<string, unknown>, key: string): string | undefined {
+  const value = input[key]
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
+function requiredActionString(input: Record<string, unknown>, key: string): string {
+  const value = actionString(input, key)
+  if (value === undefined) throw new Error(`缺少 ${key}`)
+  return value
+}
+
+function remoteErrorMessage(error: unknown, fallback: string): string {
+  if (typeof error === 'string' && error !== '') return error
+  const record = asRecord(error)
+  return actionString(record ?? {}, 'message') ?? actionString(record ?? {}, 'code') ?? fallback
+}
+
+class RemoteGatewayRejected extends Error {
+  constructor(readonly remoteError: unknown) {
+    super(remoteErrorMessage(remoteError, '远端网关操作失败'))
+  }
+}
+
+class RemoteWriteReceiptMissing extends Error {}
+
+function isUncertainWriteFailure(error: unknown): boolean {
+  if (error instanceof RemoteWriteReceiptMissing) return true
+  const raw = error instanceof RemoteGatewayRejected ? error.remoteError : error
+  const details = asRecord(raw)
+  const code = actionString(details ?? {}, 'code') ?? ''
+  const name = actionString(details ?? {}, 'name') ?? ''
+  const message = remoteErrorMessage(raw, '')
+  const transportError = /abort|timeout|timed.?out|disconnect|transport|connection.?(closed|lost|reset|replaced)|econnreset|epipe/i
+  if (details?.['uncertainOutcome'] === true || transportError.test(code + ' ' + name)) {
+    return true
+  }
+  if (error instanceof RemoteGatewayRejected || code.includes('/') ||
+    /forbidden|permission|unauthori[sz]ed|unauthenticated|bad.?request|invalid.?arg/i.test(code) ||
+    /^(permission denied|forbidden|unauthorized|invalid (argument|input|parameter))\b/i.test(message)) {
+    return false
+  }
+  return true
+}
+
+function gatewayWriteFailure(error: unknown, dispatched: boolean) {
+  const { code, message } = classifyRemoteError(error)
+  return {
+    ok: false, code, message,
+    ...(dispatched && isUncertainWriteFailure(error) ? { error: message, uncertainOutcome: true as const } : {}),
+  }
+}
+
+function isActiveSessionError(error: unknown): boolean {
+  const code = 'workspace/session-active'
+  const raw = error instanceof RemoteGatewayRejected ? error.remoteError : error
+  const details = asRecord(raw)
+  return details?.['code'] === code || details?.['name'] === code ||
+    remoteErrorMessage(raw, '').includes(code) || remoteErrorMessage(details?.['cause'], '').includes(code)
+}
+
+async function invokeLiveGateway(
+  gateway: RemoteLiveGatewayLike | undefined,
+  endpoint: string,
+  args: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<unknown> {
+  if (typeof gateway?.dispatch === 'function') {
+    return unwrapGatewayReply(await gateway.dispatch(endpoint, { args }, signal), true)
+  }
+  if (typeof gateway?.invoke === 'function') {
+    const [namespace, method] = endpoint.split('/')
+    return unwrapGatewayReply(await gateway.invoke({ namespace: namespace!, method: method!, args, signal }), false)
+  }
+  throw new Error('远端网关不支持此操作')
+}
+
+function rejectGatewayFailure(reply: Record<string, unknown> | undefined, dispatched: boolean): void {
+  if (reply === undefined) return
+  const status = dispatched ? reply['status'] : undefined
+  const httpError = typeof status === 'number' && status >= 400 && status < 600
+  const failed = httpError || (typeof status === 'string' && /^(error|failed|failure|rejected)$/i.test(status))
+  const error = reply['error'] ?? reply
+  if (reply['ok'] === false || (dispatched && (reply['error'] != null || failed))) {
+    if (reply['uncertainOutcome'] === true || (httpError && status >= 500)) {
+      throw new RemoteWriteReceiptMissing(remoteErrorMessage(error, '未收到目标主机网关回执'))
+    }
+    throw new RemoteGatewayRejected(error)
+  }
+}
+
+function unwrapGatewayReply(raw: unknown, dispatched: boolean): unknown {
+  const result = asRecord(raw)
+  rejectGatewayFailure(result, dispatched)
+  if (dispatched && result?.['ok'] !== true) {
+    throw new RemoteWriteReceiptMissing('未收到有效的目标主机网关回执')
+  }
+  if (result?.['ok'] !== true || (!dispatched && !('value' in result))) return raw
+  const value = result['value']
+  rejectGatewayFailure(asRecord(value), dispatched)
+  return value
+}
+
+async function invokePluginRoute(
+  remote: DsRemoteToolRemoteHandle,
+  endpoint: string,
+  payload: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<Record<string, unknown>> {
+  if (remote.features?.pluginRoute === false || typeof remote.client?.rpc !== 'function') {
+    throw new Error('目标主机不支持 Tier 1 插件操作')
+  }
+  const raw = asRecord(await remote.client.rpc('plugin.route.call', {
+    route: 'dsh-worktree-groups',
+    body: { endpoint, payload },
+  }, signal))
+  const body = asRecord(raw?.['json'])
+  const status = typeof raw?.['status'] === 'number' ? raw['status'] : 200
+  if (body?.['ok'] === true && status >= 200 && status < 300) return body
+  if ((status >= 500 && status < 600) || body?.['uncertainOutcome'] === true ||
+    (body?.['ok'] !== false && (status === 408 || (body === undefined && (status < 400 || status >= 500))))) {
+    throw new RemoteWriteReceiptMissing(remoteErrorMessage(body?.['error'], '未收到目标主机插件操作回执'))
+  }
+  const error = body === undefined && status === 404
+    ? '目标主机插件不支持此 Tier 1 操作'
+    : remoteErrorMessage(body?.['error'] ?? body, '目标主机插件操作失败')
+  return { ...body, ok: false, error }
+}
+
+function optionalIds(value: unknown): string[] | undefined {
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : undefined
+}
+
+function requireHostRepo(projects: readonly ProjectNode[] | undefined, repoPath: string): void {
+  if (!projects?.some((project) => project.isGit &&
+    (project.key === repoPath || project.mainPath === repoPath || project.worktrees?.some((tree) => tree.path === repoPath)))) {
+    throw new Error('目标主机没有此 Git 仓库')
+  }
+}
+
+function canonicalSessionId(id: string): string {
+  return id.startsWith('session-') ? id.slice(8) : id
+}
+
+function matchesSessionId(id: string, other: string): boolean {
+  return canonicalSessionId(id) === canonicalSessionId(other)
+}
+
+function sessionRows(st: InternalHostState): SessionRow[] {
+  return [
+    ...(st.ungrouped ?? []),
+    ...(st.projects ?? []).flatMap((project) => [
+      ...(project.flatSessions ?? []),
+      ...(project.history ?? []),
+      ...(project.worktrees ?? []).flatMap((tree) => tree.sessions ?? []),
+    ]),
+  ]
+}
+
+function isHostSessionArchived(st: InternalHostState, sessionId: string): boolean {
+  return st.archivedSessionIds?.some((id) => matchesSessionId(id, sessionId)) === true
+}
+
+async function requireHostSession(st: InternalHostState, sessionId: string, signal: AbortSignal): Promise<void> {
+  if (!isHostSessionArchived(st, sessionId)) {
+    if (sessionRows(st).some((row) => matchesSessionId(row.sessionId, sessionId))) return
+    if (st.liveGateway !== undefined) {
+      const catalog = await readSessionCatalog(st.liveGateway, signal)
+      signal.throwIfAborted()
+      const snapshot = asRecord(catalog)
+      const catalogArchived = optionalIds(snapshot?.['archivedSessionIds']) ?? []
+      if (!catalogArchived.some((id) => matchesSessionId(id, sessionId)) && sessionCatalogItems(catalog).some((row) => {
+        const id = actionString(row, 'sessionId') ?? actionString(row, 'id')
+        return row['archived'] !== true && id !== undefined && matchesSessionId(id, sessionId)
+      })) return
+    }
+  }
+  throw new Error('目标主机没有此未归档的 Harness 会话')
+}
+
+function updateHostSessionRows(
+  st: InternalHostState,
+  sessionId: string,
+  update: (session: SessionRow) => SessionRow | undefined,
+): void {
+  const mapRows = (sessions: SessionRow[]): SessionRow[] => sessions.flatMap((session) => {
+    if (!matchesSessionId(session.sessionId, sessionId)) return [session]
+    const updated = update(session)
+    return updated === undefined ? [] : [updated]
+  })
+  st.ungrouped = st.ungrouped && mapRows(st.ungrouped)
+  st.projects = st.projects?.map((project) => ({
+    ...project,
+    flatSessions: mapRows(project.flatSessions ?? []),
+    history: mapRows(project.history ?? []),
+    worktrees: project.worktrees?.map((tree) => ({ ...tree, sessions: mapRows(tree.sessions ?? []) })) ?? [],
+  }))
+}
+
+async function readSessionCatalog(gateway: RemoteLiveGatewayLike, signal: AbortSignal): Promise<unknown> {
+  try {
+    return await invokeLiveGateway(gateway, 'session/list', { _request: {} }, signal)
+  } catch {
+    if (!signal.aborted) {
+      try {
+        return await invokeLiveGateway(gateway, 'session/list', { request: {} }, signal)
+      } catch {
+        // 旧网关可能不提供 session/list。
+      }
+    }
+    return undefined
+  }
+}
+
+function hostWorkspacePaths(st: InternalHostState, workspaceId: string): Set<string> {
+  return new Set([
+    ...Object.entries(st.workspaceByPath ?? {}).filter(([, id]) => id === workspaceId).map(([path]) => path),
+    ...st.workspaces.filter((workspace) => workspace.backend === 'harness' && workspace.workspaceId === workspaceId)
+      .map((workspace) => workspace.path),
+  ])
+}
+
+function sessionCatalogItems(catalog: unknown): Record<string, unknown>[] {
+  const items = Array.isArray(catalog) ? catalog : asRecord(catalog)?.['items']
+  return Array.isArray(items) ? items.flatMap((item) => {
+    const row = asRecord(item)
+    return row === undefined ? [] : [row]
+  }) : []
+}
+
+function selectBlankCandidate(
+  catalog: unknown,
+  archivedIds: readonly string[],
+  workspaceId: string,
+  paths: ReadonlySet<string>,
+  currentSessionId: string | undefined,
+): string | undefined {
+  const snapshot = asRecord(catalog)
+  const archived = new Set([...archivedIds, ...(optionalIds(snapshot?.['archivedSessionIds']) ?? [])].map(canonicalSessionId))
+  let latest: { id: string; updatedAt: number } | undefined
+  for (const row of sessionCatalogItems(catalog)) {
+    if (row['blank'] !== true || row['archived'] === true || row['running'] === true) continue
+    const id = actionString(row, 'sessionId') ?? actionString(row, 'id')
+    if (id === undefined || archived.has(canonicalSessionId(id))) continue
+    const rowWorkspace = actionString(row, 'workspaceId')
+    // 老宿主的 SessionSummary 以 cwd 定位，且目标路径必须来自已注册的 Harness 工作区。
+    if (rowWorkspace === undefined ? !paths.has(actionString(row, 'cwd') ?? '') : rowWorkspace !== workspaceId) continue
+    if (currentSessionId !== undefined && matchesSessionId(id, currentSessionId)) return id
+    const rawUpdatedAt = row['updatedAt']
+    const updatedAt = typeof rawUpdatedAt === 'number' && Number.isFinite(rawUpdatedAt) ? rawUpdatedAt : -Infinity
+    if (latest === undefined || updatedAt > latest.updatedAt) latest = { id, updatedAt }
+  }
+  return latest?.id
+}
+
+function parsePluginTree(body: Record<string, unknown>): DsRemoteTreeData | undefined {
+  if (body['ok'] !== true || !Array.isArray(body['projects'])) return undefined
+  return {
+    projects: body['projects'] as ProjectNode[],
+    ungrouped: Array.isArray(body['ungrouped']) ? body['ungrouped'] as SessionRow[] : [],
+    workspaceByPath: Object.fromEntries(Object.entries(asRecord(body['workspaceByPath']) ?? {})
+      .filter((entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1] !== '')),
+    archivedSessionIds: optionalIds(body['archivedSessionIds']) ?? [],
+    archivedProjects: Array.isArray(body['archivedProjects']) ? body['archivedProjects'] as ArchivedProjectRow[] : undefined,
+    pinnedSessionIds: optionalIds(body['pinnedSessionIds']),
+  }
+}
+
 function createUnaryGatewayAdapter(
   rpc: (method: string, payload: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>,
 ): DsRemoteUnaryGateway {
@@ -420,14 +752,7 @@ function createUnaryGatewayAdapter(
         const rec = raw as Record<string, unknown>
         if (rec['ok'] === true) return rec['value']
         if (rec['ok'] === false) {
-          const err = rec['error']
-          const msg =
-            typeof err === 'string'
-              ? err
-              : err !== null && typeof err === 'object' && typeof (err as Record<string, unknown>)['message'] === 'string'
-                ? ((err as Record<string, unknown>)['message'] as string)
-                : 'Remote gateway invoke failed'
-          throw new Error(msg)
+          throw new RemoteGatewayRejected(rec['error'] ?? rec)
         }
       }
       return raw
@@ -440,10 +765,16 @@ export function createDsRemoteHostManager(
   options: DsRemoteHostManagerOptions = {},
 ): DsRemoteHostManager {
   const states = new Map<string, InternalHostState>()
+  let connectionGen = 0
 
   const router: SessionScopedTypertRouter = createSessionScopedTypertRouter({
     isFullRemoteMode: () => readGlobalMode(getDsRemoteClient(ctx)).globalMode === 'remote',
-    resolveHostGateway: (hostId) => states.get(hostId)?.liveGateway,
+    resolveHostGateway: (hostId) => {
+      const st = states.get(hostId)
+      return st?.liveLifetime?.signal.aborted === false && st.liveRemote?.features?.remoteGateway !== false
+        ? st.liveGateway
+        : undefined
+    },
   })
 
   const resolveTypertGateway = (): HostTypertGatewayMutable | undefined => {
@@ -501,6 +832,13 @@ export function createDsRemoteHostManager(
     }
     return installedGateway !== undefined
   }
+  const canRouteNatively = (gateway: RemoteLiveGatewayLike | undefined): boolean =>
+    typeof gateway?.open === 'function' && readGlobalMode(getDsRemoteClient(ctx)).globalMode === 'local' && ensureRouterInstalled() &&
+    typeof installedGateway?.openWireStream === 'function' &&
+    (typeof installedGateway.dispatchRpc === 'function'
+      ? typeof gateway.dispatch === 'function'
+      : typeof installedGateway.invoke === 'function' && typeof gateway.invoke === 'function')
+
   // 延迟到首次连接/绑定远端主机时再挂载路由器：
   // 1) 未使用远程分区时完全不触碰 typertGateway；
   // 2) 确保挂载发生在 ds-harness-remote 完成 TypertGatewaySwitch.install() 之后。
@@ -535,6 +873,8 @@ export function createDsRemoteHostManager(
       // 忽略取消订阅异常
     }
     delete st.unsubClose
+    st.liveLifetime?.abort()
+    delete st.liveLifetime
     const remote = st.liveRemote
     delete st.liveRemote
     delete st.liveGateway
@@ -544,7 +884,7 @@ export function createDsRemoteHostManager(
     }
   }
 
-  const bindTreeEntities = (
+  const bindTreeWorkspaces = (
     hostId: string,
     treeData: DsRemoteTreeData | undefined,
     workspaces: readonly DsRemoteWorkspace[],
@@ -565,12 +905,42 @@ export function createDsRemoteHostManager(
       for (const wt of proj.worktrees ?? []) {
         const wtWsId = wt.workspaceId ?? treeData.workspaceByPath?.[wt.path] ?? fallbackWsId
         if (wtWsId !== undefined) router.bindWorkspace(hostId, wtWsId)
-        for (const s of wt.sessions ?? []) router.bindSession(hostId, s.sessionId, wtWsId)
       }
-      for (const s of proj.history ?? []) router.bindSession(hostId, s.sessionId, fallbackWsId)
-      for (const s of proj.flatSessions ?? []) router.bindSession(hostId, s.sessionId, fallbackWsId)
     }
-    for (const s of treeData.ungrouped ?? []) router.bindSession(hostId, s.sessionId)
+  }
+
+  const treeGateway = (
+    remote: DsRemoteToolRemoteHandle,
+    liveGateway: RemoteLiveGatewayLike | undefined,
+  ): DsRemoteUnaryGateway | undefined => {
+    if (remote.features?.remoteGateway === false) return undefined
+    if (typeof liveGateway?.invoke === 'function' || typeof liveGateway?.dispatch === 'function') {
+      return {
+        invoke: (req) => typeof liveGateway.invoke === 'function' ? liveGateway.invoke(req) : invokeLiveGateway(
+          liveGateway, req.namespace + '/' + req.method, req.args ?? {}, req.signal ?? new AbortController().signal,
+        ),
+        ...(typeof liveGateway.open === 'function' ? {
+          stream: (req) => liveGateway.open!(req.namespace + '/' + req.method,
+            { args: req.args ?? {} }, req.signal ?? new AbortController().signal),
+        } : {}),
+      }
+    }
+    const client = remote.client
+    return typeof client?.rpc === 'function' ? createUnaryGatewayAdapter(client.rpc.bind(client)) : undefined
+  }
+
+  const withWorkspacePins = async (
+    data: DsRemoteTreeData,
+    gateway: DsRemoteUnaryGateway | undefined,
+    signal: AbortSignal,
+  ): Promise<DsRemoteTreeData> => {
+    if (data.pinnedSessionIds !== undefined || gateway?.stream === undefined) return data
+    try {
+      const pinnedSessionIds = await options.readGatewayWorkspacePins?.(gateway, signal)
+      return pinnedSessionIds === undefined ? data : { ...data, pinnedSessionIds }
+    } catch {
+      return data
+    }
   }
 
   const loadTreeOverRemote = async (
@@ -580,69 +950,17 @@ export function createDsRemoteHostManager(
     preloadedHarnessWorkspaces: readonly WorkspaceRow[] | undefined,
     activeSignal: AbortSignal,
   ): Promise<{ mode: DsRemoteTreeMode; data: DsRemoteTreeData } | undefined> => {
-    const rpc = remote.client?.rpc
-    if (typeof rpc !== 'function') return undefined
-
-    // Tier 1：远端主机也安装了 dsh-worktree-groups 时直接取完整 worktree 树
-    if (remote.features?.pluginRoute !== false) {
+    const gateway = treeGateway(remote, liveGateway)
+    if (remote.features?.pluginRoute !== false && typeof remote.client?.rpc === 'function') {
       try {
-        const rawPlugin = await rpc(
-          'plugin.route.call',
-          { route: 'dsh-worktree-groups', body: { endpoint: 'tree', payload: {} } },
-          activeSignal,
-        )
-        if (rawPlugin !== null && typeof rawPlugin === 'object') {
-          const rec = rawPlugin as Record<string, unknown>
-          const status = typeof rec['status'] === 'number' ? rec['status'] : 200
-          const json = rec['json']
-          if (
-            status >= 200 &&
-            status < 300 &&
-            json !== null &&
-            typeof json === 'object' &&
-            (json as Record<string, unknown>)['ok'] === true &&
-            Array.isArray((json as Record<string, unknown>)['projects'])
-          ) {
-            const jp = json as Record<string, unknown>
-            return {
-              mode: 'tier1',
-              data: {
-                projects: jp['projects'] as ProjectNode[],
-                ungrouped: Array.isArray(jp['ungrouped']) ? (jp['ungrouped'] as SessionRow[]) : [],
-                workspaceByPath:
-                  jp['workspaceByPath'] !== null && typeof jp['workspaceByPath'] === 'object'
-                    ? (jp['workspaceByPath'] as Record<string, string>)
-                    : {},
-                archivedSessionIds: Array.isArray(jp['archivedSessionIds'])
-                  ? (jp['archivedSessionIds'] as string[])
-                  : [],
-              },
-            }
-          }
-        }
+        const data = parsePluginTree(await invokePluginRoute(remote, 'tree', {}, activeSignal))
+        if (data !== undefined) return { mode: 'tier1', data: await withWorkspacePins(data, gateway, activeSignal) }
       } catch {
         // Tier 1 不可用，降级到 Tier 2
       }
     }
 
-    // Tier 2：远端未安装本插件时，经远端网关重建 worktree 树
-    if (remote.features?.remoteGateway !== false && typeof options.buildGatewayTree === 'function') {
-      const gateway: DsRemoteUnaryGateway =
-        liveGateway !== undefined && typeof liveGateway.invoke === 'function'
-          ? {
-              invoke: (req) => liveGateway.invoke!(req),
-              ...(typeof liveGateway.open === 'function'
-                ? {
-                    stream: (req) =>
-                      liveGateway.open!(
-                        `${req.namespace}/${req.method}`,
-                        { args: req.args ?? {} },
-                        req.signal ?? new AbortController().signal,
-                      ),
-                  }
-                : {}),
-            }
-          : createUnaryGatewayAdapter(rpc.bind(remote.client))
+    if (gateway !== undefined && typeof options.buildGatewayTree === 'function') {
       const data = await options.buildGatewayTree(
         gateway,
         `ds-remote:${hostId}`,
@@ -655,8 +973,104 @@ export function createDsRemoteHostManager(
     return undefined
   }
 
+  const publishTree = (hostId: string, st: InternalHostState, data: DsRemoteTreeData | undefined): void => {
+    st.projects = data && [...data.projects]
+    st.ungrouped = data && [...data.ungrouped]
+    st.workspaceByPath = data && { ...data.workspaceByPath }
+    if (data !== undefined && st.liveRemote !== undefined) {
+      const titles = new Map<string, string>()
+      for (const project of data.projects) {
+        if (project.key?.startsWith('ws:')) titles.set(project.key.slice(3), project.title)
+        for (const worktree of project.worktrees ?? []) {
+          if (worktree.workspaceId !== undefined) titles.set(worktree.workspaceId, worktree.title)
+        }
+      }
+      st.workspaces = [
+        ...st.workspaces.filter(({ backend }) => backend !== 'harness'),
+        ...Object.entries(data.workspaceByPath).map(([path, workspaceId]) => ({
+          backend: 'harness',
+          workspaceId,
+          path,
+          title: titles.get(workspaceId) || path.split(/[\\/]/).filter(Boolean).at(-1) || workspaceId,
+        })),
+      ]
+    }
+    st.archivedSessionIds = data && [...data.archivedSessionIds]
+    st.archivedProjects = data?.archivedProjects && [...data.archivedProjects]
+    st.pinnedSessionIds = data?.pinnedSessionIds && [...data.pinnedSessionIds]
+    if (st.liveRemote !== undefined) {
+      router.replaceHostSessions(hostId, sessionRows(st).map(({ sessionId }) => sessionId))
+      if (st.liveGateway !== undefined && st.liveRemote.features?.remoteGateway !== false) {
+        bindTreeWorkspaces(hostId, data, st.workspaces)
+      }
+    }
+    st.fetchedAt = Date.now()
+  }
+
+  const refreshAfterAction = async (
+    hostId: string,
+    st: InternalHostState,
+    remote: DsRemoteToolRemoteHandle,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    if (signal.aborted) return
+    st.treeVersion = (st.treeVersion ?? 0) + 1
+    try {
+      let data: DsRemoteTreeData | undefined
+      if (st.treeMode === 'tier1') {
+        data = parsePluginTree(await invokePluginRoute(remote, 'tree', {}, signal))
+        if (data !== undefined && !signal.aborted) {
+          data = await withWorkspacePins(data, treeGateway(remote, st.liveGateway), signal)
+        }
+      } else {
+        data = (await loadTreeOverRemote(hostId, remote, st.liveGateway, undefined, signal))?.data
+      }
+      if (data === undefined || signal.aborted) return
+      publishTree(hostId, st, data)
+      st.treeVersion = (st.treeVersion ?? 0) + 1
+    } catch {
+      // 已完成的写操作不因后续树读取失败被报告成失败。
+    }
+  }
+
+  const reconcileUncertainWrite = async (
+    hostId: string,
+    st: InternalHostState,
+    remote: DsRemoteToolRemoteHandle,
+    lifetime: AbortSignal,
+  ): Promise<void> => {
+    if (lifetime.aborted) return
+    const refresh = createScopedSignal(lifetime)
+    try {
+      await refreshAfterAction(hostId, st, remote, refresh.signal)
+    } finally {
+      refresh.cleanup()
+    }
+  }
+
+  const summarize = (st: InternalHostState | undefined): DsRemoteHostSummary => {
+    const remote = st?.phase === 'connected' && st.liveLifetime?.signal.aborted === false ? st.liveRemote : undefined
+    const nativeActions = remote !== undefined && supportsNativeWrites(remote, st?.liveGateway)
+    const tier1Actions = remote !== undefined && supportsTier1Writes(remote, st?.treeMode)
+    const actions: NonNullable<DsRemoteHostSummary['actions']> = {
+      sessionCreate: nativeActions,
+      acpSessionCreate: typeof getDsRemoteClient(ctx)?.runSessionTool === 'function',
+    }
+    for (const [action] of actionRoutes) actions[action] = isTier1Action(action) ? tier1Actions : nativeActions
+    if (remote === undefined) return { connected: false, tier: null, actions }
+    return {
+      connected: true,
+      tier: st?.treeMode === 'tier1' ? 1 : st?.treeMode === 'tier2' ? 2 : null,
+      actions,
+      ...(remote.features === undefined ? {} : { bridgeCapabilities: remote.features }),
+      ...(st?.archivedProjects === undefined ? {} : { archivedProjects: st.archivedProjects }),
+      ...(st?.pinnedSessionIds === undefined ? {} : { pinnedSessionIds: st.pinnedSessionIds }),
+    }
+  }
+
   const snapshotOf = (hostId: string, st: InternalHostState): DsRemoteHostStateSnapshot => ({
     hostId,
+    ...summarize(st),
     phase: st.phase,
     workspaces: st.workspaces,
     unavailable: st.unavailable,
@@ -665,18 +1079,15 @@ export function createDsRemoteHostManager(
     ...(st.ungrouped !== undefined ? { ungrouped: st.ungrouped } : {}),
     ...(st.workspaceByPath !== undefined ? { workspaceByPath: st.workspaceByPath } : {}),
     ...(st.archivedSessionIds !== undefined ? { archivedSessionIds: st.archivedSessionIds } : {}),
+    ...(st.archivedProjects !== undefined ? { archivedProjects: st.archivedProjects } : {}),
+    ...(st.pinnedSessionIds !== undefined ? { pinnedSessionIds: st.pinnedSessionIds } : {}),
     ...(st.fetchedAt !== undefined ? { fetchedAt: st.fetchedAt } : {}),
     ...(st.error !== undefined ? { error: st.error } : {}),
     ...(st.errorCode !== undefined ? { errorCode: st.errorCode } : {}),
   })
 
-  const allSnapshots = (): Record<string, DsRemoteHostStateSnapshot> => {
-    const out: Record<string, DsRemoteHostStateSnapshot> = {}
-    for (const [hostId, st] of states) {
-      out[hostId] = snapshotOf(hostId, st)
-    }
-    return out
-  }
+  const allSnapshots = (): Record<string, DsRemoteHostStateSnapshot> =>
+    Object.fromEntries(Array.from(states, ([hostId, st]) => [hostId, snapshotOf(hostId, st)]))
 
   async function runTool(
     operation: string,
@@ -717,6 +1128,154 @@ export function createDsRemoteHostManager(
     })
   }
 
+  const supportedRoutes = [...actionRoutes.map(([, path]) => path), DS_REMOTE_ROUTE_PATHS.sessionCreate]
+
+  const connectedResponse = (hostId: string, st: InternalHostState) => {
+    const state = snapshotOf(hostId, st)
+    if (st.liveRemote === undefined) return { ok: true, state }
+    return { ok: true, state, connectionGen: st.connectionGen }
+  }
+
+  const connectOrRefreshHost = async (
+    client: DsRemoteClientLike,
+    trimmed: string,
+    st: InternalHostState,
+    signal?: AbortSignal,
+  ): ReturnType<DsRemoteHostManager['connectHost']> => {
+    const isRefresh = st.phase === 'connected' && st.liveRemote !== undefined
+    const hostController = new AbortController()
+    st.controller = hostController
+    if (!isRefresh) {
+      st.phase = 'connecting'
+      delete st.error
+      delete st.errorCode
+    }
+
+    const combined = signal !== undefined ? AbortSignal.any([signal, hostController.signal]) : hostController.signal
+    const scoped = createScopedSignal(combined, 45_000)
+    try {
+      let workspaces: DsRemoteWorkspace[] = []
+      let unavailable: DsRemoteUnavailableBackend[] = []
+      let treeMode: DsRemoteTreeMode = 'flat'
+      let treeData: DsRemoteTreeData | undefined
+      const treeVersion = st.treeVersion
+
+      // 优先走单一持久化后台连接（彻底消除并发握手导致的 CONNECTION_REPLACED 4003，并支撑原生对话直通）
+      if (typeof client.connection?.connect === 'function') {
+        let liveRemote = st.liveRemote
+        let liveGateway = st.liveGateway
+        if (liveRemote === undefined) {
+          if (client.identity === undefined && typeof client.ensureIdentity === 'function') {
+            await client.ensureIdentity()
+          }
+          liveRemote = await client.connection.connect(trimmed, scoped.signal, { background: true })
+          if (st.controller !== hostController || hostController.signal.aborted) {
+            void liveRemote.client?.close?.().catch(() => undefined)
+            return { ok: false, state: snapshotOf(trimmed, st), code: 'REMOTE_CALL_FAILED', message: '连接已取消' }
+          }
+          liveGateway =
+            typeof client.remoteTypertGateway === 'function'
+              ? client.remoteTypertGateway(liveRemote)
+              : typeof liveRemote.client?.rpc === 'function'
+                ? createUnaryGatewayAdapter(liveRemote.client.rpc.bind(liveRemote.client))
+                : undefined
+          st.liveRemote = liveRemote
+          st.liveLifetime = new AbortController()
+          delete st.pinnedSessionIds
+          if (liveGateway !== undefined) st.liveGateway = liveGateway
+          if (typeof liveRemote.client?.onClose === 'function') {
+            const capturedRemote = liveRemote
+            st.unsubClose = liveRemote.client.onClose(() => {
+              if (st.liveRemote === capturedRemote) {
+                st.liveLifetime?.abort()
+                delete st.liveLifetime
+                delete st.liveRemote
+                delete st.liveGateway
+                delete st.unsubClose
+                delete st.pinnedSessionIds
+                router.unbindHost(trimmed)
+                if (st.phase === 'connected' || st.phase === 'connecting') {
+                  st.phase = 'error'
+                  st.error = '远端连接已断开，请点击重试连接'
+                }
+              }
+            })
+          }
+        }
+
+        const liveSignal = AbortSignal.any([scoped.signal, st.liveLifetime!.signal])
+        const loaded = await loadTreeOverRemote(trimmed, liveRemote, liveGateway, undefined, liveSignal)
+        liveSignal.throwIfAborted()
+        if (isRefresh && st.treeVersion !== treeVersion) return connectedResponse(trimmed, st)
+        if (isRefresh && st.projects !== undefined && loaded === undefined) throw new Error('目标主机树刷新失败')
+        if (loaded !== undefined) {
+          treeMode = loaded.mode
+          treeData = loaded.data
+        }
+      } else if (typeof client.discoverToolWorkspaces === 'function') {
+        const raw = await client.discoverToolWorkspaces(trimmed, scoped.signal)
+        if (st.controller !== hostController || hostController.signal.aborted) {
+          return { ok: false, state: snapshotOf(trimmed, st), code: 'REMOTE_CALL_FAILED', message: '连接已取消' }
+        }
+        const normalized = normalizeWorkspaces(raw)
+        workspaces = normalized.workspaces
+        unavailable = normalized.unavailable
+
+        if (typeof client.withToolRemote === 'function') {
+          try {
+            const harnessWorkspaces: WorkspaceRow[] = normalized.workspaces
+              .filter((ws) => ws.backend === 'harness')
+              .map((ws) => ({
+                workspaceId: ws.workspaceId,
+                path: ws.path,
+                title: ws.title,
+                createdAt: '',
+                updatedAt: '',
+              }))
+            const loaded = await client.withToolRemote(trimmed, scoped.signal, (remote, activeSignal) =>
+              loadTreeOverRemote(trimmed, remote, undefined, harnessWorkspaces, activeSignal),
+            )
+            if (loaded !== undefined) {
+              treeMode = loaded.mode
+              treeData = loaded.data
+            }
+          } catch {
+            // worktree 建树失败不影响基本连接，自动回退为 flat 列表
+          }
+        }
+      }
+
+      if (st.controller !== hostController || hostController.signal.aborted) {
+        return { ok: false, state: snapshotOf(trimmed, st), code: 'REMOTE_CALL_FAILED', message: '连接已取消' }
+      }
+      st.phase = 'connected'
+      st.workspaces = workspaces
+      st.unavailable = unavailable
+      st.treeMode = treeMode
+      publishTree(trimmed, st, treeData)
+      ensureRouterInstalled()
+      router.attachHostEvents(trimmed)
+      delete st.error
+      delete st.errorCode
+      return connectedResponse(trimmed, st)
+    } catch (error) {
+      const classified = classifyRemoteError(error)
+      if (st.controller === hostController) {
+        if (isRefresh && st.liveRemote !== undefined) {
+          st.phase = 'connected'
+        } else {
+          st.phase = 'error'
+          st.error = classified.message
+          st.errorCode = classified.code
+        }
+      }
+      return { ok: false, state: snapshotOf(trimmed, st), code: classified.code, message: classified.message }
+    } finally {
+      scoped.cleanup()
+      if (st.controller === hostController) delete st.controller
+    }
+  }
+
   return {
     async listHosts(signal) {
       const client = getDsRemoteClient(ctx)
@@ -729,6 +1288,7 @@ export function createDsRemoteHostManager(
           ...(activeTargetDeviceId !== undefined ? { activeTargetDeviceId } : {}),
           hosts: [],
           states: allSnapshots(),
+          supportedRoutes,
           code: 'REMOTE_PLUGIN_UNAVAILABLE',
           message: 'ds-harness-remote 插件未安装或未启用',
         }
@@ -741,8 +1301,9 @@ export function createDsRemoteHostManager(
           available: true,
           globalMode,
           ...(activeTargetDeviceId !== undefined ? { activeTargetDeviceId } : {}),
-          hosts: normalizeHosts(raw),
+          hosts: normalizeHosts(raw).map((host) => ({ ...host, ...summarize(states.get(host.hostId)) })),
           states: allSnapshots(),
+          supportedRoutes,
         }
       } catch (error) {
         const classified = classifyRemoteError(error)
@@ -753,6 +1314,7 @@ export function createDsRemoteHostManager(
           ...(activeTargetDeviceId !== undefined ? { activeTargetDeviceId } : {}),
           hosts: [],
           states: allSnapshots(),
+          supportedRoutes,
           code: classified.code,
           message: classified.message,
         }
@@ -778,182 +1340,282 @@ export function createDsRemoteHostManager(
         }
       }
       const st = getOrCreateState(trimmed)
-      const isRefresh = st.phase === 'connected' && st.liveRemote !== undefined
-      st.controller?.abort()
-      const hostController = new AbortController()
-      st.controller = hostController
-      if (!isRefresh) {
-        st.phase = 'connecting'
-        delete st.error
-        delete st.errorCode
-      }
-
-      const combined = signal !== undefined ? AbortSignal.any([signal, hostController.signal]) : hostController.signal
-      const scoped = createScopedSignal(combined, 45_000)
+      if (st.pendingConnection !== undefined) return st.pendingConnection
+      // Invalidate older disconnect receipts before a new connection or refresh can await.
+      st.connectionGen = ++connectionGen
+      const pending = connectOrRefreshHost(client, trimmed, st, signal)
+      st.pendingConnection = pending
       try {
-        let workspaces: DsRemoteWorkspace[] = []
-        let unavailable: DsRemoteUnavailableBackend[] = []
-        let treeMode: DsRemoteTreeMode = 'flat'
-        let treeData: DsRemoteTreeData | undefined
-
-        // 优先走单一持久化后台连接（彻底消除并发握手导致的 CONNECTION_REPLACED 4003，并支撑原生对话直通）
-        if (typeof client.connection?.connect === 'function') {
-          let liveRemote = st.liveRemote
-          let liveGateway = st.liveGateway
-          if (liveRemote === undefined) {
-            if (client.identity === undefined && typeof client.ensureIdentity === 'function') {
-              await client.ensureIdentity()
-            }
-            liveRemote = await client.connection.connect(trimmed, scoped.signal, { background: true })
-            if (st.controller !== hostController || hostController.signal.aborted) {
-              void liveRemote.client?.close?.().catch(() => undefined)
-              return { ok: false, state: snapshotOf(trimmed, st), code: 'REMOTE_CALL_FAILED', message: '连接已取消' }
-            }
-            liveGateway =
-              typeof client.remoteTypertGateway === 'function'
-                ? client.remoteTypertGateway(liveRemote)
-                : typeof liveRemote.client?.rpc === 'function'
-                  ? createUnaryGatewayAdapter(liveRemote.client.rpc.bind(liveRemote.client))
-                  : undefined
-            st.liveRemote = liveRemote
-            if (liveGateway !== undefined) st.liveGateway = liveGateway
-            if (typeof liveRemote.client?.onClose === 'function') {
-              const capturedRemote = liveRemote
-              st.unsubClose = liveRemote.client.onClose(() => {
-                if (st.liveRemote === capturedRemote) {
-                  delete st.liveRemote
-                  delete st.liveGateway
-                  delete st.unsubClose
-                  router.unbindHost(trimmed)
-                  if (st.phase === 'connected') {
-                    st.phase = 'error'
-                    st.error = '远端连接已断开，请点击重试连接'
-                  }
-                }
-              })
-            }
-          }
-
-          const loaded = await loadTreeOverRemote(trimmed, liveRemote, liveGateway, undefined, scoped.signal)
-          if (loaded !== undefined) {
-            treeMode = loaded.mode
-            treeData = loaded.data
-            workspaces = Object.entries(loaded.data.workspaceByPath).map(([path, workspaceId]) => ({
-              backend: 'harness',
-              workspaceId,
-              path,
-              title: path.split(/[\\/]/).filter(Boolean).pop() || workspaceId,
-            }))
-          }
-        } else if (typeof client.discoverToolWorkspaces === 'function') {
-          const raw = await client.discoverToolWorkspaces(trimmed, scoped.signal)
-          if (st.controller !== hostController || hostController.signal.aborted) {
-            return { ok: false, state: snapshotOf(trimmed, st), code: 'REMOTE_CALL_FAILED', message: '连接已取消' }
-          }
-          const normalized = normalizeWorkspaces(raw)
-          workspaces = normalized.workspaces
-          unavailable = normalized.unavailable
-
-          if (typeof client.withToolRemote === 'function') {
-            try {
-              const harnessWorkspaces: WorkspaceRow[] = normalized.workspaces
-                .filter((ws) => ws.backend === 'harness')
-                .map((ws) => ({
-                  workspaceId: ws.workspaceId,
-                  path: ws.path,
-                  title: ws.title,
-                  createdAt: '',
-                  updatedAt: '',
-                }))
-              const loaded = await client.withToolRemote(trimmed, scoped.signal, (remote, activeSignal) =>
-                loadTreeOverRemote(trimmed, remote, undefined, harnessWorkspaces, activeSignal),
-              )
-              if (loaded !== undefined) {
-                treeMode = loaded.mode
-                treeData = loaded.data
-              }
-            } catch {
-              // worktree 建树失败不影响基本连接，自动回退为 flat 列表
-            }
-          }
-        }
-
-        if (st.controller !== hostController || hostController.signal.aborted) {
-          return { ok: false, state: snapshotOf(trimmed, st), code: 'REMOTE_CALL_FAILED', message: '连接已取消' }
-        }
-        st.phase = 'connected'
-        st.workspaces = workspaces
-        st.unavailable = unavailable
-        st.treeMode = treeMode
-        if (treeData !== undefined) {
-          st.projects = [...treeData.projects]
-          st.ungrouped = [...treeData.ungrouped]
-          st.workspaceByPath = { ...treeData.workspaceByPath }
-          st.archivedSessionIds = [...treeData.archivedSessionIds]
-        } else {
-          delete st.projects
-          delete st.ungrouped
-          delete st.workspaceByPath
-          delete st.archivedSessionIds
-        }
-        bindTreeEntities(trimmed, treeData, workspaces)
-        ensureRouterInstalled()
-        router.attachHostEvents(trimmed)
-        st.fetchedAt = Date.now()
-        delete st.error
-        delete st.errorCode
-        return { ok: true, state: snapshotOf(trimmed, st) }
-      } catch (error) {
-        const classified = classifyRemoteError(error)
-        if (st.controller === hostController) {
-          if (isRefresh && st.liveRemote !== undefined) {
-            st.phase = 'connected'
-          } else {
-            st.phase = 'error'
-            st.error = classified.message
-            st.errorCode = classified.code
-          }
-        }
-        return { ok: false, state: snapshotOf(trimmed, st), code: classified.code, message: classified.message }
+        return await pending
       } finally {
-        scoped.cleanup()
+        if (st.pendingConnection === pending) delete st.pendingConnection
       }
     },
 
-    disconnectHost(hostId) {
+    disconnectHost(hostId, expectedConnectionGen) {
       const trimmed = typeof hostId === 'string' ? hostId.trim() : ''
-      const st = getOrCreateState(trimmed)
+      const current = states.get(trimmed)
+      if (expectedConnectionGen !== undefined && (current?.phase !== 'connected' ||
+        current.liveRemote === undefined || current.connectionGen !== expectedConnectionGen)) {
+        return { ok: true, ignoredStale: true }
+      }
+      const st = current ?? getOrCreateState(trimmed)
       st.controller?.abort()
       delete st.controller
+      delete st.pendingConnection
       closeLiveConnection(trimmed, st)
       st.phase = 'disconnected'
+      delete st.pinnedSessionIds
       delete st.error
       delete st.errorCode
       return { ok: true, state: snapshotOf(trimmed, st) }
     },
 
-    bindSession(input) {
+    async bindSession(input) {
       const hostId = typeof input.hostId === 'string' ? input.hostId.trim() : ''
       const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
       if (hostId === '' || sessionId === '') {
         return { ok: false, nativeRouting: false, code: 'INVALID_INPUT', message: '缺少 hostId 或 sessionId' }
       }
-      const routerReady = ensureRouterInstalled()
-      router.bindSession(hostId, sessionId, input.workspaceId)
       const st = states.get(hostId)
-      const hasLiveGateway = st?.liveGateway !== undefined
-      if (routerReady && hasLiveGateway) {
-        router.attachHostEvents(hostId)
+      const gateway = st?.liveGateway
+      const remote = st?.liveRemote
+      const lifetime = st?.liveLifetime
+      if (st?.phase !== 'connected' || remote === undefined || lifetime === undefined || lifetime.signal.aborted) {
+        return { ok: false, nativeRouting: false, code: 'REMOTE_CALL_FAILED', message: '目标远端主机未建立持久连接' }
       }
-      return {
-        ok: true,
-        nativeRouting: routerReady && hasLiveGateway,
-        routerReady,
-        hasLiveGateway,
+      if (!supportsNativeWrites(remote, gateway)) {
+        return { ok: false, nativeRouting: false, code: 'REMOTE_CALL_FAILED', message: '目标主机不支持原生网关操作' }
+      }
+      const scoped = createScopedSignal(lifetime.signal)
+      try {
+        scoped.signal.throwIfAborted()
+        if (isHostSessionArchived(st, sessionId) || !router.hasHostSession(hostId, sessionId)) {
+          await requireHostSession(st, sessionId, scoped.signal)
+        }
+        scoped.signal.throwIfAborted()
+        if (st.phase !== 'connected' || st.liveLifetime !== lifetime || st.liveGateway !== gateway) {
+          throw new Error('目标远端主机未建立持久连接')
+        }
+        if (isHostSessionArchived(st, sessionId)) {
+          throw new Error('目标主机没有此未归档的 Harness 会话')
+        }
+        const workspaceId = input.workspaceId?.trim()
+        if (workspaceId && hostWorkspacePaths(st, workspaceId).size === 0) {
+          throw new Error('目标主机未注册该 Harness 工作区')
+        }
+        const bindingError = router.bindSession(hostId, sessionId, workspaceId)
+        if (bindingError !== undefined) throw new Error(bindingError)
+        const nativeRouting = canRouteNatively(gateway)
+        if (nativeRouting) router.attachHostEvents(hostId)
+        return { ok: true, nativeRouting, routerReady: installedGateway !== undefined, hasLiveGateway: true }
+      } catch (error) {
+        const { code, message } = classifyRemoteError(error)
+        return { ok: false, nativeRouting: false, code, message }
+      } finally {
+        scoped.cleanup()
       }
     },
 
     router,
+
+    async performAction(action, input, signal) {
+      const hostId = actionString(input, 'hostId')
+      const st = hostId === undefined ? undefined : states.get(hostId)
+      const remote = st?.liveRemote
+      const lifetime = st?.liveLifetime
+      if (hostId === undefined || st?.phase !== 'connected' || remote === undefined || lifetime === undefined) {
+        return { ok: false, error: '目标远端主机未建立持久连接' }
+      }
+      return serializeByHost(hostId, async () => {
+        const scoped = createScopedSignal(AbortSignal.any(signal ? [signal, lifetime.signal] : [lifetime.signal]))
+        let awaitingWriteReceipt = false
+        const runNative = async (endpoint: string, request: Record<string, unknown>): Promise<unknown> => {
+          scoped.signal.throwIfAborted()
+          awaitingWriteReceipt = true
+          const result = await invokeLiveGateway(st.liveGateway, endpoint, { request }, scoped.signal)
+          awaitingWriteReceipt = false
+          return result
+        }
+        const runPlugin = async (endpoint: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
+          scoped.signal.throwIfAborted()
+          awaitingWriteReceipt = endpoint !== 'worktree-branches'
+          const result = await invokePluginRoute(remote, endpoint, payload, scoped.signal)
+          awaitingWriteReceipt = false
+          return result
+        }
+        try {
+          scoped.signal.throwIfAborted()
+          if (isTier1Action(action)) {
+            if (!supportsTier1Writes(remote, st.treeMode)) throw new Error('目标主机不支持 Tier 1 插件操作')
+          } else if (!supportsNativeWrites(remote, st.liveGateway)) {
+            throw new Error('目标主机不支持原生网关操作')
+          }
+          const writeTree = async (payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
+            const result = await runPlugin('tree', payload)
+            if (result['ok'] === false) return result
+            scoped.signal.throwIfAborted()
+            const data = parsePluginTree(result)
+            if (data === undefined) throw new Error('目标主机未返回有效树快照')
+            const tree = await withWorkspacePins(data, treeGateway(remote, st.liveGateway), scoped.signal)
+            scoped.signal.throwIfAborted()
+            publishTree(hostId, st, tree)
+            st.treeVersion = (st.treeVersion ?? 0) + 1
+            return tree.pinnedSessionIds === undefined ? result : { ...result, pinnedSessionIds: tree.pinnedSessionIds }
+          }
+          switch (action) {
+            case 'sessionUnarchive': {
+              const sessionId = requiredActionString(input, 'sessionId')
+              if (!isHostSessionArchived(st, sessionId)) throw new Error('目标主机没有此归档会话')
+              await runNative('workspace/unarchiveSession', { sessionId })
+              scoped.signal.throwIfAborted()
+              await refreshAfterAction(hostId, st, remote, scoped.signal)
+              return { ok: true }
+            }
+            case 'sessionArchive': {
+              const sessionId = requiredActionString(input, 'sessionId')
+              await requireHostSession(st, sessionId, scoped.signal)
+              try {
+                await runNative('workspace/archiveSession', { sessionId, ...(input['stopActivity'] === true ? { stopActivity: true } : {}) })
+              } catch (error) {
+                if (isActiveSessionError(error)) {
+                  return { ok: false, sessionActive: true, error: remoteErrorMessage(error, '会话仍在运行') }
+                }
+                throw error
+              }
+              scoped.signal.throwIfAborted()
+              const archived = st.archivedSessionIds ?? []
+              if (!archived.some((id) => matchesSessionId(id, sessionId))) st.archivedSessionIds = [...archived, sessionId]
+              updateHostSessionRows(st, sessionId, () => undefined)
+              st.treeVersion = (st.treeVersion ?? 0) + 1
+              return { ok: true }
+            }
+            case 'sessionFork': {
+              const sessionId = requiredActionString(input, 'sessionId')
+              await requireHostSession(st, sessionId, scoped.signal)
+              const result = await runNative('session/fork', { sessionId })
+              const forkedId = forkSessionId(result)
+              if (forkedId === undefined) throw new RemoteWriteReceiptMissing('目标主机未返回分叉会话 ID')
+              if (scoped.signal.aborted) router.retainSessionBinding(hostId, forkedId)
+              const receiptError = scoped.signal.aborted ? undefined : router.bindSessionReceipt(hostId, forkedId)
+              await refreshAfterAction(hostId, st, remote, scoped.signal)
+              const bindingError = receiptError ?? router.sessionBindingError(hostId, forkedId) ??
+                (scoped.signal.aborted || !canRouteNatively(st.liveGateway)
+                  ? '无法绑定分叉会话的原生路由'
+                  : undefined)
+              if (bindingError !== undefined) {
+                return { ok: true, sessionId: forkedId, nativeRouting: false, bindingError }
+              }
+              router.attachHostEvents(hostId)
+              return { ok: true, sessionId: forkedId, nativeRouting: true }
+            }
+            case 'sessionRename': {
+              const sessionId = requiredActionString(input, 'sessionId')
+              const title = requiredActionString(input, 'title')
+              await requireHostSession(st, sessionId, scoped.signal)
+              await runNative('session/rename', { sessionId, title })
+              scoped.signal.throwIfAborted()
+              updateHostSessionRows(st, sessionId, (session) => ({ ...session, title }))
+              st.treeVersion = (st.treeVersion ?? 0) + 1
+              return { ok: true }
+            }
+            case 'sessionPin': {
+              const sessionId = requiredActionString(input, 'sessionId')
+              const pinned = input['pinned']
+              if (typeof pinned !== 'boolean') throw new Error('pinned 必须为布尔值')
+              await requireHostSession(st, sessionId, scoped.signal)
+              await runNative(pinned ? 'workspace/pinSession' : 'workspace/unpinSession', { sessionId })
+              scoped.signal.throwIfAborted()
+              const ids = (st.pinnedSessionIds ?? []).filter((id) => !matchesSessionId(id, sessionId))
+              st.pinnedSessionIds = pinned ? [...ids, sessionId] : ids
+              st.treeVersion = (st.treeVersion ?? 0) + 1
+              return { ok: true }
+            }
+            case 'worktreeRemove': {
+              const path = requiredActionString(input, 'path')
+              const worktree = st.projects?.flatMap((project) => project.worktrees ?? []).find((candidate) => candidate.path === path)
+              if (worktree?.isMain !== false || !(worktree.workspaceId || st.workspaceByPath?.[path])) {
+                throw new Error('仅支持移除目标主机已注册的非主 worktree')
+              }
+              const result = await runPlugin('worktree-remove', {
+                path,
+                ...(input['force'] === true ? { force: true } : {}),
+              })
+              if (result['ok'] === true) await refreshAfterAction(hostId, st, remote, scoped.signal)
+              return result
+            }
+            case 'worktreeCreate': {
+              const repoPath = requiredActionString(input, 'repoPath')
+              const branch = requiredActionString(input, 'branch')
+              requireHostRepo(st.projects, repoPath)
+              const baseRef = actionString(input, 'baseRef')
+              const targetPath = actionString(input, 'targetPath')
+              const result = await runPlugin('worktree-create', {
+                repoPath,
+                branch,
+                createBranch: input['createBranch'] === true,
+                ...(baseRef === undefined ? {} : { baseRef }),
+                ...(targetPath === undefined ? {} : { targetPath }),
+              })
+              if (result['ok'] === true) await refreshAfterAction(hostId, st, remote, scoped.signal)
+              return result
+            }
+            case 'worktreeBranches': {
+              const repoPath = requiredActionString(input, 'repoPath')
+              requireHostRepo(st.projects, repoPath)
+              return await runPlugin('worktree-branches', { repoPath })
+            }
+            case 'workspaceUnarchive': {
+              const key = actionString(input, 'projectKey')
+              const path = actionString(input, 'path')
+              if (key === undefined && path === undefined) throw new Error('缺少 projectKey 或 path')
+              const ownsKey = key === undefined || st.archivedProjects?.some((project) => project.key === key)
+              const ownsPath = path === undefined || st.archivedProjects?.some((project) => project.path === path) ||
+                Object.hasOwn(st.workspaceByPath ?? {}, path)
+              if (!ownsKey || !ownsPath) {
+                throw new Error('目标主机没有此归档工作空间')
+              }
+              return await writeTree({
+                ...(key === undefined ? {} : { unarchiveProjectKey: key }),
+                ...(path === undefined ? {} : { unarchivePath: path }),
+              })
+            }
+            case 'workspaceArchive': {
+              const projectKey = requiredActionString(input, 'projectKey')
+              if (!st.projects?.some((project) => project.key === projectKey)) {
+                throw new Error('目标主机没有此工作空间')
+              }
+              return await writeTree({ archiveProjectKey: projectKey })
+            }
+            case 'workspaceRename': {
+              const workspaceId = requiredActionString(input, 'workspaceId')
+              const title = requiredActionString(input, 'title')
+              if (hostWorkspacePaths(st, workspaceId).size === 0) {
+                throw new Error('目标主机未注册该 Harness 工作区')
+              }
+              await runNative('workspace/rename', { workspaceId, title })
+              scoped.signal.throwIfAborted()
+              st.workspaces = st.workspaces.map((workspace) => workspace.backend === 'harness' && workspace.workspaceId === workspaceId
+                ? { ...workspace, title } : workspace)
+              st.projects = st.projects?.map((project) => project.key === 'ws:' + workspaceId
+                ? { ...project, title }
+                : { ...project, worktrees: (project.worktrees ?? []).map((worktree) =>
+                  (worktree.workspaceId ?? st.workspaceByPath?.[worktree.path]) === workspaceId
+                    ? { ...worktree, title } : worktree) })
+              st.treeVersion = (st.treeVersion ?? 0) + 1
+              return { ok: true }
+            }
+          }
+        } catch (error) {
+          const uncertainOutcome = action !== 'worktreeBranches' &&
+            (error instanceof RemoteWriteReceiptMissing || (awaitingWriteReceipt && isUncertainWriteFailure(error)))
+          if (uncertainOutcome) await reconcileUncertainWrite(hostId, st, remote, lifetime.signal)
+          return { ok: false, error: remoteErrorMessage(error, '远端操作失败'), ...(uncertainOutcome ? { uncertainOutcome } : {}) }
+        } finally {
+          scoped.cleanup()
+        }
+      })
+    },
 
     async openWorkspace(input, signal) {
       const hostId = typeof input.hostId === 'string' ? input.hostId.trim() : ''
@@ -963,15 +1625,18 @@ export function createDsRemoteHostManager(
       }
       const st = states.get(hostId)
       const scoped = createScopedSignal(signal, 30_000)
+      let dispatched = false
       try {
+        scoped.signal.throwIfAborted()
         let created: unknown
         if (typeof st?.liveGateway?.invoke === 'function') {
-          created = await st.liveGateway.invoke({
+          dispatched = true
+          created = unwrapGatewayReply(await st.liveGateway.invoke({
             namespace: 'workspace',
             method: 'create',
             args: { request: { path } },
             signal: scoped.signal,
-          })
+          }), false)
         } else {
           const client = getDsRemoteClient(ctx)
           if (client === undefined || typeof client.withToolRemote !== 'function') {
@@ -984,6 +1649,8 @@ export function createDsRemoteHostManager(
           created = await client.withToolRemote(hostId, scoped.signal, async (remote, activeSignal) => {
             const rpc = remote.client?.rpc
             if (typeof rpc !== 'function') throw new Error('远端 RPC 不可用')
+            activeSignal.throwIfAborted()
+            dispatched = true
             const gateway = createUnaryGatewayAdapter(rpc.bind(remote.client))
             return gateway.invoke({
               namespace: 'workspace',
@@ -1009,10 +1676,9 @@ export function createDsRemoteHostManager(
             return { ok: true, workspaceId }
           }
         }
-        return { ok: false, code: 'REMOTE_CALL_FAILED', message: '远端未返回 workspaceId' }
+        throw new RemoteWriteReceiptMissing('远端未返回 workspaceId')
       } catch (error) {
-        const classified = classifyRemoteError(error)
-        return { ok: false, code: classified.code, message: classified.message }
+        return gatewayWriteFailure(error, dispatched)
       } finally {
         scoped.cleanup()
       }
@@ -1061,48 +1727,56 @@ export function createDsRemoteHostManager(
       const backend = input.backend.trim()
       const workspaceId = input.workspaceId.trim()
       const st = states.get(hostId)
-      if (backend === 'harness' && typeof st?.liveGateway?.dispatch === 'function') {
-        const scoped = createScopedSignal(signal, 30_000)
-        try {
-          const createReq: Record<string, unknown> = { workspaceId }
-          if (typeof input.preset === 'string' && input.preset.trim() !== '') {
-            createReq['agentPreset'] = input.preset.trim()
-          }
-          const raw = await st.liveGateway.dispatch(
-            'session/create',
-            { args: { request: createReq } },
-            scoped.signal,
-          )
-          if (raw !== null && typeof raw === 'object') {
-            const rec = raw as Record<string, unknown>
-            if (rec['ok'] === true && rec['value'] !== null && typeof rec['value'] === 'object') {
-              const val = rec['value'] as Record<string, unknown>
-              const nested = val['session'] !== null && typeof val['session'] === 'object'
-                ? (val['session'] as Record<string, unknown>)
-                : val
-              const sessionId =
-                typeof nested['sessionId'] === 'string'
-                  ? nested['sessionId']
-                  : typeof nested['id'] === 'string'
-                    ? nested['id']
-                    : ''
-              if (sessionId !== '') {
-                const routerReady = ensureRouterInstalled()
-                router.bindSession(hostId, sessionId, workspaceId)
-                if (routerReady) {
-                  router.attachHostEvents(hostId)
-                }
-                return { ok: true, sessionId, nativeRouting: routerReady }
-              }
-            }
-          }
-          return { ok: false, code: 'REMOTE_CALL_FAILED', message: '远端创建会话失败' }
-        } catch (error) {
-          const classified = classifyRemoteError(error)
-          return { ok: false, code: classified.code, message: classified.message }
-        } finally {
-          scoped.cleanup()
+      const gateway = st?.liveGateway
+      const remote = st?.liveRemote
+      const lifetime = st?.liveLifetime
+      if (backend === 'harness') {
+        if (st?.phase !== 'connected' || remote === undefined || lifetime === undefined || lifetime.signal.aborted) {
+          return { ok: false, code: 'REMOTE_CALL_FAILED', message: '目标远端主机未建立持久连接' }
         }
+        return serializeByHost(hostId, async () => {
+          const scoped = createScopedSignal(signal === undefined ? lifetime.signal : AbortSignal.any([signal, lifetime.signal]))
+          let dispatched = false
+          try {
+            scoped.signal.throwIfAborted()
+            const paths = hostWorkspacePaths(st, workspaceId)
+            if (gateway === undefined || !supportsNativeWrites(remote, gateway)) throw new Error('目标主机不支持原生网关操作')
+            if (paths.size === 0) throw new Error('目标主机未注册该 Harness 工作区')
+            const createReq: Record<string, unknown> = { workspaceId }
+            const preset = input.preset?.trim()
+            if (preset) createReq['agentPreset'] = preset
+            let candidate: string | undefined
+            if (input.reuseBlank !== false) {
+              candidate = selectBlankCandidate(await readSessionCatalog(gateway, scoped.signal), st.archivedSessionIds ?? [],
+                workspaceId, paths, input.currentSessionId?.trim())
+              if (candidate !== undefined) createReq['sessionId'] = candidate
+            }
+            scoped.signal.throwIfAborted()
+            dispatched = true
+            const value = await invokeLiveGateway(gateway, 'session/create', { request: createReq }, scoped.signal)
+            const receipt = asRecord(value)
+            const session = asRecord(receipt?.['session']) ?? receipt
+            const sessionId = forkSessionId(value) ?? actionString(session ?? {}, 'sessionId') ?? actionString(session ?? {}, 'id')
+            if (sessionId === undefined) throw new RemoteWriteReceiptMissing('远端创建会话未返回会话 ID')
+            if (scoped.signal.aborted) router.retainSessionBinding(hostId, sessionId)
+            const receiptError = scoped.signal.aborted ? undefined : router.bindSessionReceipt(hostId, sessionId, workspaceId)
+            await refreshAfterAction(hostId, st, remote, scoped.signal)
+            const bindingError = receiptError ?? router.sessionBindingError(hostId, sessionId) ??
+              (scoped.signal.aborted || !canRouteNatively(st.liveGateway) ? '无法绑定新会话的原生路由' : undefined)
+            if (bindingError === undefined) router.attachHostEvents(hostId)
+            return {
+              ok: true, sessionId, nativeRouting: bindingError === undefined,
+              ...(bindingError === undefined ? {} : { bindingError }),
+              reusedBlank: candidate !== undefined && matchesSessionId(sessionId, candidate),
+            }
+          } catch (error) {
+            const failure = gatewayWriteFailure(error, dispatched)
+            if (failure.uncertainOutcome) await reconcileUncertainWrite(hostId, st, remote, lifetime.signal)
+            return failure
+          } finally {
+            scoped.cleanup()
+          }
+        })
       }
 
       const res = await runTool(
@@ -1116,9 +1790,6 @@ export function createDsRemoteHostManager(
         },
         signal,
       )
-      if (res['ok'] === true && typeof res['sessionId'] === 'string') {
-        router.bindSession(hostId, res['sessionId'], workspaceId)
-      }
       if (res['ok'] === true && res['status'] === 'rejected') {
         return {
           ok: false,
@@ -1238,30 +1909,19 @@ export function createDsRemoteHostManager(
       const st = states.get(hostId)
       if (typeof st?.liveGateway?.dispatch === 'function') {
         const scoped = createScopedSignal(signal, 20_000)
+        let dispatched = false
         try {
-          const raw = await st.liveGateway.dispatch(
+          scoped.signal.throwIfAborted()
+          dispatched = true
+          const value = await invokeLiveGateway(
+            st.liveGateway,
             'agentPresets/select',
-            { args: { agentId: sessionId, agentPreset: preset } },
+            { agentId: sessionId, agentPreset: preset },
             scoped.signal,
           )
-          if (raw !== null && typeof raw === 'object') {
-            const rec = raw as Record<string, unknown>
-            if (rec['ok'] === true) {
-              return { ok: true, preset: typeof rec['value'] === 'string' ? rec['value'] : preset }
-            }
-            if (rec['ok'] === false) {
-              const err = rec['error'] as Record<string, unknown> | undefined
-              return {
-                ok: false,
-                code: 'REMOTE_CALL_FAILED',
-                message: typeof err?.['message'] === 'string' ? err['message'] : '切换预设失败',
-              }
-            }
-          }
-          return { ok: false, code: 'REMOTE_CALL_FAILED', message: '切换预设失败' }
+          return { ok: true, preset: typeof value === 'string' ? value : preset }
         } catch (error) {
-          const classified = classifyRemoteError(error)
-          return { ok: false, code: classified.code, message: classified.message }
+          return gatewayWriteFailure(error, dispatched)
         } finally {
           scoped.cleanup()
         }

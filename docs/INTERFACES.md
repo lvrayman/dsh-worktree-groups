@@ -77,9 +77,11 @@ export interface SessionRow {
   blank: boolean
   cwd?: string
   parentSessionId?: string
-  origin?: 'subagent'
+  /** 来源由宿主提供，只有 'subagent' 表示子代理。 */
+  origin?: string
   pendingInteraction?: string
   completed?: boolean
+  runningSubagents?: number
   title?: string
 }
 
@@ -264,7 +266,7 @@ export async function unarchiveWorkspaceProject(
 
 | 方法 | 路径 | 请求体 | 响应 |
 |---|---|---|---|
-| POST | `/dsh-worktree-groups/tree` | `{ archiveProjectKey?, unarchiveProjectKey?, unarchivePath? }`（全部可选，省略即纯查询） | `{ ok: true, projects: ProjectNode[], ungrouped: SessionRow[], archivedSessionIds: string[], workspaceByPath: Record<string,string>, archivedProjects: ArchivedProjectRow[] }` / `{ ok:false, message }` |
+| POST | `/dsh-worktree-groups/tree` | `{ archiveProjectKey?, unarchiveProjectKey?, unarchivePath? }`（全部可选，省略即纯查询） | `{ ok: true, projects: ProjectNode[], ungrouped: SessionRow[], archivedSessionIds: string[], workspaceByPath: Record<string,string>, archivedProjects: ArchivedProjectRow[], pinnedSessionIds?: string[], remoteCapabilities?: RemoteRepoCapabilities }` / `{ ok:false, message }` |
 | POST | `/dsh-worktree-groups/worktree-create` | `{ repoPath, branch, createBranch, baseRef?, targetPath? }` | `{ ok: true, worktreePath, workspaceId?, workspaceWarning? }` / `{ ok:false, message }` |
 | POST | `/dsh-worktree-groups/worktree-remove` | `{ path, force? }` | `{ ok:true }` / `{ ok:false, needsForce:true, message }` |
 | POST | `/dsh-worktree-groups/reveal` | `{ path }` | `{ ok:true }`（macOS `open -R`，其它平台降级为 `open`/`xdg-open`） / `{ ok:false, message }` |
@@ -378,6 +380,74 @@ export function attachLastActivityTimes(rows: SessionActivityBearing[]): void
 - `src/routes.ts#registerRoutes` 在注册路由前调用 `registerSessionActivityObserver(ctx)`（用 `ctx.effect` 绑定释放）。
 - `src/routes.ts#buildSessionRows` 在组装完 `rows` 后调用 `attachLastActivityTimes(rows)`。
 - `/tree` 响应的每条 `SessionRow` 因此都带 `lastActivityAt`（旧客户端忽略该字段，向后兼容）。
+
+<a id="fixed-remote-api"></a>
+
+### 1.8 固定远程分区 HTTP 与宿主路由契约（2026-12-05）
+
+固定 `Remote-<主机名>` 分区的交互、状态与验收见 [技术设计](design/2026-12-05-remote-section-context-menu-and-ux-parity.md)。
+
+**命名空间与隔离**
+
+- 本节短路径统一加前缀 `/dsh-worktree-groups/ds-remote`。除 `GET /hosts` 外，请求按 `hostId` 解释所有标识和路径。Harness 原生操作与 Tier 1 插件操作只使用该主机的存活 `liveRemote` / `liveGateway`，禁止回落到本机网关、本机台账、全局 Remote 目标或其他后台连接。
+- Tier 1 以 `liveRemote.client.rpc('plugin.route.call', ...)` 直连目标插件并保留接收者。Tier 1 不可用时，读取可从目标网关重建 Tier 2 树，亦可保留目标网关支持的原生操作。固定分区的工作空间归档由目标的 Tier 1 台账持久化。
+
+**主机发现、连接与快照**
+
+`GET /hosts` 以 HTTP 200 返回 `{ ok: boolean, available: boolean, globalMode: 'local' | 'remote', activeTargetDeviceId?: string, hosts: DsRemoteHostInfo[], states: Record<string, DsRemoteHostStateSnapshot>, supportedRoutes: string[], code?: DsRemoteErrorCode, message?: string }`。 `supportedRoutes` 列出 11 个新增动作的完整路径和既有的 `/session/create` 完整路径。
+
+| 对象 | 字段与语义 |
+| --- | --- |
+| `hosts[]` | `hostId: string`、`name: string`、`platform?: string`、`online: boolean`，并携带下面的连接摘要。 `online` 来自主机目录。 |
+| `states[hostId]`、连接/断开返回的 `state` | `hostId: string`、`phase: 'disconnected' \| 'connecting' \| 'connected' \| 'error'`、`workspaces: readonly DsRemoteWorkspace[]`、`unavailable: readonly DsRemoteUnavailableBackend[]`、`treeMode?: 'tier1' \| 'tier2' \| 'flat'`，另含连接摘要和可选树字段 `projects?: readonly ProjectNode[]`、`ungrouped?: readonly SessionRow[]`、`workspaceByPath?: Readonly<Record<string, string>>`、`archivedSessionIds?: readonly string[]`，以及 `fetchedAt?: number`、`error?: string`、`errorCode?: DsRemoteErrorCode`。 |
+| 连接摘要 | `connected: boolean` 表示存活后台连接，独立于目录在线状态。 `tier: 1 \| 2 \| null` 表示 Tier 1、Tier 2 或无可用级别（含 flat）。 `bridgeCapabilities?: { readonly remoteGateway?: boolean; readonly pluginRoute?: boolean }` 暴露目标连接的能力字段。 |
+| 归档与置顶 | `archivedProjects?: readonly ArchivedProjectRow[]` 与 `pinnedSessionIds?: readonly string[]` 随快照可用性提供。空数组表示已知无记录。旧 Tier 1 缺置顶时可从同一主机的 `workspace/follow` 补足。显式断开及意外断线进入 `error` 时均省略过期的 `pinnedSessionIds`。 |
+
+`DsRemoteHostSummary.actions` 的声明为 `Partial<Record<DsRemoteAction, boolean> & DsRemoteSessionCreateActions>` 且可选。当前服务端填充全部 13 个布尔键：
+
+- Tier 1 动作：`workspaceArchive`、`workspaceUnarchive`、`worktreeBranches`、`worktreeCreate`、`worktreeRemove`。
+- Harness 网关动作：`workspaceRename`、`sessionPin`、`sessionRename`、`sessionFork`、`sessionArchive`、`sessionUnarchive`、`sessionCreate`。
+- ACP 新建：`acpSessionCreate` 取决于独立的 `runSessionTool` 能力，无需存活的 Harness 持久网关。
+
+`POST /connect` 接收 `{ hostId: string }`，返回 `{ ok: boolean, state?: DsRemoteHostStateSnapshot, connectionGen?: number, code?: DsRemoteErrorCode, message?: string }`。同一主机的在途连接或刷新请求合并。每个新受理的连接或刷新在首次异步等待前同步递增服务端计数，存活持久连接的成功回执附带单调的 `connectionGen`。
+
+`POST /disconnect` 接收 `{ hostId: string, expectedConnectionGen?: number }`。普通用户断开省略该字段，无条件执行并返回 `{ ok: true, state }`。只有客户端补偿过期重连时携带回执中的正安全整数。当前连接不存活或代际不匹配时返回 `{ ok: true, ignoredStale: true }`。无效代际值返回 `{ ok: false, code: 'INVALID_INPUT', message }`。
+
+**操作端点**
+
+下表响应为 JSON，业务结果经 HTTP 200 返回。普通业务失败的 `error` 或兼容字段 `message` 为字符串。动作路由拒绝非 POST 请求并返回 HTTP 405。
+
+| 路径 | 请求体 | 目标操作与成功体或确认结果 |
+| --- | --- | --- |
+| `POST /workspace/rename` | `{ hostId, workspaceId, title }` | 网关 `workspace/rename`，返回 `{ ok: true }`。要求已注册的 Harness 工作区。 |
+| `POST /workspace/archive` | `{ hostId, projectKey }` | Tier 1 `tree` 接收 `{ archiveProjectKey: projectKey }`。返回动作完成后的树，含 `archivedProjects`。 |
+| `POST /workspace/unarchive` | `{ hostId, projectKey?, path? }` | Tier 1 `tree` 接收对应的 `unarchiveProjectKey` 或 `unarchivePath`，至少提供一项。成功体同归档。 |
+| `POST /worktree/branches` | `{ hostId, repoPath }` | Tier 1 `worktree-branches`，返回 `{ ok: true, branches: BranchEntry[] }`。 |
+| `POST /worktree/create` | `{ hostId, repoPath, branch, createBranch?, baseRef?, targetPath? }` | Tier 1 `worktree-create`，返回 `{ ok: true, worktreePath, workspaceId?, workspaceWarning? }`。仅 `createBranch: true` 请求创建分支。实际 worktree 已建而注册失败时，客户端提示并刷新目标分区。 |
+| `POST /worktree/remove` | `{ hostId, path, force? }` | Tier 1 `worktree-remove`，仅限目标主机已注册的非主 worktree。返回 `{ ok: true }` 或 `{ ok: false, needsForce: true, error }`。收到用户确认后才发送 `force: true`。 |
+| `POST /session/pin` | `{ hostId, sessionId, pinned }` | 网关 `workspace/pinSession` 或 `workspace/unpinSession`，返回 `{ ok: true }`。 |
+| `POST /session/rename` | `{ hostId, sessionId, title }` | 网关 `session/rename`，返回 `{ ok: true }`。 |
+| `POST /session/fork` | `{ hostId, sessionId }` | 网关 `session/fork`，识别字符串或 `{ sessionId }`。成功体为 `{ ok: true, sessionId: string, nativeRouting: boolean, bindingError?: string }`。 |
+| `POST /session/archive` | `{ hostId, sessionId, stopActivity? }` | 网关 `workspace/archiveSession`，返回 `{ ok: true }`，或将 `workspace/session-active` 映射为 `{ ok: false, sessionActive: true, error }`。收到用户确认后才发送 `stopActivity: true`。 |
+| `POST /session/unarchive` | `{ hostId, sessionId }` | 网关 `workspace/unarchiveSession`，返回 `{ ok: true }`，用于撤销归档。 |
+| `POST /session/bind` | `{ hostId: string, sessionId: string, workspaceId?: string }` | 返回 `{ ok: boolean, nativeRouting: boolean, routerReady?: boolean, hasLiveGateway?: boolean, code?: DsRemoteErrorCode, message?: string }`。 `ok: true, nativeRouting: false` 表示已登记绑定但当前传输无法原生路由。 |
+| `POST /session/create` | `{ hostId: string, backend: string, workspaceId: string, preset?: string, reuseBlank?: boolean, currentSessionId?: string }` | Harness 要求存活持久连接和目标网关，成功体为 `{ ok: true, sessionId: string, nativeRouting: boolean, reusedBlank: boolean, bindingError?: string }`。非 Harness 走 `remote_create_session` 工具并保留其回执字段，固定分区对 ACP 提供该入口。工具明确拒绝时含 `code`、`message` 和原 `receipt`。 |
+
+`DsRemoteWorkspace` 含 `backend: string`、`workspaceId: string`、`path: string`、`title: string`。`DsRemoteUnavailableBackend` 含 `backend: string`、`code: string`。`DsRemoteErrorCode` 取值为 `REMOTE_PLUGIN_UNAVAILABLE`、`REMOTE_NOT_SIGNED_IN`、`INVALID_INPUT`、`REMOTE_CALL_FAILED`。
+
+**会话归属、空白复用与回执**
+
+- `bind` 校验目标连接和归属，排除已归档会话。等待目标会话目录后复查连接、网关及归档状态。若带 `workspaceId`，还要求该工作区在目标主机注册。 `nativeRouting: true` 要求本机处于本地模式、已安装原生路由器、本机 `openWireStream` 与远端 `open` 同时可用，且本机 `dispatchRpc` 与远端 `dispatch` 配对，或在本机无 `dispatchRpc` 时双方 `invoke` 配对。客户端仅在确认原生路由可用后打开 Harness 会话。
+- Harness 的 `reuseBlank` 默认 `true`。同一已注册工作区内，候选必须为空白、未运行且未归档。优先匹配 `currentSessionId`，其次按 `updatedAt` 选最新项。旧目录条目没有 `workspaceId` 时，`cwd` 必须匹配该工作区已注册路径。候选 ID 交给目标网关，由实际返回的 ID 判定 `reusedBlank` 并去重。
+- Harness 创建和 HTTP fork 得到有效 `sessionId` 后立即登记回执，连接已断时保留远端归属。树刷新后再检查绑定冲突和原生传输。写入已确认而绑定失败时返回 `{ ok: true, sessionId, nativeRouting: false, bindingError }`，创建仍附带 `reusedBlank`。客户端保留结果并提示绑定错误。原生 Typert fork 也登记来源主机的字符串或对象回执，并原样返回宿主结果。
+- 树和目录只提供归属证据。原生会话 RPC 和流要求显式绑定或已登记的写入回执，禁止通过被动发现自动认领。 `$events/waterfall` 与 `session/control` 增量只转发当前网关上归属明确、无冲突的绑定会话。冲突回执在路由器进程内保留，断线后保留绑定墓碑，防止已确认的远端会话回落本机或串到其他主机。
+- 写入已经发出而回执缺失时，传输中断、超时及 Tier 1 HTTP 5xx（包括带 JSON 体）返回 HTTP 200 `{ ok: false, error, uncertainOutcome: true }`，部分既有端点还附 `code` 和 `message`。服务端在连接存活时补取快照，客户端据此刷新目标主机并呈现错误，禁止自动重发写入。明确业务拒绝及只读 `/worktree/branches` 查询超时省略 `uncertainOutcome`。HTTP 响应本身丢失时，客户端也优先通过可用快照核实。
+
+**客户端兼容约定**
+
+- Git 项目和包括 AnyWork 的普通工作区有路径时均提供「复制路径」。键盘触发的 `contextmenu` 若坐标为 `(0, 0)`，锚点回退至当前行边界。
+- 旧服务端缺少 `supportedRoutes` 和 `actions` 时，保留可用的 Harness 和 ACP 新建入口。项目及 Harness 行菜单提供重启提示项，点击后在目标分区显示可关闭提示条。新路由未加载的 HTTP 404 可触发该提示，已部署端点的业务失败按原错误呈现。
+- `dsh-worktree-groups:ds-remote-ui:v1` 和 `dsh-worktree-groups:ds-remote-hosts:v1` 均在更新前读取共享存储的当前值，合并后写入并监听 `storage` 事件同步。固定分区仅按 `origin === 'subagent'` 排除子代理行与识别子代理聚合成员，保留普通 fork 的顶层显示。
 
 ## 2. 客户端半边
 

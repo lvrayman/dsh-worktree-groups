@@ -1,35 +1,40 @@
-/**
- * 侧栏 `Remote-<HostName>` 可折叠远程主机分区组件（基于 `ds-harness-remote`）。
- *
- * 视觉与交互与 `src/sidebar.tsx` 保持完全一致：
- * - 复用 `@deepseek-ai/dsh-client-ui-primitives` + `src/icons.ts`（`folderOpen`/`folderClose`/`branch`/`clock`/`chevron*`/`plus`/`ellipsis`/`StateDot`）；
- * - 复用同一套行高（28px）、缩进（`8 + depth * 14`）、字号（13px/600）、`[主]` 胶囊、hover 显隐动作按钮、选中态左侧蓝条与 `展开更多 N 个` 渐进展开行；
- * - 启动默认断开，点击独立「连接」按钮后通过宿主 `/dsh-worktree-groups/ds-remote/*` 接入；
- * - 处于完整 Remote 模式（`dshRemoteTargetActive`）时自动隐藏。
- */
+/** Fixed remote host sections share the sidebar's layout and dialog controls. */
 
 import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
+import { createT, type Translate } from './locales.js'
+import type { DsRemoteHostSummary } from './ds-remote-bridge.js'
+import { ConfirmActionDialog, CreateWorktreeDialog, RemoveWorktreeDialog, RenameDialog } from './sidebar-dialogs.js'
 import { jsx as jsxRaw, jsxs as jsxsRaw } from 'react/jsx-runtime'
 
 import { iconSize, resolveIcon, type IconName } from './icons.js'
 import {
   applyRemoteLiveSessions,
+  buildRemoteMenuItems,
+  createPinnedRemoteHostsStorage,
+  createRemoteUiStorage,
+  remoteSessionProjection,
+  sortRemoteSessions,
+  remoteSessionRunning,
   DEFAULT_NEW_REMOTE_SESSION_TITLE,
+  PINNED_REMOTE_HOSTS_KEY,
+  REMOTE_UI_KEY,
+  type RemoteMenuAction,
+  type RemoteMenuTarget,
+  type RemoteUiBackend,
+  type RemoteUiHost,
+  type RemoteUiNode,
   filterRemoteProjects,
   filterRemoteWorkspaces,
   filterVisibleRemoteTreeSessions,
   findRemoteHostForSession,
   insertOptimisticRemoteSession,
-  loadPinnedRemoteHosts,
   pinRemoteHost,
   remoteSessionNeedsSync,
   remoteWorkspaceKey,
   resolveRemoteSessionDisplayTitle,
-  savePinnedRemoteHosts,
   sharedRemoteViewStore,
-  togglePinnedHostCollapsed,
   togglePinnedHostNonHarness,
   unpinRemoteHost,
   visibleRemoteSessions,
@@ -67,21 +72,23 @@ function icon(name: IconName, props?: Any): ReactNode {
   return jsx(resolved.Component, { size: iconSize(name), ...props })
 }
 
-function StateDotView(props: { running?: boolean }): ReactNode {
+function StateDotView(props: { running?: boolean; pending?: boolean; completed?: boolean }): ReactNode {
+  const state = props.pending ? 'warning' : props.running ? 'ongoing' : props.completed ? 'done' : 'idle'
   if (typeof P?.StateDot === 'function' || (typeof P?.StateDot === 'object' && P.StateDot !== null)) {
-    return jsx(P.StateDot, { state: props.running === true ? 'ongoing' : 'idle', size: 10 })
+    return jsx(P.StateDot, { state, size: 10 })
   }
-  return jsx('span', {
-    style: {
-      width: 6,
-      height: 6,
-      borderRadius: '50%',
-      background:
-        props.running === true
-          ? 'var(--dsw-alias-state-business-primary, #4176e6)'
-          : 'var(--dsw-alias-label-tertiary, rgba(127,127,127,0.45))',
-    },
-  })
+  const color = {
+    warning: 'var(--dsw-alias-state-warn-primary, #d19a2f)',
+    ongoing: 'var(--dsw-alias-state-business-primary, #4176e6)',
+    done: 'var(--dsw-alias-state-success-primary, #22c55e)',
+    idle: 'var(--dsw-alias-label-tertiary, rgba(127,127,127,0.45))',
+  }[state]
+  return jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: color } })
+}
+
+function PinIcon(): ReactNode {
+  const Pin = P.IconPinFilledRegular ?? P.IconPinOutlineRegular ?? P.IconPinOutline16
+  return Pin ? jsx(Pin, { size: 12 }) : '📌'
 }
 
 // ── 与 `src/sidebar.tsx` 一致的视觉几何与样式 ──────────────────────────
@@ -158,6 +165,39 @@ function basenameOf(path: string): string {
 
 // ── 通用悬浮行组件（与 sidebar.tsx 的 HoverContainerRow / SessionRowView 同构）──
 
+type MenuAnchor = { x: number; y: number; trigger: HTMLElement }
+type OpenRowMenu = (anchor: MenuAnchor) => void
+type RowMenuTarget = RemoteMenuTarget & { nodeKey?: string; workspaceTitle?: string; sessionTarget?: RemoteSessionTarget }
+
+function menuAnchorAt(element: HTMLElement): MenuAnchor {
+  const rect = element.getBoundingClientRect()
+  return { x: rect.left, y: rect.bottom, trigger: element }
+}
+
+function rowInteraction(activate: () => void, openMenu?: OpenRowMenu) {
+  return {
+    tabIndex: 0,
+    onContextMenu: openMenu === undefined ? undefined : (event: MouseEvent & { currentTarget: HTMLElement }) => {
+      event.preventDefault()
+      event.stopPropagation()
+      openMenu(event.clientX === 0 && event.clientY === 0
+        ? menuAnchorAt(event.currentTarget)
+        : { x: event.clientX, y: event.clientY, trigger: event.currentTarget })
+    },
+    onKeyDown: (event: KeyboardEvent & { currentTarget: HTMLElement }) => {
+      if (event.target !== event.currentTarget) return
+      if (openMenu && (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey))) {
+        event.preventDefault()
+        event.stopPropagation()
+        openMenu(menuAnchorAt(event.currentTarget))
+      } else if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault()
+        activate()
+      }
+    },
+  }
+}
+
 function TreeContainerRow(props: {
   depth: number
   expanded: boolean
@@ -170,14 +210,19 @@ function TreeContainerRow(props: {
   runningHighlight?: boolean
   dimmed?: boolean
   onToggle(): void
+  onMenu?: OpenRowMenu
   renderActions?: (hovered: boolean) => ReactNode[]
 }): ReactNode {
   const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
   const chevron = props.expanded ? icon('chevronDown') : icon('chevronRight')
-  const actionNodes = props.renderActions ? props.renderActions(hovered) : []
+  const actionNodes = props.renderActions?.(hovered || focused) ?? []
 
   return jsxs('div', {
     role: 'treeitem',
+    ...rowInteraction(props.onToggle, props.onMenu),
+    onFocus: () => setFocused(true),
+    onBlur: (event: Any) => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false) },
     'aria-expanded': props.expanded,
     title: props.title ?? props.label,
     style: {
@@ -249,13 +294,25 @@ function TreeSessionRow(props: {
   depth: number
   label: string
   running?: boolean
+  pending?: boolean
+  completed?: boolean
+  pinned?: boolean
+  subagentCount?: number
+  sessionId: string
+  t: Translate
   isCurrent: boolean
   onOpen(): void
+  onMenu: OpenRowMenu
 }): ReactNode {
   const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
   return jsxs('div', {
     role: 'treeitem',
+    ...rowInteraction(props.onOpen, props.onMenu),
+    onFocus: () => setFocused(true),
+    onBlur: (event: Any) => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false) },
     'aria-selected': props.isCurrent,
+    'data-session-id': props.sessionId,
     title: props.label,
     style: rowStyle(props.isCurrent, hovered, indentOf(props.depth)),
     onMouseEnter: () => setHovered(true),
@@ -281,7 +338,8 @@ function TreeSessionRow(props: {
       jsx('span', {
         key: 'dot',
         style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 14, height: 14, flex: 'none' },
-        children: jsx(StateDotView, { running: props.running }),
+        title: props.pending ? props.t('dsRemote.pending') : props.running ? props.t('a11y.runningTask') : props.completed ? props.t('dsRemote.completed') : undefined,
+        children: jsx(StateDotView, { running: props.running, pending: props.pending, completed: props.completed }),
       }),
       jsx('span', {
         key: 'label',
@@ -296,11 +354,24 @@ function TreeSessionRow(props: {
         },
         children: props.label,
       }),
+      props.pinned ? jsx('span', { key: 'pin', title: props.t('dsRemote.pinned'), style: { ...dimText(), display: 'inline-flex' }, children: jsx(PinIcon, {}) }) : null,
+      (props.subagentCount ?? 0) > 0 ? jsx('span', {
+        key: 'subagents', title: props.t('a11y.subagents', { n: props.subagentCount ?? 0 }),
+        style: { ...pillStyle(), fontSize: 11, lineHeight: '16px', padding: '0 6px', borderRadius: 8 },
+        children: props.subagentCount,
+      }) : null,
+      jsx('button', {
+        key: 'menu', type: 'button', title: props.t('dsRemote.rowMenu'), 'aria-label': props.t('dsRemote.rowMenu'),
+        style: iconButtonStyle(hovered || focused),
+        onClick: (event: MouseEvent & { currentTarget: HTMLElement }) => { event.stopPropagation(); props.onMenu(menuAnchorAt(event.currentTarget)) },
+        children: icon('ellipsis'),
+      }),
     ],
   })
 }
 
 function TreeMoreRow(props: {
+  t: Translate
   depth: number
   hiddenCount: number
   nextBatchCount: number
@@ -340,8 +411,8 @@ function TreeMoreRow(props: {
       padding: '0 6px',
     },
     children: [
-      props.hiddenCount > 0 ? renderBtn('expand', `展开更多 ${props.nextBatchCount} 个`, props.onExpand, {}) : null,
-      props.canCollapse ? renderBtn('collapse', '收起', props.onCollapse, { marginLeft: 'auto' }) : null,
+      props.hiddenCount > 0 ? renderBtn('expand', props.t('sessions.expandMore', { n: props.nextBatchCount }), props.onExpand, {}) : null,
+      props.canCollapse ? renderBtn('collapse', props.t('sessions.collapse'), props.onCollapse, { marginLeft: 'auto' }) : null,
     ],
   })
 }
@@ -352,16 +423,19 @@ function HostSectionHeaderRow(props: {
   phase: HostPhase
   onToggle(): void
   onConnectOrDisconnect(): void
-  onToggleMenu(): void
-  menuNode: ReactNode
+  onMenu: OpenRowMenu
+  t: Translate
 }): ReactNode {
   const [hovered, setHovered] = useState(false)
   const isConnected = props.phase === 'connected'
   const isConnecting = props.phase === 'connecting'
+  const isDiscovering = props.phase === 'discovering'
   const chevron = !props.collapsed ? icon('chevronDown') : icon('chevronRight')
 
   return jsxs('div', {
     role: 'treeitem',
+    ...rowInteraction(props.onToggle, props.onMenu),
+    title: 'Remote-' + props.hostName,
     'aria-expanded': !props.collapsed,
     style: {
       ...rowStyle(false, hovered, indentOf(0)),
@@ -407,7 +481,7 @@ function HostSectionHeaderRow(props: {
       jsx('button', {
         key: 'conn',
         type: 'button',
-        disabled: isConnecting,
+        disabled: isDiscovering,
         onClick: (ev: Any) => {
           ev.stopPropagation()
           props.onConnectOrDisconnect()
@@ -426,26 +500,27 @@ function HostSectionHeaderRow(props: {
             ? 'var(--dsw-alias-label-tertiary, var(--dsw-alias-label-dimmed))'
             : 'var(--dsw-alias-state-business-primary, #4176e6)',
         },
-        children: isConnecting ? '连接中…' : isConnected ? '断开' : '连接',
+        children: props.t(isDiscovering ? 'dsRemote.loadingHosts' : isConnecting ? 'dsRemote.cancelConnection' : isConnected ? 'dsRemote.disconnect' : 'dsRemote.connect'),
       }),
       jsx('button', {
         key: 'menu',
         type: 'button',
-        title: '远程主机选项',
+        title: props.t('dsRemote.hostMenu'),
+        'aria-label': props.t('dsRemote.hostMenu'),
         onClick: (ev: Any) => {
           ev.stopPropagation()
-          props.onToggleMenu()
+          props.onMenu(menuAnchorAt(ev.currentTarget))
         },
         style: iconButtonStyle(true),
         children: icon('ellipsis'),
       }),
-      props.menuNode,
     ],
   })
 }
 
 // ── API 与状态辅助 ──────────────────────────────────────────────────────
 
+const remoteApi = '/dsh-worktree-groups/ds-remote'
 const API = {
   hosts: '/dsh-worktree-groups/ds-remote/hosts',
   connect: '/dsh-worktree-groups/ds-remote/connect',
@@ -454,12 +529,24 @@ const API = {
   sessionBind: '/dsh-worktree-groups/ds-remote/session/bind',
   sessions: '/dsh-worktree-groups/ds-remote/sessions',
   sessionCreate: '/dsh-worktree-groups/ds-remote/session/create',
+  switchFull: remoteApi + '/switch-full',
+  worktreeBranches: remoteApi + '/worktree/branches',
+  worktreeCreate: remoteApi + '/worktree/create',
+  worktreeRemove: remoteApi + '/worktree/remove',
+  workspaceRename: remoteApi + '/workspace/rename',
+  workspaceArchive: remoteApi + '/workspace/archive',
+  workspaceUnarchive: remoteApi + '/workspace/unarchive',
+  sessionArchive: remoteApi + '/session/archive',
+  sessionUnarchive: remoteApi + '/session/unarchive',
+  sessionRename: remoteApi + '/session/rename',
+  sessionPin: remoteApi + '/session/pin',
+  sessionFork: remoteApi + '/session/fork',
 } as const
 
-type HostPhase = 'disconnected' | 'connecting' | 'connected' | 'error'
+type HostPhase = 'discovering' | 'disconnected' | 'connecting' | 'connected' | 'error'
 type TreeMode = 'tier1' | 'tier2' | 'flat'
 
-interface HostRuntimeState {
+interface HostRuntimeState extends DsRemoteHostSummary {
   phase: HostPhase
   treeMode?: TreeMode
   projects?: ProjectNode[]
@@ -471,11 +558,42 @@ interface HostRuntimeState {
   errorCode?: string
 }
 
-interface DiscoveredHost {
+function sessionsInSnapshot(state: HostRuntimeState): SessionRow[] {
+  return [
+    ...(state.ungrouped ?? []),
+    ...(state.projects ?? []).flatMap(project => [
+      ...(project.flatSessions ?? []), ...(project.history ?? []), ...(project.worktrees ?? []).flatMap(worktree => worktree.sessions ?? []),
+    ]),
+  ]
+}
+
+interface DiscoveredHost extends Partial<DsRemoteHostSummary> {
   hostId: string
   name: string
   platform?: string
   online: boolean
+}
+
+function isDiscoveredHost(host: unknown): host is DiscoveredHost {
+  return host !== null && typeof host === 'object' && !Array.isArray(host) &&
+    'hostId' in host && typeof host.hostId === 'string' && host.hostId.trim().length > 0 &&
+    'name' in host && typeof host.name === 'string' &&
+    (!('platform' in host) || typeof host.platform === 'string')
+}
+
+interface HostRefresh {
+  request: Promise<HostRuntimeState | undefined>
+  afterMutation?: Promise<HostRuntimeState | undefined>
+  notify: boolean
+  explicit: boolean
+  previousDisconnectVersion?: string | null
+}
+
+interface HostFeedback {
+  message: string
+  undo?: () => Promise<void>
+  error?: boolean
+  requiresLegacyRoutes?: boolean
 }
 
 interface WorkspaceSessionState {
@@ -485,23 +603,77 @@ interface WorkspaceSessionState {
   error?: string
 }
 
-async function parseJsonResponse(res: Response): Promise<Record<string, Any>> {
+type RemoteResponse = Record<string, Any>
+type RouteDiscovery = { kind: 'unknown' | 'legacy' } | { kind: 'known'; routes: ReadonlySet<string> }
+
+function hasConnectedActions(state: Partial<HostRuntimeState> | undefined): boolean {
+  return (state?.connected === true || state?.phase === 'connected') &&
+    state.actions != null && typeof state.actions === 'object' && !Array.isArray(state.actions)
+}
+
+async function parseJsonResponse(res: Response, checkActionRoute = true): Promise<RemoteResponse> {
+  if (checkActionRoute && res.status === 404) return { ok: false, code: 'HOST_ROUTE_NOT_LOADED' }
   const text = await res.text()
-  if (text.trim() === '') {
-    if (res.status === 404) {
-      return {
-        ok: false,
-        code: 'HOST_ROUTE_NOT_LOADED',
-        message: '宿主尚未加载最新的 Remote 路由（HTTP 404），请重启 DSH 或在插件管理中重载 dsh-worktree-groups。',
-      }
-    }
-    return { ok: false, message: `宿主返回空响应（HTTP ${res.status}）` }
-  }
+  if (text.trim() === '') return { ok: false, code: 'EMPTY_RESPONSE', status: res.status }
   try {
-    return JSON.parse(text) as Record<string, Any>
-  } catch {
-    return { ok: false, message: `宿主返回非 JSON 响应（HTTP ${res.status}）` }
+    const value = JSON.parse(text)
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return res.ok ? value : { ...value, ok: false, status: res.status }
+    }
+  } catch { /* Malformed HTTP body. */ }
+  return { ok: false, code: 'INVALID_RESPONSE', status: res.status }
+}
+
+function remoteError(body: RemoteResponse, t: Translate, fallback = 'error.load'): string {
+  switch (body['code']) {
+    case 'HOST_ROUTE_NOT_LOADED': return t('dsRemote.restartRequired')
+    case 'EMPTY_RESPONSE': return t('dsRemote.emptyResponse', { status: body['status'] })
+    case 'INVALID_RESPONSE': return t('dsRemote.invalidResponse', { status: body['status'] })
+    case 'REMOTE_PLUGIN_UNAVAILABLE': return t('dsRemote.pluginUnavailable')
+    case 'REMOTE_NOT_SIGNED_IN': return t('dsRemote.notSignedIn')
+    default: return body['error'] || body['message'] || t(fallback)
   }
+}
+
+function hasSessionReceipt(body: RemoteResponse): boolean {
+  return typeof body['sessionId'] === 'string' && body['sessionId'].trim() !== ''
+}
+
+function bindingErrorMessage(body: RemoteResponse, t: Translate): string {
+  const message = body['bindingError']
+  return typeof message === 'string' && message.trim() ? message : t('dsRemote.bindFailed')
+}
+
+function bindNeedsConnection(body: RemoteResponse): boolean {
+  // The bridge uses REMOTE_CALL_FAILED for both disconnects and permanent refusals.
+  return body['nativeRouting'] === false && (
+    body['message'] === '目标远端主机未建立持久连接' ||
+    (body['ok'] === true && body['hasLiveGateway'] === false)
+  )
+}
+
+function bareSessionId(id: string): string {
+  return id.replace(/^session-/, '')
+}
+
+function sameSessionId(first: string, second?: string): boolean {
+  return second !== undefined && bareSessionId(first) === bareSessionId(second)
+}
+
+function scopedRemoteLiveEntries(
+  sessions: Readonly<Record<string, Record<string, unknown>>> | undefined,
+  hostId: string,
+  nativeTarget: RemoteSessionTarget | null,
+): Record<string, Record<string, unknown>> {
+  return Object.fromEntries(Object.entries(sessions ?? {}).filter(([id, entry]) => {
+    if (!entry) return false
+    if (entry['hostId'] !== undefined) return entry['hostId'] === hostId
+    return nativeTarget?.hostId === hostId && sameSessionId(id, nativeTarget.sessionId)
+  }))
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 async function postJson(url: string, body: Record<string, unknown>): Promise<Record<string, Any>> {
@@ -513,9 +685,34 @@ async function postJson(url: string, body: Record<string, unknown>): Promise<Rec
   return parseJsonResponse(res)
 }
 
-async function getJson(url: string): Promise<Record<string, Any>> {
-  const res = await fetch(url, { method: 'GET', cache: 'no-store' })
-  return parseJsonResponse(res)
+function readBrowserStorage(): Storage | undefined {
+  try { return typeof localStorage === 'undefined' ? undefined : localStorage } catch { return undefined }
+}
+
+const disconnectVersionPrefix = REMOTE_UI_KEY + ':disconnect:'
+const reconnectVersionPrefix = REMOTE_UI_KEY + ':reconnect:'
+
+function readConnectionVersion(key: string): string | null {
+  try { return readBrowserStorage()?.getItem(key) ?? null } catch { return null }
+}
+
+function hostRuntime(st: Record<string, Any>, phase: HostPhase = 'connected'): HostRuntimeState {
+  return {
+    ...st,
+    phase,
+    connected: st['connected'] === true || (st['connected'] === undefined && phase === 'connected'),
+    tier: st['tier'] === 1 || st['tier'] === 2 ? st['tier'] : null,
+    ...(st['treeMode'] === undefined && phase === 'connected' ? { treeMode: 'flat' } : {}),
+    workspaces: Array.isArray(st['workspaces']) ? st['workspaces'] : [],
+  }
+}
+
+const disconnectedRuntime: HostRuntimeState = { phase: 'disconnected', connected: false, tier: null, workspaces: [] }
+const fallbackT = createT()
+
+async function copyRemoteText(text: string): Promise<void> {
+  if (typeof P.writeClipboard === 'function') await P.writeClipboard(text)
+  else await navigator.clipboard.writeText(text)
 }
 
 function isDocumentFullRemote(): boolean {
@@ -527,6 +724,7 @@ function statusDotColor(phase: HostPhase): string {
   switch (phase) {
     case 'connected':
       return 'var(--dsw-alias-state-success-primary, #22C55E)'
+    case 'discovering':
     case 'connecting':
       return 'var(--dsw-alias-state-warning-primary, #F59E0B)'
     case 'error':
@@ -555,6 +753,14 @@ function fallbackWorkspaceIdForProject(proj: ProjectNode, workspaceByPath?: Reco
   return ''
 }
 
+function pathForProject(proj: ProjectNode & { repoPath?: string; path?: string }, rt: HostRuntimeState, workspaceId: string): string | undefined {
+  const workspacePath = rt.workspaces.find(ws => ws.backend === 'harness' && ws.workspaceId === workspaceId)?.path
+  const indexedPath = Object.keys(rt.workspaceByPath ?? {}).find(path => rt.workspaceByPath?.[path] === workspaceId)
+  const mainWorktreePath = proj.worktrees.find(worktree => worktree.isMain)?.path
+  return [proj.mainPath, proj.repoPath, proj.path, mainWorktreePath, workspacePath, indexedPath]
+    .find(path => typeof path === 'string' && path.trim() !== '')
+}
+
 function projectHasRunning(proj: ProjectNode): boolean {
   if (proj.flatSessions.some((s) => s.running)) return true
   if (proj.history.some((s) => s.running)) return true
@@ -562,6 +768,9 @@ function projectHasRunning(proj: ProjectNode): boolean {
 }
 
 export interface DsRemoteSectionsProps {
+  readonly t?: Translate
+  readonly onRemoteMenuOpen?: () => void
+  readonly closeMenuSignal?: number
   readonly searchQuery: string
   readonly activeSessionId?: string
   readonly liveSessionsById?: Readonly<Record<string, Record<string, unknown>>>
@@ -570,18 +779,38 @@ export interface DsRemoteSectionsProps {
 }
 
 export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
+  const t = props.t ?? fallbackT
   const { searchQuery, activeSessionId, liveSessionsById, onOpenNativeRemoteSession, onOpenRemoteSession } = props
 
   const [fullRemoteMode, setFullRemoteMode] = useState<boolean>(() => isDocumentFullRemote())
-  const [pinnedHosts, setPinnedHosts] = useState<PinnedRemoteHost[]>(() =>
-    loadPinnedRemoteHosts(typeof localStorage !== 'undefined' ? localStorage : undefined),
-  )
+  const fullRemoteModeRef = useRef(fullRemoteMode)
+  fullRemoteModeRef.current = fullRemoteMode
+  const [pinnedStore] = useState(() => createPinnedRemoteHostsStorage(readBrowserStorage()))
+  const [pinnedHosts, setPinnedHosts] = useState(pinnedStore.read)
+  const [discovering, setDiscovering] = useState(() => pinnedHosts.length > 0)
   const [runtimeByHost, setRuntimeByHost] = useState<Record<string, HostRuntimeState>>({})
-  const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>({})
+  const [uiStore] = useState(() => createRemoteUiStorage(readBrowserStorage()))
+  const [ui, setUi] = useState(() => uiStore.read())
+  const [explicitlyDisconnected] = useState(() => new Set(
+    Object.keys(ui.hosts).filter(hostId => ui.hosts[hostId]?.connectionIntent === 'disconnect'),
+  ))
   const [wsSessions, setWsSessions] = useState<Record<string, WorkspaceSessionState>>({})
-  const [expandSteps, setExpandSteps] = useState<Record<string, number>>({})
-  const [menuHostId, setMenuHostId] = useState<string | null>(null)
-  const [creatingKey, setCreatingKey] = useState<string | null>(null)
+  const [feedbackByHost, setFeedbackByHost] = useState<Record<string, HostFeedback>>({})
+  const [activeArchive, setActiveArchive] = useState<Extract<RemoteMenuTarget, { kind: 'session' }> | null>(null)
+  const actionInFlight = useRef(new Set<string>())
+  const [removeWorktree, setRemoveWorktree] = useState<Extract<RemoteMenuTarget, { kind: 'worktree' }> | null>(null)
+  const [createWorktree, setCreateWorktree] = useState<Extract<RemoteMenuTarget, { kind: 'project' }> | null>(null)
+  const [rename, setRename] = useState<Extract<RemoteMenuTarget, { kind: 'workspace' | 'worktree' | 'session' }> | null>(null)
+  const [routeDiscovery, setRouteDiscovery] = useState<RouteDiscovery>({ kind: 'unknown' })
+  const routeDiscoveryRef = useRef(routeDiscovery)
+  const connectedActionsSeen = useRef(false)
+  const supportedRoutes = routeDiscovery.kind === 'known' ? routeDiscovery.routes : undefined
+  const probingRoutes = useRef(false)
+  const [menu, setMenu] = useState<{ target: RowMenuTarget; anchor: MenuAnchor } | null>(null)
+  const [creating, setCreating] = useState<ReadonlySet<string>>(() => new Set())
+  const [unopenedSessions, setUnopenedSessions] = useState<ReadonlyMap<string, ReadonlySet<string>>>(() => new Map())
+  const creatingRef = useRef(new Set<string>())
+  const lastNativeTarget = useRef<RemoteSessionTarget | null>(null)
   const [activeSession, setActiveSession] = useState<RemoteSessionTarget | null>(() =>
     sharedRemoteViewStore.getActive(),
   )
@@ -591,13 +820,21 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   const [pickerError, setPickerError] = useState<string | null>(null)
   const [discoveredHosts, setDiscoveredHosts] = useState<DiscoveredHost[]>([])
 
-  const menuRef = useRef<HTMLDivElement | null>(null)
+  const restoredHosts = useRef(new Set<string>())
+  const pinnedHostsRef = useRef(pinnedHosts)
+  pinnedHostsRef.current = pinnedHosts
+  const hostsReadSeqRef = useRef(0)
+  const appliedHostsReadSeqRef = useRef(0)
+  const appliedKnownRoutesSeqRef = useRef(0)
   const connectSeqRef = useRef<Record<string, number>>({})
   const runtimeByHostRef = useRef<Record<string, HostRuntimeState>>(runtimeByHost)
   runtimeByHostRef.current = runtimeByHost
   const liveSessionsByIdRef = useRef<Readonly<Record<string, Record<string, unknown>>> | undefined>(liveSessionsById)
   liveSessionsByIdRef.current = liveSessionsById
-  const inFlightSilentRef = useRef<Record<string, boolean>>({})
+  const connections = useRef(new Map<string, HostRefresh>())
+  const mounted = useRef(true)
+  const disconnects = useRef(new Map<string, Promise<void>>())
+  const localDisconnectVersions = useRef(new Map<string, string>())
   const lastSilentRefreshAtRef = useRef<Record<string, number>>({})
   const prevLiveFlagsRef = useRef<Record<string, { blank?: boolean; running?: boolean }>>({})
   const prevActiveSessionIdRef = useRef<string | undefined>(activeSessionId)
@@ -618,33 +855,119 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     return () => observer.disconnect()
   }, [])
 
-  useEffect(() => {
-    if (menuHostId === null || typeof document === 'undefined') return
-    const onDown = (ev: MouseEvent) => {
-      if (menuRef.current !== null && ev.target instanceof Node && menuRef.current.contains(ev.target)) return
-      setMenuHostId(null)
+  useEffect(() => { setMenu(null) }, [props.closeMenuSignal])
+
+  const feedback = useCallback((hostId: string, message: string, options: Omit<HostFeedback, 'message'> = {}) => {
+    setFeedbackByHost(prev => ({ ...prev, [hostId]: { message, ...options } }))
+  }, [])
+  const dismissFeedback = (hostId: string) => setFeedbackByHost(prev => {
+    const next = { ...prev }
+    delete next[hostId]
+    return next
+  })
+
+  const updateRouteDiscovery = useCallback((discovery: RouteDiscovery) => {
+    routeDiscoveryRef.current = discovery
+    setRouteDiscovery(discovery)
+  }, [])
+
+  const noteConnectedActions = useCallback(() => {
+    connectedActionsSeen.current = true
+    if (routeDiscoveryRef.current.kind === 'legacy') updateRouteDiscovery({ kind: 'unknown' })
+  }, [updateRouteDiscovery])
+
+  const applyHostsRouteDiscovery = useCallback((res: RemoteResponse, hosts: DiscoveredHost[], seq: number) => {
+    const routes: unknown = res['supportedRoutes']
+    if (Array.isArray(routes) && routes.every(route => typeof route === 'string' && route.trim().startsWith('/'))) {
+      if (seq <= appliedKnownRoutesSeqRef.current) return 'unknown'
+      appliedKnownRoutesSeqRef.current = seq
+      appliedHostsReadSeqRef.current = Math.max(appliedHostsReadSeqRef.current, seq)
+      updateRouteDiscovery({ kind: 'known', routes: new Set(routes.map(route => route.trim())) })
+      return 'known'
     }
-    document.addEventListener('mousedown', onDown)
-    return () => document.removeEventListener('mousedown', onDown)
-  }, [menuHostId])
+    if (seq <= appliedHostsReadSeqRef.current) return 'unknown'
+    const states: Record<string, Partial<HostRuntimeState>> = res['states'] ?? {}
+    if (Object.values(states).some(hasConnectedActions) || hosts.some(hasConnectedActions)) {
+      appliedHostsReadSeqRef.current = seq
+      noteConnectedActions()
+    }
+    if (routeDiscoveryRef.current.kind !== 'known' && !connectedActionsSeen.current &&
+      res['ok'] === true && routes === undefined && Array.isArray(res['hosts']) &&
+      hosts.length === res['hosts'].length) {
+      appliedHostsReadSeqRef.current = seq
+      if (routeDiscoveryRef.current.kind !== 'legacy') updateRouteDiscovery({ kind: 'legacy' })
+      return 'legacy'
+    }
+    return 'unknown'
+  }, [noteConnectedActions, updateRouteDiscovery])
+
+  const readHosts = useCallback(async (isCurrent?: () => boolean) => {
+    const seq = ++hostsReadSeqRef.current
+    const response = await parseJsonResponse(await fetch(API.hosts, { method: 'GET', cache: 'no-store' }), false)
+    const rawHosts: unknown = response['hosts']
+    const hosts = Array.isArray(rawHosts) ? rawHosts.filter(isDiscoveredHost) : []
+    const discovery = mounted.current && (isCurrent?.() ?? true)
+      ? applyHostsRouteDiscovery(response, hosts, seq)
+      : 'unknown'
+    return { response, hosts, discovery, seq }
+  }, [applyHostsRouteDiscovery])
+
+  const probeHostRoutes = useCallback(() => {
+    if (routeDiscoveryRef.current.kind !== 'unknown' || probingRoutes.current) return
+    probingRoutes.current = true
+    void readHosts()
+      .catch(() => { /* A failed probe leaves discovery unknown. */ })
+      .finally(() => { probingRoutes.current = false })
+  }, [readHosts])
+
+  const ensureActionRoute = (route: string) => {
+    if (supportedRoutes && route !== API.workspaceOpen && !supportedRoutes.has(route)) throw new Error(t('dsRemote.restartRequired'))
+  }
+
+  const postAction = async (hostId: string, route: string, body: Record<string, unknown> = {}) => {
+    ensureActionRoute(route)
+    const result = await postJson(route, { ...body, hostId })
+    if (result['code'] === 'HOST_ROUTE_NOT_LOADED') throw new Error(t('dsRemote.restartRequired'))
+    return result
+  }
+
+  const requireSuccess = (body: RemoteResponse, fallback?: string) => {
+    if (body['ok'] !== true) throw new Error(remoteError(body, t, fallback))
+  }
+
+  const closeMenu = () => {
+    menu?.anchor.trigger.focus()
+    setMenu(null)
+  }
+
+  const openRowMenu = (target: RowMenuTarget): OpenRowMenu => anchor => {
+    props.onRemoteMenuOpen?.()
+    setMenu({ target, anchor })
+    probeHostRoutes()
+  }
 
   const updatePinned = useCallback((updater: (prev: PinnedRemoteHost[]) => PinnedRemoteHost[]) => {
-    setPinnedHosts((prev) => {
-      const next = updater(prev)
-      savePinnedRemoteHosts(typeof localStorage !== 'undefined' ? localStorage : undefined, next)
-      return next
-    })
-  }, [])
+    setPinnedHosts(pinnedStore.update(updater))
+  }, [pinnedStore])
 
-  const toggleNode = useCallback((nodeKey: string) => {
-    setExpandedNodes((prev) => {
-      const nextOpen = prev[nodeKey] !== true
-      if (!nextOpen) {
-        setExpandSteps((steps) => ({ ...steps, [nodeKey]: 0 }))
-      }
-      return { ...prev, [nodeKey]: nextOpen }
+  const updateHostUi = useCallback((hostId: string, update: (host: RemoteUiHost) => RemoteUiHost) => {
+    setUi(uiStore.updateHost(hostId, update))
+  }, [uiStore])
+
+  const backendOf = (backend: string): RemoteUiBackend => backend === 'harness' || backend === 'codex' ? backend : 'acp'
+  const flatNodeKey = (ws: RemoteWorkspaceItem) => 'workspace:' + remoteWorkspaceKey(ws.backend, ws.workspaceId)
+  const nodeState = (hostId: string, backend: string, nodeKey: string) => ui.hosts[hostId]?.backends?.[backendOf(backend)]?.nodes[nodeKey]
+  const updateNode = (hostId: string, backend: string, nodeKey: string, patch: Partial<RemoteUiNode>) => {
+    const key = backendOf(backend)
+    updateHostUi(hostId, host => {
+      const nodes = host.backends?.[key]?.nodes ?? {}
+      return { ...host, backends: { ...host.backends, [key]: { nodes: { ...nodes, [nodeKey]: { ...nodes[nodeKey], ...patch } } } } }
     })
-  }, [])
+  }
+  const toggleNode = (hostId: string, backend: string, nodeKey: string) => {
+    const collapsed = nodeState(hostId, backend, nodeKey)?.collapsed === false
+    updateNode(hostId, backend, nodeKey, { collapsed, ...(collapsed ? { expandLevel: 0 } : {}) })
+  }
 
   const loadWorkspaceSessions = useCallback(async (hostId: string, ws: RemoteWorkspaceItem) => {
     const key = `${hostId}|${remoteWorkspaceKey(ws.backend, ws.workspaceId)}`
@@ -672,7 +995,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
             loading: false,
             loaded: true,
             sessions: prev[key]?.sessions ?? [],
-            error: typeof res['message'] === 'string' ? res['message'] : '加载会话失败',
+            error: remoteError(res, t, 'dsRemote.listSessionsFailed'),
           },
         }))
       }
@@ -687,112 +1010,173 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         },
       }))
     }
-  }, [])
+  }, [t])
 
-  const connectHost = useCallback(
-    async (hostId: string, options?: { silent?: boolean }) => {
-      const silent = options?.silent === true
-      const seq = (connectSeqRef.current[hostId] ?? 0) + 1
-      connectSeqRef.current[hostId] = seq
+  const connectHost = useCallback(function connect(hostId: string, options?: { silent?: boolean; afterMutation?: boolean; notify?: boolean; followStorage?: boolean }): Promise<HostRuntimeState | undefined> {
+    if (fullRemoteModeRef.current || isDocumentFullRemote()) return Promise.resolve(undefined)
+    const silent = options?.silent === true
+    const disconnectVersionKey = disconnectVersionPrefix + hostId
+    const reconnectVersionKey = reconnectVersionPrefix + hostId
+    const disconnectVersion = readConnectionVersion(disconnectVersionKey)
+    const wasExplicitlyDisconnected = uiStore.read().hosts[hostId]?.connectionIntent === 'disconnect'
+    if (silent && wasExplicitlyDisconnected) return Promise.resolve(undefined)
+    const pending = connections.current.get(hostId)
+    if (pending) {
+      if (options?.afterMutation) {
+        const seq = connectSeqRef.current[hostId]
+        pending.afterMutation ??= pending.request.then(() => {
+          if (connectSeqRef.current[hostId] === seq) return connect(hostId, { silent: true, notify: pending.notify })
+        })
+        return pending.afterMutation
+      }
+      pending.notify ||= options?.notify === true || !silent
+      pending.explicit ||= !silent
+      return pending.afterMutation ?? pending.request
+    }
 
-      if (!silent) {
-        setRuntimeByHost((prev) => ({
-          ...prev,
-          [hostId]: {
-            phase: 'connecting',
-            workspaces: prev[hostId]?.workspaces ?? [],
-            ...(prev[hostId]?.treeMode !== undefined ? { treeMode: prev[hostId]!.treeMode } : {}),
-            ...(prev[hostId]?.projects !== undefined ? { projects: prev[hostId]!.projects } : {}),
-            ...(prev[hostId]?.ungrouped !== undefined ? { ungrouped: prev[hostId]!.ungrouped } : {}),
-            ...(prev[hostId]?.workspaceByPath !== undefined ? { workspaceByPath: prev[hostId]!.workspaceByPath } : {}),
-            ...(prev[hostId]?.archivedSessionIds !== undefined
-              ? { archivedSessionIds: prev[hostId]!.archivedSessionIds }
-              : {}),
-          },
-        }))
-        updatePinned((prev) => togglePinnedHostCollapsed(prev, hostId, false))
+    if (!silent && disconnectVersion !== null) {
+      // Share in-flight reconnect intent without making other tabs hydrate before success.
+      try { readBrowserStorage()?.setItem(reconnectVersionKey, disconnectVersion) } catch {
+        // Local requests can still proceed without shared storage.
       }
-      if (silent) {
-        inFlightSilentRef.current[hostId] = true
-        lastSilentRefreshAtRef.current[hostId] = Date.now()
+    }
+    const seq = (connectSeqRef.current[hostId] ?? 0) + 1
+    connectSeqRef.current[hostId] = seq
+    const wasConnected = runtimeByHostRef.current[hostId]?.phase === 'connected'
+    if (!wasConnected) {
+      setRuntimeByHost(prev => ({ ...prev, [hostId]: { ...(prev[hostId] ?? disconnectedRuntime), phase: 'connecting', connected: false } }))
+    }
+    const entry: HostRefresh = {
+      request: Promise.resolve(undefined),
+      notify: options?.notify === true || !silent || !wasConnected,
+      explicit: !silent,
+      previousDisconnectVersion: wasExplicitlyDisconnected ? disconnectVersion : undefined,
+    }
+    const current = () => mounted.current && !fullRemoteModeRef.current && !isDocumentFullRemote()
+      && connectSeqRef.current[hostId] === seq
+      && (wasExplicitlyDisconnected ? disconnectVersion === readConnectionVersion(disconnectVersionKey) : uiStore.read().hosts[hostId]?.connectionIntent !== 'disconnect')
+    const fail = (message: string, lostConnection = false) => {
+      if (!current()) return
+      if (!wasConnected || lostConnection) {
+        setRuntimeByHost(prev => ({ ...prev, [hostId]: { ...(prev[hostId] ?? disconnectedRuntime), phase: 'error', connected: false } }))
       }
+      if (entry.notify) feedback(hostId, message, { error: true })
+    }
+    lastSilentRefreshAtRef.current[hostId] = Date.now()
+    entry.request = (async () => {
       try {
-        const res = await postJson(API.connect, { hostId })
-        if (connectSeqRef.current[hostId] !== seq) return
-        const st = res['state'] as Record<string, Any> | undefined
-        if (res['ok'] === true && st !== undefined) {
-          const rawProjects = Array.isArray(st['projects']) ? (st['projects'] as ProjectNode[]) : undefined
-          const rawUngrouped = Array.isArray(st['ungrouped']) ? (st['ungrouped'] as SessionRow[]) : undefined
-          const merged =
-            rawProjects !== undefined || rawUngrouped !== undefined
-              ? applyRemoteLiveSessions(rawProjects ?? [], rawUngrouped ?? [], liveSessionsByIdRef.current)
-              : undefined
-          setRuntimeByHost((prev) => ({
-            ...prev,
-            [hostId]: {
-              phase: 'connected',
-              treeMode:
-                st['treeMode'] === 'tier1' || st['treeMode'] === 'tier2' || st['treeMode'] === 'flat'
-                  ? (st['treeMode'] as TreeMode)
-                  : 'flat',
-              ...(rawProjects !== undefined ? { projects: merged!.projects } : {}),
-              ...(rawUngrouped !== undefined ? { ungrouped: merged!.ungrouped } : {}),
-              ...(st['workspaceByPath'] !== null && typeof st['workspaceByPath'] === 'object'
-                ? { workspaceByPath: st['workspaceByPath'] as Record<string, string> }
-                : {}),
-              ...(Array.isArray(st['archivedSessionIds'])
-                ? { archivedSessionIds: st['archivedSessionIds'] as string[] }
-                : {}),
-              workspaces: Array.isArray(st['workspaces']) ? (st['workspaces'] as RemoteWorkspaceItem[]) : [],
-            },
-          }))
+        const disconnecting = disconnects.current.get(hostId)
+        if (disconnecting) await disconnecting
+        if (!current()) return
+        let res
+        if (options?.followStorage) {
+          // Storage announces a completed connect. Only read the server snapshot here so
+          // a restart or another handshake cannot turn this notification into a competing POST.
+          const deadline = Date.now() + 50_000
+          for (;;) {
+            if (!current()) return
+            const { response: hosts, hosts: summaries } = await readHosts(current)
+            if (!current()) return
+            if (hosts['globalMode'] === 'remote') {
+              setFullRemoteMode(true)
+              return
+            }
+            const summary = summaries.find(host => host.hostId === hostId)
+            const snapshot = hosts['states']?.[hostId]
+            if (snapshot?.phase === 'connected' || (snapshot?.connected ?? summary?.connected)) {
+              res = { ok: true, state: { ...summary, ...snapshot } }
+              break
+            }
+            if (snapshot?.phase !== 'connecting') {
+              if (hosts['ok'] !== true) throw new Error(remoteError(hosts, t, 'dsRemote.listHostsFailed'))
+              setRuntimeByHost(prev => ({ ...prev, [hostId]: disconnectedRuntime }))
+              return
+            }
+            if (Date.now() >= deadline) throw new Error(t('dsRemote.connectFailed'))
+            await new Promise<void>(resolve => setTimeout(resolve, 500))
+          }
         } else {
-          // 静默刷新且服务端仍报告 connected 时，保持已连接态不闪烁
-          if (silent && st?.['phase'] === 'connected') return
-          const msg =
-            res['code'] === 'REMOTE_PLUGIN_UNAVAILABLE'
-              ? '未检测到 ds-harness-remote 插件，请先安装并启用'
-              : res['code'] === 'REMOTE_NOT_SIGNED_IN'
-                ? '请先在左侧 Remote 面板登录 ds-harness-remote'
-                : typeof res['message'] === 'string'
-                  ? res['message']
-                  : '连接失败'
-          setRuntimeByHost((prev) => ({
-            ...prev,
-            [hostId]: {
-              ...(prev[hostId] ?? { workspaces: [] }),
-              phase: 'error',
-              workspaces: Array.isArray(st?.['workspaces'])
-                ? (st['workspaces'] as RemoteWorkspaceItem[])
-                : (prev[hostId]?.workspaces ?? []),
-              error: msg,
-              ...(typeof res['code'] === 'string' ? { errorCode: res['code'] } : {}),
-            },
-          }))
+          res = await postJson(API.connect, { hostId })
         }
-      } catch (err) {
-        if (connectSeqRef.current[hostId] !== seq) return
-        if (silent) return
-        setRuntimeByHost((prev) => ({
-          ...prev,
-          [hostId]: {
-            ...(prev[hostId] ?? { workspaces: [] }),
-            phase: 'error',
-            workspaces: prev[hostId]?.workspaces ?? [],
-            error: err instanceof Error ? err.message : String(err),
-          },
-        }))
+        if (!current()) {
+          const replacement = connections.current.get(hostId)
+          const latestDisconnect = readConnectionVersion(disconnectVersionKey)
+          const expectedConnectionGen = res['connectionGen']
+          if (!options?.followStorage && res['ok'] === true && (replacement === undefined || replacement === entry)
+            && uiStore.read().hosts[hostId]?.connectionIntent === 'disconnect'
+            && latestDisconnect !== null && latestDisconnect !== disconnectVersion
+            && localDisconnectVersions.current.get(hostId) !== latestDisconnect
+            && readConnectionVersion(reconnectVersionKey) !== latestDisconnect) {
+            // The stale POST may have connected after the newer disconnect was processed.
+            if (mounted.current) setRuntimeByHost(prev => ({ ...prev, [hostId]: disconnectedRuntime }))
+            // An older server without a generation cannot safely compensate this response.
+            if (typeof expectedConnectionGen === 'number' && Number.isSafeInteger(expectedConnectionGen) && expectedConnectionGen > 0) {
+              await postJson(API.disconnect, { hostId, expectedConnectionGen })
+            }
+          }
+          return
+        }
+        const st = res['state']
+        if (res['ok'] === true && st) {
+          const snapshot = hostRuntime(st)
+          if (hasConnectedActions(snapshot)) noteConnectedActions()
+          if (snapshot.connected) probeHostRoutes()
+          if (!options?.followStorage && entry.explicit && snapshot.connected) {
+            // A following tab must be able to hydrate the acknowledged connection with GET /hosts.
+            explicitlyDisconnected.delete(hostId)
+            updateHostUi(hostId, host => ({ ...host, connectionIntent: 'connect', collapsed: false }))
+          }
+          if (entry.afterMutation) return snapshot
+          const next = { ...snapshot }
+          const merged = applyRemoteLiveSessions(next.projects ?? [], next.ungrouped ?? [], scopedRemoteLiveEntries(liveSessionsByIdRef.current, hostId, lastNativeTarget.current))
+          if (next.projects) next.projects = merged.projects
+          if (next.ungrouped) next.ungrouped = merged.ungrouped
+          setRuntimeByHost(prev => ({ ...prev, [hostId]: next }))
+          return snapshot
+        } else if (!entry.afterMutation) {
+          const lostConnection = st?.['phase'] === 'disconnected' || st?.['phase'] === 'error'
+          fail(remoteError(res, t, 'dsRemote.connectFailed'), lostConnection)
+        }
+      } catch (error) {
+        if (!entry.afterMutation) fail(errorText(error))
       } finally {
-        if (silent) {
-          inFlightSilentRef.current[hostId] = false
-        }
+        if (connections.current.get(hostId) === entry) connections.current.delete(hostId)
       }
-    },
-    [updatePinned],
-  )
+    })()
+    connections.current.set(hostId, entry)
+    return entry.request
+  }, [feedback, t, uiStore, updateHostUi, explicitlyDisconnected, noteConnectedActions, probeHostRoutes, readHosts])
 
   useEffect(() => {
+    if (typeof window === 'undefined') return
+    const sync = (event: StorageEvent) => {
+      if (event.storageArea && event.storageArea !== readBrowserStorage()) return
+      if (event.key === PINNED_REMOTE_HOSTS_KEY || event.key === null) setPinnedHosts(pinnedStore.read())
+      const disconnectHostId = event.key?.startsWith(disconnectVersionPrefix) ? event.key.slice(disconnectVersionPrefix.length) : undefined
+      if (event.key !== REMOTE_UI_KEY && event.key !== null && disconnectHostId === undefined) return
+      const next = uiStore.read()
+      setUi(next)
+      for (const { hostId } of pinnedHostsRef.current) {
+        if (disconnectHostId !== undefined && disconnectHostId !== hostId) continue
+        if (next.hosts[hostId]?.connectionIntent === 'disconnect') {
+          explicitlyDisconnected.add(hostId)
+          const pending = connections.current.get(hostId)
+          if (pending?.previousDisconnectVersion !== undefined && pending.previousDisconnectVersion === readConnectionVersion(disconnectVersionPrefix + hostId)) continue
+          if (connections.current.delete(hostId)) connectSeqRef.current[hostId] = (connectSeqRef.current[hostId] ?? 0) + 1
+          setRuntimeByHost(prev => prev[hostId] === disconnectedRuntime ? prev : { ...prev, [hostId]: disconnectedRuntime })
+        } else if (explicitlyDisconnected.delete(hostId)) {
+          void connectHost(hostId, { silent: true, followStorage: true })
+        }
+      }
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+  }, [uiStore, pinnedStore, connectHost, explicitlyDisconnected])
+
+  useEffect(() => {
+    mounted.current = true
     return () => {
+      mounted.current = false
       for (const timerId of refreshTimersRef.current) {
         clearTimeout(timerId)
       }
@@ -806,7 +1190,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
       const timerId = setTimeout(() => {
         refreshTimersRef.current = refreshTimersRef.current.filter((id) => id !== timerId)
         if (runtimeByHostRef.current[hostId]?.phase !== 'connected') return
-        if (inFlightSilentRef.current[hostId] === true) return
+        if (connections.current.has(hostId)) return
         void connectHost(hostId, { silent: true })
       }, delayMs) as unknown as number
       refreshTimersRef.current.push(timerId)
@@ -817,7 +1201,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   // 1. 将宿主 sessionsSnapshot.byId 实时状态叠加并回写至 runtimeByHost，
   //    同时在远端会话从 blank -> 非空白 或 running -> 结束时触发静默刷新同步远端标题。
   useEffect(() => {
-    if (liveSessionsById === undefined || liveSessionsById === null) return
+    if (fullRemoteMode || liveSessionsById === undefined) return
 
     setRuntimeByHost((prev) => {
       let next: Record<string, HostRuntimeState> | undefined
@@ -826,7 +1210,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         if (!Array.isArray(rt.projects) && !Array.isArray(rt.ungrouped)) continue
         const curProjects = rt.projects ?? []
         const curUngrouped = rt.ungrouped ?? []
-        const patched = applyRemoteLiveSessions(curProjects, curUngrouped, liveSessionsById)
+        const patched = applyRemoteLiveSessions(curProjects, curUngrouped, scopedRemoteLiveEntries(liveSessionsById, hostId, lastNativeTarget.current))
         if (patched.projects === curProjects && patched.ungrouped === curUngrouped) continue
         next ??= { ...prev }
         next[hostId] = {
@@ -840,40 +1224,41 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
 
     for (const [id, entry] of Object.entries(liveSessionsById)) {
       if (entry === null || typeof entry !== 'object') continue
-      const hostId = findRemoteHostForSession(runtimeByHostRef.current, id)
+      const nativeTarget = lastNativeTarget.current
+      const hostId = typeof entry['hostId'] === 'string' ? entry['hostId'] : nativeTarget && sameSessionId(id, nativeTarget.sessionId) ? nativeTarget.hostId : undefined
       if (hostId === undefined) continue
       const curBlank = typeof entry['blank'] === 'boolean' ? entry['blank'] : undefined
       const curRunning = typeof entry['running'] === 'boolean' ? entry['running'] : undefined
-      const prevFlags = prevLiveFlagsRef.current[id]
+      const flagKey = JSON.stringify([hostId, id])
+      const prevFlags = prevLiveFlagsRef.current[flagKey]
       if (prevFlags?.blank === true && curBlank === false) {
         scheduleSilentRefresh(hostId, 2500)
       }
       if (prevFlags?.running === true && curRunning === false) {
         scheduleSilentRefresh(hostId, 350)
       }
-      prevLiveFlagsRef.current[id] = {
+      prevLiveFlagsRef.current[flagKey] = {
         ...(curBlank !== undefined ? { blank: curBlank } : {}),
         ...(curRunning !== undefined ? { running: curRunning } : {}),
       }
     }
-  }, [liveSessionsById, scheduleSilentRefresh])
+  }, [fullRemoteMode, liveSessionsById, scheduleSilentRefresh])
 
   // 2. 从远端会话切换到其他会话时，静默刷新原远端主机树，确保远端标题与非空白状态落盘同步。
   useEffect(() => {
     const prevId = prevActiveSessionIdRef.current
     prevActiveSessionIdRef.current = activeSessionId
-    if (prevId === undefined || prevId === activeSessionId) return
+    if (fullRemoteMode || prevId === undefined || prevId === activeSessionId) return
     const prevHostId = findRemoteHostForSession(runtimeByHostRef.current, prevId)
-    if (prevHostId !== undefined && !inFlightSilentRef.current[prevHostId]) {
+    if (prevHostId !== undefined && !connections.current.has(prevHostId)) {
       void connectHost(prevHostId, { silent: true })
     }
-  }, [activeSessionId, connectHost])
+  }, [activeSessionId, connectHost, fullRemoteMode])
 
   // 3. 当前激活的远端会话若仍为空白、无标题或运行中，按 4s 轻量轮询静默刷新，同步完成后自动停止。
-  const activeRemoteHostId = useMemo(
-    () => findRemoteHostForSession(runtimeByHost, activeSessionId),
-    [runtimeByHost, activeSessionId],
-  )
+  const activeRemoteHostId = lastNativeTarget.current && sameSessionId(lastNativeTarget.current.sessionId, activeSessionId)
+    ? lastNativeTarget.current.hostId
+    : findRemoteHostForSession(runtimeByHost, activeSessionId)
   const activeRemoteNeedsSync = useMemo(
     () =>
       activeRemoteHostId !== undefined &&
@@ -882,26 +1267,26 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   )
 
   useEffect(() => {
-    if (!activeRemoteNeedsSync || activeRemoteHostId === undefined) return
+    if (fullRemoteMode || !activeRemoteNeedsSync || activeRemoteHostId === undefined) return
     if (typeof setInterval !== 'function') return
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       if (runtimeByHostRef.current[activeRemoteHostId]?.phase !== 'connected') return
-      if (inFlightSilentRef.current[activeRemoteHostId] === true) return
+      if (connections.current.has(activeRemoteHostId)) return
       void connectHost(activeRemoteHostId, { silent: true })
     }, 4000)
     return () => clearInterval(timer)
-  }, [activeRemoteNeedsSync, activeRemoteHostId, connectHost])
+  }, [activeRemoteNeedsSync, activeRemoteHostId, connectHost, fullRemoteMode])
 
   // 4. 窗口重新聚焦时节流静默刷新已连接远端主机，同步远端机器上的改名/新会话。
   useEffect(() => {
-    if (typeof window === 'undefined') return
+    if (fullRemoteMode || typeof window === 'undefined') return
     const refreshConnected = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       const now = Date.now()
       for (const [hostId, rt] of Object.entries(runtimeByHostRef.current)) {
         if (rt.phase !== 'connected') continue
-        if (inFlightSilentRef.current[hostId] === true) continue
+        if (connections.current.has(hostId)) continue
         if (now - (lastSilentRefreshAtRef.current[hostId] ?? 0) < 5000) continue
         void connectHost(hostId, { silent: true })
       }
@@ -916,186 +1301,461 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         document.removeEventListener('visibilitychange', refreshConnected)
       }
     }
-  }, [connectHost])
+  }, [connectHost, fullRemoteMode])
 
-  const disconnectHost = useCallback(
-    async (hostId: string) => {
-      try {
-        await postJson(API.disconnect, { hostId })
-      } catch {
-        // 忽略网络错误
+  const disconnectHost = useCallback((hostId: string): Promise<void> => {
+    const pending = disconnects.current.get(hostId)
+    const seq = (connectSeqRef.current[hostId] ?? 0) + 1
+    connectSeqRef.current[hostId] = seq
+    connections.current.delete(hostId)
+    explicitlyDisconnected.add(hostId)
+    // A repeated disconnect can leave the serialized UI unchanged, so signal it separately.
+    try {
+      const version = crypto.getRandomValues(new Uint32Array(4)).join('.')
+      localDisconnectVersions.current.set(hostId, version)
+      readBrowserStorage()?.setItem(disconnectVersionPrefix + hostId, version)
+    } catch {
+      // This tab still cancels its local request when storage is unavailable.
+    }
+    updateHostUi(hostId, host => ({ ...host, connectionIntent: 'disconnect', collapsed: true }))
+    setRuntimeByHost(prev => ({ ...prev, [hostId]: disconnectedRuntime }))
+    if (pending) return pending
+    const request = postJson(API.disconnect, { hostId })
+      .then(result => {
+        if (result['ok'] !== true) throw new Error(remoteError(result, t, 'dsRemote.disconnectFailed'))
+      })
+      .catch(error => {
+        if (connectSeqRef.current[hostId] === seq) feedback(hostId, errorText(error), { error: true })
+      })
+      .finally(() => { disconnects.current.delete(hostId) })
+    disconnects.current.set(hostId, request)
+    return request
+  }, [feedback, t, updateHostUi, explicitlyDisconnected])
+
+  const pinnedHostIds = JSON.stringify(pinnedHosts.map(host => host.hostId))
+  useEffect(() => {
+    if (fullRemoteMode || pinnedHostIds === '[]') return
+    setDiscovering(true)
+    const startingSeq = { ...connectSeqRef.current }
+    let cancelled = false
+    const load = async () => {
+      const { response: res, hosts } = await readHosts(() => !cancelled)
+      if (cancelled) return
+      if (res['globalMode'] === 'remote' || isDocumentFullRemote()) { setFullRemoteMode(true); return }
+      setDiscoveredHosts(hosts)
+      const hydrated: Record<string, HostRuntimeState> = {}
+      for (const host of pinnedHostsRef.current) {
+        const id = host.hostId
+        if (connectSeqRef.current[id] !== startingSeq[id] || connections.current.has(id) || uiStore.read().hosts[id]?.connectionIntent === 'disconnect') continue
+        const summary = hosts.find(entry => entry.hostId === id)
+        const snapshot = res['states']?.[id]
+        const connected = snapshot?.connected ?? summary?.connected ?? snapshot?.phase === 'connected'
+        if (connected || snapshot?.phase === 'connected') {
+          hydrated[id] = hostRuntime({ ...summary, ...snapshot })
+          restoredHosts.current.add(id)
+        } else if (summary?.online && !restoredHosts.current.has(id)) {
+          restoredHosts.current.add(id)
+          void connectHost(id, { silent: true })
+        } else if (snapshot?.phase === 'disconnected' || snapshot?.phase === 'error') {
+          hydrated[id] = hostRuntime(snapshot, snapshot.phase)
+        }
+        if (res['ok'] !== true && !connected) feedback(id, remoteError(res, t, 'dsRemote.listHostsFailed'), { error: true })
       }
-      setRuntimeByHost((prev) => ({
-        ...prev,
-        [hostId]: { phase: 'disconnected', workspaces: [] },
-      }))
-      updatePinned((prev) => togglePinnedHostCollapsed(prev, hostId, true))
-    },
-    [updatePinned],
-  )
+      setRuntimeByHost(prev => ({ ...prev, ...hydrated }))
+      if (Object.values(hydrated).some(hasConnectedActions)) probeHostRoutes()
+    }
+    void load().catch(error => {
+      if (cancelled) return
+      for (const { hostId } of pinnedHostsRef.current) {
+        if (runtimeByHostRef.current[hostId]?.phase !== 'connected' && uiStore.read().hosts[hostId]?.connectionIntent !== 'disconnect') {
+          feedback(hostId, errorText(error), { error: true })
+        }
+      }
+    }).finally(() => { if (!cancelled) setDiscovering(false) })
+    return () => { cancelled = true }
+  }, [fullRemoteMode, pinnedHostIds, uiStore, connectHost, feedback, t, readHosts, probeHostRoutes])
 
   const openHostPicker = useCallback(async () => {
     setPickerOpen(true)
     setPickerLoading(true)
     setPickerError(null)
     try {
-      const res = await getJson(API.hosts)
+      const { response: res, hosts } = await readHosts()
       if (res['globalMode'] === 'remote') {
         setFullRemoteMode(true)
         setPickerOpen(false)
         return
       }
       if (res['ok'] === true && Array.isArray(res['hosts'])) {
-        setDiscoveredHosts(res['hosts'] as DiscoveredHost[])
+        setDiscoveredHosts(hosts)
       } else {
         setDiscoveredHosts([])
-        if (res['code'] === 'REMOTE_PLUGIN_UNAVAILABLE') {
-          setPickerError('未检测到 ds-harness-remote 插件，请先在插件管理中安装并启用。')
-        } else if (res['code'] === 'REMOTE_NOT_SIGNED_IN') {
-          setPickerError('尚未登录 ds-harness-remote，请先前往 Remote 面板登录账号。')
-        } else {
-          setPickerError(typeof res['message'] === 'string' ? res['message'] : '无法获取远程主机列表')
-        }
+        setPickerError(remoteError(res, t, 'dsRemote.listHostsFailed'))
       }
     } catch (err) {
       setPickerError(err instanceof Error ? err.message : String(err))
     } finally {
       setPickerLoading(false)
     }
-  }, [])
+  }, [t, readHosts])
 
-  const openTargetSession = useCallback(
-    async (target: RemoteSessionTarget) => {
-      if (target.backend === 'harness') {
-        try {
-          let bound = await postJson(API.sessionBind, {
-            hostId: target.hostId,
-            sessionId: target.sessionId,
-            ...(target.workspaceId !== '' ? { workspaceId: target.workspaceId } : {}),
-          })
-          // 若持久化连接曾断开导致 nativeRouting 为 false，自动重连一次后再绑定
-          if (bound['ok'] === true && bound['nativeRouting'] !== true) {
-            const reconnected = await postJson(API.connect, { hostId: target.hostId })
-            if (reconnected['ok'] === true) {
-              bound = await postJson(API.sessionBind, {
-                hostId: target.hostId,
-                sessionId: target.sessionId,
-                ...(target.workspaceId !== '' ? { workspaceId: target.workspaceId } : {}),
-              })
-            }
-          }
-        } catch {
-          // 即使绑定请求偶发异常，Harness 会话仍直接交由原生 DSH 会话窗口打开，绝不回退自绘面板
+  const canOpenNative = (hostId: string) =>
+    !fullRemoteModeRef.current && !isDocumentFullRemote() && uiStore.read().hosts[hostId]?.connectionIntent !== 'disconnect'
+
+  const openNative = (target: RemoteSessionTarget) => {
+    if (!canOpenNative(target.hostId)) throw new Error(t('dsRemote.bindFailed'))
+    const placeholder = target.blank && target.sessionTitle === t('dsRemote.newSession')
+    onOpenNativeRemoteSession(placeholder ? { ...target, sessionTitle: DEFAULT_NEW_REMOTE_SESSION_TITLE } : target)
+    lastNativeTarget.current = target
+  }
+
+  const retainUnopenedSession = (hostId: string, sessionId: string) => {
+    setUnopenedSessions(prev => new Map(prev).set(hostId, new Set([...(prev.get(hostId) ?? []), bareSessionId(sessionId)])))
+  }
+
+  const openTargetSession = async (target: RemoteSessionTarget) => {
+    if (target.backend !== 'harness') { onOpenRemoteSession(target); return }
+    if (!canOpenNative(target.hostId)) return
+    try {
+      const request = { hostId: target.hostId, sessionId: target.sessionId, ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}) }
+      let bound = await postJson(API.sessionBind, request)
+      if (!canOpenNative(target.hostId)) return
+      if (bindNeedsConnection(bound)) {
+        const state = await connectHost(target.hostId)
+        if (!state || !canOpenNative(target.hostId)) return
+        if (!state.connected) throw new Error(t('dsRemote.bindFailed'))
+        bound = await postJson(API.sessionBind, request)
+      }
+      if (!canOpenNative(target.hostId)) return
+      requireSuccess(bound, 'dsRemote.bindFailed')
+      if (bound['nativeRouting'] !== true) throw new Error(t('dsRemote.bindFailed'))
+      openNative(target)
+    } catch (error) {
+      feedback(target.hostId, errorText(error), { error: true })
+    }
+  }
+
+  const creationKey = (target: RowMenuTarget) => JSON.stringify([target.hostId, target.kind === 'workspace' || target.kind === 'worktree' ? target.backend : '', target.nodeKey])
+
+  const createSession = async (target: RowMenuTarget) => {
+    if ((target.kind !== 'workspace' && target.kind !== 'worktree') || !target.nodeKey) return
+    const { hostId, backend, nodeKey, path = '', title } = target
+    const key = creationKey(target)
+    if (creatingRef.current.has(key)) return
+    creatingRef.current.add(key)
+    setCreating(new Set(creatingRef.current))
+    try {
+      let workspaceId = target.workspaceId
+      if (!workspaceId && backend === 'harness' && path) {
+        const opened = await writeMutation(hostId, API.workspaceOpen, { path }, {
+          verify(snapshot) {
+            const workspaceId = snapshot.workspaceByPath?.[path] ?? snapshot.workspaces.find(ws => ws.backend === 'harness' && ws.path === path)?.workspaceId
+            if (workspaceId) return { ok: true, workspaceId }
+          },
+        })
+        requireSuccess(opened, 'dsRemote.createFailed')
+        workspaceId = typeof opened['workspaceId'] === 'string' ? opened['workspaceId'] : undefined
+      }
+      if (!workspaceId) throw new Error(t('dsRemote.createFailed'))
+      const result = await writeMutation(hostId, API.sessionCreate, {
+        backend, workspaceId,
+        ...(backend === 'harness' ? { reuseBlank: true, ...(activeRemoteHostId === hostId && activeSessionId ? { currentSessionId: activeSessionId } : {}) } : {}),
+      }, { hasReceipt: hasSessionReceipt })
+      requireSuccess(result, 'dsRemote.createFailed')
+      const sessionId: string = result['sessionId']
+      if (fullRemoteModeRef.current || isDocumentFullRemote() || uiStore.read().hosts[hostId]?.connectionIntent === 'disconnect') return
+      updateNode(hostId, backend, nodeKey, { collapsed: false })
+      const openTarget: RemoteSessionTarget = {
+        hostId, hostName: pinnedHostsRef.current.find(host => host.hostId === hostId)?.name ?? hostId,
+        backend, workspaceId, workspaceTitle: target.workspaceTitle ?? title, workspacePath: path,
+        sessionId, sessionTitle: t('dsRemote.newSession'), blank: true,
+      }
+      if (backend === 'harness') {
+        setRuntimeByHost(prev => {
+          const host = prev[hostId]
+          if (!host?.projects) return prev
+          return { ...prev, [hostId]: { ...host, projects: insertOptimisticRemoteSession(host.projects, { workspaceId, path, sessionId }) } }
+        })
+        if (result['nativeRouting'] === true) {
+          openNative(openTarget)
+        } else {
+          retainUnopenedSession(hostId, sessionId)
+          feedback(hostId, bindingErrorMessage(result, t), { error: true })
         }
-        onOpenNativeRemoteSession(target)
+      } else {
+        onOpenRemoteSession(openTarget)
+      }
+      if (backend !== 'harness' || !runtimeByHostRef.current[hostId]?.projects) {
+        void loadWorkspaceSessions(hostId, { backend, workspaceId, path, title })
+      }
+    } catch (error) {
+      feedback(hostId, errorText(error), { error: true })
+    } finally {
+      creatingRef.current.delete(key)
+      setCreating(new Set(creatingRef.current))
+    }
+  }
+
+  useEffect(() => {
+    if (fullRemoteMode) return
+    for (const [hostId, rt] of Object.entries(runtimeByHost)) {
+      if (rt.phase !== 'connected') continue
+      for (const ws of rt.workspaces) {
+        if (rt.projects && ws.backend === 'harness') continue
+        const state = wsSessions[hostId + '|' + remoteWorkspaceKey(ws.backend, ws.workspaceId)]
+        if (!state && nodeState(hostId, ws.backend, flatNodeKey(ws))?.collapsed === false) void loadWorkspaceSessions(hostId, ws)
+      }
+    }
+  }, [fullRemoteMode, runtimeByHost, ui, wsSessions, loadWorkspaceSessions])
+
+  const refreshHost = (hostId: string) => connectHost(hostId, { silent: true, afterMutation: true })
+  const writeMutation = async (
+    hostId: string,
+    route: string,
+    body: Record<string, unknown>,
+    options?: { verify?: (snapshot: HostRuntimeState) => RemoteResponse | undefined; hasReceipt?: (result: RemoteResponse) => boolean },
+  ): Promise<RemoteResponse> => {
+    ensureActionRoute(route)
+    let result: RemoteResponse | undefined
+    try {
+      result = await postJson(route, { ...body, hostId })
+    } catch {
+      // The request may have reached the remote before the response was lost.
+    }
+    if (result?.['code'] === 'HOST_ROUTE_NOT_LOADED') throw new Error(t('dsRemote.restartRequired'))
+    if (result?.['ok'] === true && (options?.hasReceipt?.(result) ?? true)) {
+      void refreshHost(hostId)
+      return result
+    }
+    if (result?.['ok'] === false && result['uncertainOutcome'] === true) {
+      void refreshHost(hostId)
+      throw new Error(remoteError(result, t))
+    }
+    if (result?.['ok'] === false && !(result['status'] >= 500) && result['code'] !== 'EMPTY_RESPONSE' && result['code'] !== 'INVALID_RESPONSE') return result
+    const snapshot = await refreshHost(hostId)
+    const verified = snapshot?.connected ? options?.verify?.(snapshot) : undefined
+    if (verified) return verified
+    throw new Error(t(snapshot?.connected ? 'dsRemote.mutationUnconfirmed' : 'dsRemote.mutationRefreshFailed'))
+  }
+  const performAction = async (hostId: string, key: string, action: () => Promise<void>) => {
+    const operation = JSON.stringify([hostId, key])
+    if (actionInFlight.current.has(operation)) return
+    actionInFlight.current.add(operation)
+    try {
+      await action()
+    } catch (error) {
+      feedback(hostId, errorText(error), { error: true })
+    } finally {
+      actionInFlight.current.delete(operation)
+    }
+  }
+
+  const archiveSession = async (target: Extract<RemoteMenuTarget, { kind: 'session' }>, stopActivity = false) => {
+    const { hostId, sessionId } = target
+    await performAction(hostId, 'archive:' + sessionId, async () => {
+      const archiveState = (archived: boolean) => (snapshot: HostRuntimeState) => {
+        const ids = snapshot.archivedSessionIds
+        if (ids && ids.some(id => sameSessionId(id, sessionId)) === archived) return { ok: true }
+      }
+      const body = await writeMutation(hostId, API.sessionArchive, { sessionId, ...(stopActivity ? { stopActivity } : {}) }, { verify: archiveState(true) })
+      if (body['sessionActive'] === true && !stopActivity) { setActiveArchive(target); return }
+      requireSuccess(body)
+      setRuntimeByHost(prev => {
+        const rt = prev[hostId]
+        if (!rt) return prev
+        return { ...prev, [hostId]: { ...rt, archivedSessionIds: [...new Set([...(rt.archivedSessionIds ?? []), sessionId])] } }
+      })
+      feedback(hostId, t('dsRemote.sessionArchived', { name: target.title }), {
+        undo: () => performAction(hostId, 'unarchive:' + sessionId, async () => {
+          requireSuccess(await writeMutation(hostId, API.sessionUnarchive, { sessionId }, { verify: archiveState(false) }))
+          dismissFeedback(hostId)
+        }),
+      })
+    })
+  }
+
+  const archiveWorkspace = async (hostId: string, projectKey: string, title: string) => {
+    await performAction(hostId, 'archive-workspace:' + projectKey, async () => {
+      const archiveState = (archived: boolean) => (snapshot: HostRuntimeState) => {
+        if (snapshot.archivedProjects && snapshot.archivedProjects.some(project => project.key === projectKey) === archived) return { ok: true }
+      }
+      requireSuccess(await writeMutation(hostId, API.workspaceArchive, { projectKey }, { verify: archiveState(true) }))
+      feedback(hostId, t('dsRemote.workspaceArchived', { name: title }), {
+        undo: () => performAction(hostId, 'unarchive-workspace:' + projectKey, async () => {
+          requireSuccess(await writeMutation(hostId, API.workspaceUnarchive, { projectKey }, { verify: archiveState(false) }))
+          dismissFeedback(hostId)
+        }),
+      })
+    })
+  }
+
+  const recheckRestartRequired = async (hostId: string) => {
+    const seq = connectSeqRef.current[hostId]
+    try {
+      const isCurrent = () => connectSeqRef.current[hostId] === seq
+      const { response: res, hosts, discovery, seq: hostsSeq } = await readHosts(isCurrent)
+      if (!mounted.current || !isCurrent() || hostsSeq < appliedHostsReadSeqRef.current) return
+      if (discovery === 'legacy') {
+        feedback(hostId, t('dsRemote.restartRequired'), { requiresLegacyRoutes: true })
         return
       }
-      onOpenRemoteSession(target)
-    },
-    [onOpenNativeRemoteSession, onOpenRemoteSession],
-  )
-
-  const handleCreateHarnessSession = useCallback(
-    async (
-      host: PinnedRemoteHost,
-      input: { key: string; workspaceId?: string; path: string; title: string },
-    ) => {
-      if (creatingKey === input.key) return
-      setCreatingKey(input.key)
-      try {
-        let workspaceId = input.workspaceId ?? ''
-        if (workspaceId === '' && input.path !== '') {
-          const opened = await postJson(API.workspaceOpen, { hostId: host.hostId, path: input.path })
-          if (opened['ok'] === true && typeof opened['workspaceId'] === 'string') {
-            workspaceId = opened['workspaceId']
-          }
-        }
-        if (workspaceId === '') return
-        const res = await postJson(API.sessionCreate, {
-          hostId: host.hostId,
-          backend: 'harness',
-          workspaceId,
+      const summary = hosts.find(host => host.hostId === hostId)
+      const snapshot: Partial<HostRuntimeState> = { ...summary, ...res['states']?.[hostId] }
+      if (hasConnectedActions(snapshot)) {
+        appliedHostsReadSeqRef.current = hostsSeq
+        setRuntimeByHost(prev => {
+          const runtime = prev[hostId]
+          if (runtime?.phase !== 'connected' || connectSeqRef.current[hostId] !== seq) return prev
+          return { ...prev, [hostId]: { ...runtime, actions: snapshot.actions } }
         })
-        const sessionId = typeof res['sessionId'] === 'string' ? res['sessionId'] : ''
-        if (res['ok'] === true && sessionId !== '') {
-          setExpandedNodes((prev) => ({ ...prev, [input.key]: true }))
-          setRuntimeByHost((prev) => {
-            const cur = prev[host.hostId]
-            if (cur === undefined || !Array.isArray(cur.projects)) return prev
-            return {
-              ...prev,
-              [host.hostId]: {
-                ...cur,
-                projects: insertOptimisticRemoteSession(cur.projects, {
-                  workspaceId,
-                  path: input.path,
-                  sessionId,
-                  title: DEFAULT_NEW_REMOTE_SESSION_TITLE,
-                }),
+      } else if (discovery === 'known') {
+        const runtime = runtimeByHostRef.current[hostId]
+        if (runtime?.phase === 'connected' && !hasConnectedActions(runtime)) {
+          void connectHost(hostId, { silent: true })
+        }
+      }
+    } catch { /* The restart notice requires a successful legacy response. */ }
+  }
+
+  const selectRemoteAction = (target: RowMenuTarget, id: RemoteMenuAction) => {
+    const { hostId } = target
+    switch (id) {
+      case 'connect': void connectHost(hostId); break
+      case 'disconnect': void disconnectHost(hostId); break
+      case 'refresh': void connectHost(hostId, { silent: true, notify: true }); break
+      case 'toggleBackends': updatePinned(prev => togglePinnedHostNonHarness(prev, hostId)); break
+      case 'unpinHost':
+        restoredHosts.current.delete(hostId)
+        void disconnectHost(hostId)
+        updatePinned(prev => unpinRemoteHost(prev, hostId))
+        break
+      case 'switchFull':
+        void performAction(hostId, id, async () => {
+          requireSuccess(await postJson(API.switchFull, { hostId }))
+          setFullRemoteMode(true)
+        })
+        break
+      case 'restartRequired': void recheckRestartRequired(hostId); break
+      case 'copyPath':
+        if ('path' in target && target.path) {
+          const path = target.path
+          void performAction(hostId, id, () => copyRemoteText(path))
+        }
+        break
+      case 'copySessionId':
+        if (target.kind === 'session') void performAction(hostId, id, () => copyRemoteText(target.sessionId))
+        break
+      case 'sessionCreate': void createSession(target); break
+      case 'workspaceRename':
+        if (target.kind === 'worktree' || target.kind === 'workspace') setRename(target)
+        break
+      case 'sessionRename':
+        if (target.kind === 'session') setRename(target)
+        break
+      case 'worktreeCreate':
+        if (target.kind === 'project' && target.path) setCreateWorktree(target)
+        break
+      case 'worktreeRemove':
+        if (target.kind === 'worktree') setRemoveWorktree(target)
+        break
+      case 'workspaceArchive':
+        if ((target.kind === 'project' || target.kind === 'workspace') && target.projectKey) void archiveWorkspace(hostId, target.projectKey, target.title)
+        break
+      case 'sessionArchive':
+        if (target.kind === 'session') void archiveSession(target)
+        break
+      case 'sessionPin':
+      case 'sessionUnpin':
+        if (target.kind === 'session') {
+          void performAction(hostId, 'pin:' + target.sessionId, async () => {
+            const { sessionId } = target
+            const pinned = id === 'sessionPin'
+            requireSuccess(await writeMutation(hostId, API.sessionPin, { sessionId, pinned }, {
+              verify(snapshot) {
+                if (snapshot.pinnedSessionIds && snapshot.pinnedSessionIds.some(id => sameSessionId(id, sessionId)) === pinned) return { ok: true }
               },
-            }
+            }))
           })
-          const target: RemoteSessionTarget = {
-            hostId: host.hostId,
-            hostName: host.name,
-            backend: 'harness',
-            workspaceId,
-            workspaceTitle: input.title,
-            workspacePath: input.path,
-            sessionId,
-            sessionTitle: DEFAULT_NEW_REMOTE_SESSION_TITLE,
-            blank: true,
-          }
-          if (res['nativeRouting'] === true) {
-            onOpenNativeRemoteSession(target)
-          } else {
-            void openTargetSession(target)
-          }
-          void connectHost(host.hostId, { silent: true })
         }
-      } finally {
-        setCreatingKey(null)
-      }
-    },
-    [creatingKey, onOpenNativeRemoteSession, openTargetSession, connectHost],
-  )
-
-  const handleCreateFlatSession = useCallback(
-    async (host: PinnedRemoteHost, ws: RemoteWorkspaceItem) => {
-      const key = `${host.hostId}|${remoteWorkspaceKey(ws.backend, ws.workspaceId)}`
-      if (creatingKey === key) return
-      setCreatingKey(key)
-      try {
-        const res = await postJson(API.sessionCreate, {
-          hostId: host.hostId,
-          backend: ws.backend,
-          workspaceId: ws.workspaceId,
+        break
+      case 'sessionFork': {
+        const source = target.sessionTarget
+        if (!source) break
+        void performAction(hostId, 'fork:' + source.sessionId, async () => {
+          const previous = runtimeByHostRef.current[hostId]
+          const knownIds = new Set(previous && sessionsInSnapshot(previous).map(session => bareSessionId(session.sessionId)))
+          const result = await writeMutation(hostId, API.sessionFork, { sessionId: source.sessionId }, {
+            hasReceipt: hasSessionReceipt,
+            verify(snapshot) {
+              const candidates = sessionsInSnapshot(snapshot).filter(session => session.origin === 'fork' &&
+                sameSessionId(source.sessionId, session.parentSessionId) && !knownIds.has(bareSessionId(session.sessionId)))
+              if (candidates.length === 1) {
+                return { ok: true, sessionId: candidates[0]!.sessionId, nativeRouting: false, bindingError: t('dsRemote.forkReceiptLost') }
+              }
+            },
+          })
+          requireSuccess(result)
+          const sessionId: string = result['sessionId']
+          if (result['nativeRouting'] !== true) {
+            retainUnopenedSession(hostId, sessionId)
+            throw new Error(bindingErrorMessage(result, t))
+          }
+          openNative({ ...source, sessionId, blank: false })
         })
-        const sessionId = typeof res['sessionId'] === 'string' ? res['sessionId'] : ''
-        if (res['ok'] === true && sessionId !== '') {
-          setExpandedNodes((prev) => ({ ...prev, [key]: true }))
-          void loadWorkspaceSessions(host.hostId, ws)
-          onOpenRemoteSession({
-            hostId: host.hostId,
-            hostName: host.name,
-            backend: ws.backend,
-            workspaceId: ws.workspaceId,
-            workspaceTitle: ws.title,
-            workspacePath: ws.path,
-            sessionId,
-            sessionTitle: '新远端会话',
-          })
-        }
-      } finally {
-        setCreatingKey(null)
+        break
       }
-    },
-    [creatingKey, loadWorkspaceSessions, onOpenRemoteSession],
-  )
+    }
+  }
 
+  const renameState = useMemo(() => rename ? {
+    kind: rename.kind === 'session' ? 'session' : 'workspace', value: rename.title,
+  } : null, [rename])
   const pinnedIdSet = useMemo(() => new Set(pinnedHosts.map((h) => h.hostId)), [pinnedHosts])
 
   if (fullRemoteMode) return null
+
+  function menuItems(target: RemoteMenuTarget) {
+    const rt = runtimeByHost[target.hostId] ?? disconnectedRuntime
+    if (target.kind === 'host') return buildRemoteMenuItems(target, { ...rt, connected: rt.phase === 'connected', connecting: rt.phase === 'connecting' }, t)
+    const actions = { ...rt.actions }
+    if (!rt.actions) {
+      actions.sessionCreate = true
+      actions.acpSessionCreate = true
+    }
+    if (supportedRoutes) {
+      for (const action of ['workspaceRename', 'workspaceArchive', 'worktreeBranches', 'worktreeCreate', 'worktreeRemove', 'sessionPin', 'sessionRename', 'sessionFork', 'sessionArchive'] as const) {
+        if (!supportedRoutes.has(API[action])) actions[action] = false
+      }
+      if (!supportedRoutes.has(API.sessionCreate)) {
+        actions.sessionCreate = false
+        actions.acpSessionCreate = false
+      }
+    }
+    return buildRemoteMenuItems(target, { ...rt, actions, legacyRoutes: routeDiscovery.kind === 'legacy' }, t)
+  }
+
+  const containerMenu = (target: RowMenuTarget) => {
+    const items = menuItems(target)
+    if (!items.length) return {}
+    const onMenu = openRowMenu(target)
+    return {
+      onMenu,
+      renderActions: (visible: boolean) => [
+        ...(items.some(item => item.id === 'sessionCreate') ? [jsx('button', {
+          key: 'new', type: 'button', title: t('menu.newSession'), 'aria-label': t('menu.newSession'),
+          disabled: creating.has(creationKey(target)), style: iconButtonStyle(visible),
+          onClick: (event: MouseEvent & { currentTarget: HTMLElement }) => { event.stopPropagation(); void createSession(target) },
+          children: icon('plus'),
+        })] : []),
+        jsx('button', {
+          key: 'menu', type: 'button', title: t('dsRemote.rowMenu'), 'aria-label': t('dsRemote.rowMenu'),
+          style: iconButtonStyle(visible),
+          onClick: (event: MouseEvent & { currentTarget: HTMLElement }) => { event.stopPropagation(); onMenu(menuAnchorAt(event.currentTarget)) },
+          children: icon('ellipsis'),
+        }),
+      ],
+    }
+  }
 
   const renderSessionRows = (
     host: PinnedRemoteHost,
@@ -1104,61 +1764,47 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     sessions: readonly RemoteSessionItem[],
     ctxInfo: { backend: string; workspaceId: string; workspaceTitle: string; workspacePath: string },
   ): ReactNode[] => {
-    const steps = expandSteps[nodeKey] ?? 0
-    const sessView = visibleRemoteSessions(sessions, steps)
+    const steps = nodeState(host.hostId, ctxInfo.backend, nodeKey)?.expandLevel ?? 0
+    const sessView = visibleRemoteSessions(sortRemoteSessions(sessions), steps)
     if (sessView.visible.length === 0) {
       return [
         jsx('div', {
           key: `${nodeKey}:empty`,
           style: { ...dimText(12), padding: '3px 6px', marginLeft: Math.max(0, indentOf(depth) - 6) },
-          children: '暂无会话',
+          children: t('dsRemote.noSessions'),
         }),
       ]
     }
     const nodes: ReactNode[] = sessView.visible.map((s) => {
-      const bareS = s.sessionId.startsWith('session-') ? s.sessionId.slice('session-'.length) : s.sessionId
-      const bareActive =
-        typeof activeSessionId === 'string' && activeSessionId !== ''
-          ? activeSessionId.startsWith('session-')
-            ? activeSessionId.slice('session-'.length)
-            : activeSessionId
-          : undefined
-      const isSelected =
-        (bareActive !== undefined && bareActive === bareS) ||
-        (activeSession !== null &&
-          activeSession.hostId === host.hostId &&
-          activeSession.sessionId === s.sessionId)
-      const title = resolveRemoteSessionDisplayTitle(s)
+      const isSelected = (activeRemoteHostId === host.hostId && sameSessionId(s.sessionId, activeSessionId))
+        || (activeSession?.hostId === host.hostId && activeSession.backend === ctxInfo.backend && sameSessionId(s.sessionId, activeSession.sessionId))
+      const title = resolveRemoteSessionDisplayTitle(s, t('dsRemote.newSession'))
+      const target: RemoteSessionTarget = {
+        hostId: host.hostId, hostName: host.name,
+        backend: ctxInfo.backend, workspaceId: ctxInfo.workspaceId,
+        workspaceTitle: ctxInfo.workspaceTitle, workspacePath: ctxInfo.workspacePath,
+        sessionId: s.sessionId, sessionTitle: title, blank: s.blank === true,
+      }
       return jsx(TreeSessionRow, {
-        key: `${nodeKey}:s:${s.sessionId}`,
-        depth,
-        label: title,
-        running: s.running === true || s.status === 'running',
-        isCurrent: isSelected,
-        onOpen: () =>
-          void openTargetSession({
-            hostId: host.hostId,
-            hostName: host.name,
-            backend: ctxInfo.backend,
-            workspaceId: ctxInfo.workspaceId,
-            workspaceTitle: ctxInfo.workspaceTitle,
-            workspacePath: ctxInfo.workspacePath,
-            sessionId: s.sessionId,
-            sessionTitle: title,
-            blank: s.blank === true,
-          }),
+        key: nodeKey + ':s:' + s.sessionId, depth, label: title, t, sessionId: s.sessionId,
+        running: remoteSessionRunning(s),
+        pending: Boolean(s.pendingInteraction), completed: s.completed === true,
+        pinned: s.pinned === true, subagentCount: s.runningSubagents, isCurrent: isSelected,
+        onMenu: openRowMenu({ kind: 'session', hostId: host.hostId, backend: ctxInfo.backend, sessionId: s.sessionId, title, pinned: s.pinned, sessionTarget: target }),
+        onOpen: () => { void openTargetSession(target) },
       })
     })
     if (sessView.hiddenCount > 0 || sessView.expandedAll) {
       nodes.push(
         jsx(TreeMoreRow, {
           key: `${nodeKey}:more`,
+          t,
           depth,
           hiddenCount: sessView.hiddenCount,
           nextBatchCount: sessView.nextBatchCount,
           canCollapse: steps > 0 || sessView.expandedAll,
-          onExpand: () => setExpandSteps((prev) => ({ ...prev, [nodeKey]: steps + 1 })),
-          onCollapse: () => setExpandSteps((prev) => ({ ...prev, [nodeKey]: 0 })),
+          onExpand: () => updateNode(host.hostId, ctxInfo.backend, nodeKey, { expandLevel: steps + 1 }),
+          onCollapse: () => updateNode(host.hostId, ctxInfo.backend, nodeKey, { expandLevel: 0 }),
         }),
       )
     }
@@ -1169,24 +1815,23 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     'data-ds-remote-sections': 'true',
     children: [
       ...pinnedHosts.map((host) => {
-        const rt: HostRuntimeState = runtimeByHost[host.hostId] ?? {
-          phase: 'disconnected',
-          workspaces: [],
-        }
+        const waitingForHosts = discovering && ui.hosts[host.hostId]?.connectionIntent !== 'disconnect'
+        const rt = runtimeByHost[host.hostId] ?? (waitingForHosts ? { ...disconnectedRuntime, phase: 'discovering' as const } : disconnectedRuntime)
+        const collapsed = ui.hosts[host.hostId]?.collapsed ?? host.collapsed
         const isConnected = rt.phase === 'connected'
         const isConnecting = rt.phase === 'connecting'
         const isError = rt.phase === 'error'
-        const isMenuOpen = menuHostId === host.hostId
         const hasWorktreeTree =
           (rt.treeMode === 'tier1' || rt.treeMode === 'tier2') && Array.isArray(rt.projects)
 
+        const currentRemoteId = activeRemoteHostId === host.hostId ? activeSessionId : undefined
+        const retainedBlankSessions = unopenedSessions.get(host.hostId)
         const visibleProjects = hasWorktreeTree
-          ? filterRemoteProjects(rt.projects ?? [], searchQuery, rt.archivedSessionIds ?? [], activeSessionId)
+          ? filterRemoteProjects(rt.projects ?? [], searchQuery, rt.archivedSessionIds, currentRemoteId, { pinnedSessionIds: rt.pinnedSessionIds, ungrouped: rt.ungrouped, retainedBlankSessions })
           : []
-
         const archivedSet = new Set(rt.archivedSessionIds ?? [])
         const visibleUngrouped = hasWorktreeTree
-          ? filterVisibleRemoteTreeSessions(rt.ungrouped ?? [], archivedSet, activeSessionId).filter((s) => {
+          ? filterVisibleRemoteTreeSessions(rt.ungrouped ?? [], archivedSet, currentRemoteId, remoteSessionProjection(rt.projects ?? [], rt.ungrouped, rt.pinnedSessionIds), retainedBlankSessions).filter((s) => {
               const q = searchQuery.trim().toLowerCase()
               return q === '' || (s.title ?? '').toLowerCase().includes(q) || s.sessionId.toLowerCase().includes(q)
             })
@@ -1211,68 +1856,14 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         const hasAnyVisibleContent =
           visibleProjects.length > 0 || visibleUngrouped.length > 0 || visibleFlatWorkspaces.length > 0
 
-        const menuNode = isMenuOpen
-          ? jsxs('div', {
-              ref: menuRef,
-              onClick: (ev: Any) => ev.stopPropagation(),
-              style: {
-                position: 'absolute',
-                right: 6,
-                top: '100%',
-                zIndex: 50,
-                minWidth: 168,
-                padding: 4,
-                borderRadius: 8,
-                background: 'var(--dsw-alias-bg-elevated, #ffffff)',
-                border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.28))',
-                boxShadow: '0 6px 18px rgba(0,0,0,0.18)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 2,
-              },
-              children: [
-                isConnected
-                  ? jsx('button', {
-                      type: 'button',
-                      onClick: () => {
-                        setMenuHostId(null)
-                        void connectHost(host.hostId, { silent: true })
-                      },
-                      style: menuItemStyle,
-                      children: '刷新工作区',
-                    })
-                  : null,
-                jsx('button', {
-                  type: 'button',
-                  onClick: () => {
-                    setMenuHostId(null)
-                    updatePinned((prev) => togglePinnedHostNonHarness(prev, host.hostId))
-                  },
-                  style: menuItemStyle,
-                  children: host.includeNonHarness ? '✓ 显示 Codex / ACP 工作区' : '显示 Codex / ACP 工作区',
-                }),
-                jsx('button', {
-                  type: 'button',
-                  onClick: () => {
-                    setMenuHostId(null)
-                    void disconnectHost(host.hostId)
-                    updatePinned((prev) => unpinRemoteHost(prev, host.hostId))
-                  },
-                  style: { ...menuItemStyle, color: 'var(--dsw-alias-state-error-primary, #EF4444)' },
-                  children: '移除此远程分区',
-                }),
-              ],
-            })
-          : null
-
         const bodyRows: ReactNode[] = []
-        if (!host.collapsed) {
+        if (!collapsed) {
           if (rt.phase === 'disconnected') {
             bodyRows.push(
               jsx('div', {
                 key: 'disc',
                 style: { ...dimText(12), padding: '4px 6px', marginLeft: indentOf(0) },
-                children: `未连接，点击「连接」接入 ${host.name}`,
+                children: t('dsRemote.connectHint', { host: host.name }),
               }),
             )
           }
@@ -1281,7 +1872,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
               jsx('div', {
                 key: 'conn-wait',
                 style: { ...dimText(12), padding: '4px 6px', marginLeft: indentOf(0) },
-                children: `正在通过 ds-harness-remote 连接 ${host.name}…`,
+                children: t('dsRemote.connectingTo', { host: host.name }),
               }),
             )
           }
@@ -1299,7 +1890,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                   gap: 4,
                 },
                 children: [
-                  jsx('span', { children: rt.error ?? '连接已断开' }),
+                  jsx('span', { children: t('dsRemote.connectFailed') }),
                   jsx('button', {
                     type: 'button',
                     onClick: () => void connectHost(host.hostId),
@@ -1313,7 +1904,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                       cursor: 'pointer',
                       alignSelf: 'flex-start',
                     },
-                    children: '重试连接',
+                    children: t('dsRemote.retryConnection'),
                   }),
                 ],
               }),
@@ -1324,7 +1915,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
               jsx('div', {
                 key: 'empty',
                 style: { ...dimText(12), padding: '4px 6px', marginLeft: indentOf(0) },
-                children: searchQuery.trim() !== '' ? '无匹配的远端工作区' : '该主机暂无可展示的工作区',
+                children: searchQuery.trim() !== '' ? t('dsRemote.noMatches') : t('dsRemote.noWorkspaces'),
               }),
             )
           }
@@ -1332,10 +1923,14 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
           // ── 三级 Worktree 树（Harness）──
           if (isConnected || isError || (isConnecting && hasAnyVisibleContent)) {
             for (const proj of visibleProjects) {
-              const projKey = `${host.hostId}|p:${proj.key}`
-              const isProjOpen = expandedNodes[projKey] === true || searchQuery.trim() !== ''
+              const projKey = `p:${proj.key}`
+              const isProjOpen = nodeState(host.hostId, 'harness', projKey)?.collapsed === false || searchQuery.trim() !== ''
               const projFallbackWsId = fallbackWorkspaceIdForProject(proj, rt.workspaceByPath)
+              const projectPath = pathForProject(proj, rt, proj.isGit ? '' : projFallbackWsId)
               const hasRunning = projectHasRunning(proj)
+              const target: RemoteMenuTarget = proj.isGit
+                ? { kind: 'project', hostId: host.hostId, projectKey: proj.key, path: projectPath, title: proj.title }
+                : { kind: 'workspace', hostId: host.hostId, backend: 'harness', projectKey: proj.key, workspaceId: projFallbackWsId, path: projectPath, title: proj.title }
 
               bodyRows.push(
                 jsx(TreeContainerRow, {
@@ -1344,40 +1939,19 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                   expanded: isProjOpen,
                   leadIcon: icon(isProjOpen ? 'folderOpen' : 'folderClose'),
                   label: proj.title,
-                  title: proj.mainPath ?? proj.title,
+                  title: projectPath ?? proj.title,
                   runningHighlight: hasRunning,
                   dimmed: isError,
-                  onToggle: () => toggleNode(projKey),
-                  renderActions: (hovered: boolean) =>
-                    !proj.isGit && isConnected
-                      ? [
-                          jsx('button', {
-                            key: 'new',
-                            type: 'button',
-                            title: '新建会话',
-                            disabled: creatingKey === projKey,
-                            style: iconButtonStyle(hovered),
-                            onClick: (ev: Any) => {
-                              ev.stopPropagation()
-                              void handleCreateHarnessSession(host, {
-                                key: projKey,
-                                workspaceId: projFallbackWsId,
-                                path: proj.mainPath ?? '',
-                                title: proj.title,
-                              })
-                            },
-                            children: icon('plus'),
-                          }),
-                        ]
-                      : [],
+                  onToggle: () => toggleNode(host.hostId, 'harness', projKey),
+                  ...containerMenu({ ...target, nodeKey: projKey }),
                 }),
               )
 
               if (isProjOpen && proj.isGit) {
                 for (const wt of proj.worktrees as WorktreeNode[]) {
-                  const wtKey = `${host.hostId}|w:${wt.path}`
-                  const isWtOpen = expandedNodes[wtKey] === true || searchQuery.trim() !== ''
-                  const wtWsId = wt.workspaceId ?? rt.workspaceByPath?.[wt.path] ?? projFallbackWsId
+                  const wtKey = `w:${wt.path}`
+                  const isWtOpen = nodeState(host.hostId, 'harness', wtKey)?.collapsed === false || searchQuery.trim() !== ''
+                  const wtWsId = wt.workspaceId ?? rt.workspaceByPath?.[wt.path]
                   const wtLabel = wt.branch || wt.title
                   const dirBase = basenameOf(wt.path)
                   const sublabel = dirBase !== '' && dirBase !== wtLabel ? dirBase : undefined
@@ -1391,35 +1965,12 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                       leadIcon: icon('branch'),
                       label: wtLabel,
                       ...(sublabel !== undefined ? { sublabel } : {}),
-                      ...(wt.isMain ? { badge: '主' } : {}),
+                      ...(wt.isMain ? { badge: t('worktree.main') } : {}),
                       title: wt.path,
                       runningHighlight: wtRunning,
                       dimmed: isError,
-                      onToggle: () => toggleNode(wtKey),
-                      renderActions: (hovered: boolean) =>
-                        isConnected
-                          ? [
-                              jsx('button', {
-                                key: 'new',
-                                type: 'button',
-                                title: '新建会话',
-                                disabled: creatingKey === wtKey,
-                                style: iconButtonStyle(hovered),
-                                onClick: (ev: Any) => {
-                                  ev.stopPropagation()
-                                  void handleCreateHarnessSession(host, {
-                                    key: wtKey,
-                                    ...(wt.workspaceId !== undefined || rt.workspaceByPath?.[wt.path] !== undefined
-                                      ? { workspaceId: wt.workspaceId ?? rt.workspaceByPath?.[wt.path] }
-                                      : {}),
-                                    path: wt.path,
-                                    title: `${proj.title} · ${wtLabel}`,
-                                  })
-                                },
-                                children: icon('plus'),
-                              }),
-                            ]
-                          : [],
+                      onToggle: () => toggleNode(host.hostId, 'harness', wtKey),
+                      ...containerMenu({ kind: 'worktree', hostId: host.hostId, backend: 'harness', workspaceId: wtWsId, path: wt.path, title: wt.title, isMain: wt.isMain, nodeKey: wtKey, workspaceTitle: proj.title + ' · ' + wtLabel }),
                     }),
                   )
 
@@ -1427,7 +1978,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                     bodyRows.push(
                       ...renderSessionRows(host, wtKey, 2, wt.sessions, {
                         backend: 'harness',
-                        workspaceId: wtWsId,
+                        workspaceId: wtWsId ?? '',
                         workspaceTitle: `${proj.title} · ${wtLabel}`,
                         workspacePath: wt.path,
                       }),
@@ -1436,18 +1987,18 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                 }
 
                 if (proj.history.length > 0) {
-                  const histKey = `${host.hostId}|h:${proj.key}`
-                  const isHistOpen = expandedNodes[histKey] === true || searchQuery.trim() !== ''
+                  const histKey = `h:${proj.key}`
+                  const isHistOpen = nodeState(host.hostId, 'harness', histKey)?.collapsed === false || searchQuery.trim() !== ''
                   bodyRows.push(
                     jsx(TreeContainerRow, {
                       key: histKey,
                       depth: 1,
                       expanded: isHistOpen,
                       leadIcon: icon('clock'),
-                      label: 'history-worktree-session',
+                      label: t('history.label'),
                       bold: false,
                       dimmed: true,
-                      onToggle: () => toggleNode(histKey),
+                      onToggle: () => toggleNode(host.hostId, 'harness', histKey),
                     }),
                   )
                   if (isHistOpen) {
@@ -1467,7 +2018,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                     backend: 'harness',
                     workspaceId: projFallbackWsId,
                     workspaceTitle: proj.title,
-                    workspacePath: proj.mainPath ?? '',
+                    workspacePath: projectPath ?? '',
                   }),
                 )
               }
@@ -1475,8 +2026,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
 
             // 未分组
             if (visibleUngrouped.length > 0) {
-              const ugKey = `${host.hostId}|ungrouped`
-              const isUgOpen = expandedNodes[ugKey] === true || searchQuery.trim() !== ''
+              const ugKey = 'ungrouped'
+              const isUgOpen = nodeState(host.hostId, 'harness', ugKey)?.collapsed === false || searchQuery.trim() !== ''
               const fallbackWs = rt.workspaces.find((w) => w.backend === 'harness')
               bodyRows.push(
                 jsx(TreeContainerRow, {
@@ -1484,10 +2035,10 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                   depth: 0,
                   expanded: isUgOpen,
                   leadIcon: icon(isUgOpen ? 'folderOpen' : 'folderClose'),
-                  label: '未分组',
+                  label: t('section.ungrouped'),
                   bold: false,
                   dimmed: true,
-                  onToggle: () => toggleNode(ugKey),
+                  onToggle: () => toggleNode(host.hostId, 'harness', ugKey),
                 }),
               )
               if (isUgOpen) {
@@ -1495,7 +2046,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                   ...renderSessionRows(host, ugKey, 1, visibleUngrouped, {
                     backend: 'harness',
                     workspaceId: fallbackWs?.workspaceId ?? '',
-                    workspaceTitle: '未分组',
+                    workspaceTitle: t('section.ungrouped'),
                     workspacePath: fallbackWs?.path ?? '',
                   }),
                 )
@@ -1505,9 +2056,9 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
             // 非 Harness 后端（或 flat 回退）
             for (const ws of visibleFlatWorkspaces) {
               const wsKey = `${host.hostId}|${remoteWorkspaceKey(ws.backend, ws.workspaceId)}`
-              const isWsOpen = expandedNodes[wsKey] === true
+              const nodeKey = flatNodeKey(ws)
+              const isWsOpen = nodeState(host.hostId, ws.backend, nodeKey)?.collapsed === false
               const sessState = wsSessions[wsKey]
-              const canCreate = ws.backend !== 'codex' && isConnected
 
               bodyRows.push(
                 jsx(TreeContainerRow, {
@@ -1519,30 +2070,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                   ...(ws.backend !== 'harness' ? { badge: backendBadgeText(ws.backend) } : {}),
                   title: ws.path,
                   dimmed: isError,
-                  onToggle: () => {
-                    const nextOpen = !isWsOpen
-                    toggleNode(wsKey)
-                    if (nextOpen && isConnected && !sessState?.loaded && !sessState?.loading) {
-                      void loadWorkspaceSessions(host.hostId, ws)
-                    }
-                  },
-                  renderActions: (hovered: boolean) =>
-                    canCreate
-                      ? [
-                          jsx('button', {
-                            key: 'new',
-                            type: 'button',
-                            title: '新建会话',
-                            disabled: creatingKey === wsKey,
-                            style: iconButtonStyle(hovered),
-                            onClick: (ev: Any) => {
-                              ev.stopPropagation()
-                              void handleCreateFlatSession(host, ws)
-                            },
-                            children: icon('plus'),
-                          }),
-                        ]
-                      : [],
+                  onToggle: () => toggleNode(host.hostId, ws.backend, nodeKey),
+                  ...containerMenu({ kind: 'workspace', hostId: host.hostId, ...ws, nodeKey, ...(ws.backend === 'harness' ? { projectKey: 'ws:' + ws.workspaceId } : {}) }),
                 }),
               )
 
@@ -1552,7 +2081,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                     jsx('div', {
                       key: `${wsKey}:loading`,
                       style: { ...dimText(12), padding: '3px 6px', marginLeft: Math.max(0, indentOf(1) - 6) },
-                      children: '加载会话中…',
+                      children: t('dsRemote.loadingSessions'),
                     }),
                   )
                 } else if (sessState?.error !== undefined) {
@@ -1570,7 +2099,10 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                   )
                 } else {
                   bodyRows.push(
-                    ...renderSessionRows(host, wsKey, 1, sessState?.sessions ?? [], {
+                    ...renderSessionRows(host, nodeKey, 1, ws.backend === 'harness'
+                      ? filterVisibleRemoteTreeSessions(sessState?.sessions ?? [], archivedSet, currentRemoteId,
+                          remoteSessionProjection([], sessState?.sessions, rt.pinnedSessionIds), retainedBlankSessions)
+                      : sessState?.sessions ?? [], {
                       backend: ws.backend,
                       workspaceId: ws.workspaceId,
                       workspaceTitle: ws.title,
@@ -1583,6 +2115,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
           }
         }
 
+        const hostFeedback = feedbackByHost[host.hostId]
+        const showFeedback = hostFeedback && (!hostFeedback.requiresLegacyRoutes || routeDiscovery.kind === 'legacy')
         return jsxs(
           'div',
           {
@@ -1590,21 +2124,129 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
             children: [
               jsx(HostSectionHeaderRow, {
                 hostName: host.name,
-                collapsed: host.collapsed,
+                collapsed,
                 phase: rt.phase,
-                onToggle: () => updatePinned((prev) => togglePinnedHostCollapsed(prev, host.hostId)),
+                t,
+                onToggle: () => updateHostUi(host.hostId, current => ({ ...current, collapsed: !collapsed })),
                 onConnectOrDisconnect: () => {
-                  if (isConnected) void disconnectHost(host.hostId)
+                  if (isConnected || isConnecting) void disconnectHost(host.hostId)
                   else void connectHost(host.hostId)
                 },
-                onToggleMenu: () => setMenuHostId((prev) => (prev === host.hostId ? null : host.hostId)),
-                menuNode,
+                onMenu: openRowMenu({ kind: 'host', hostId: host.hostId, includeNonHarness: host.includeNonHarness, canSwitch: isConnected || discoveredHosts.some(entry => entry.hostId === host.hostId && entry.online) }),
               }),
+              showFeedback ? jsxs('div', {
+                key: 'feedback', role: hostFeedback.error ? 'alert' : 'status',
+                style: { ...dimText(), display: 'flex', alignItems: 'center', gap: 6, padding: '4px 8px' },
+                children: [
+                  jsx('span', { key: 'message', style: { flex: 1, overflowWrap: 'anywhere' }, children: hostFeedback.message }),
+                  hostFeedback.undo ? jsx('button', {
+                    key: 'undo', type: 'button', onClick: () => { void hostFeedback.undo?.() }, children: t('dsRemote.undo'),
+                  }) : null,
+                  jsx('button', { key: 'dismiss', type: 'button', 'aria-label': t('dsRemote.dismiss'), onClick: () => dismissFeedback(host.hostId), children: '×' }),
+                ],
+              }) : null,
               ...bodyRows,
             ],
           },
         )
       }),
+
+      menu ? jsx(P.Menu, {
+        key: 'remote-menu', open: true, portal: true, anchor: null,
+        anchorPoint: { x: menu.anchor.x, y: menu.anchor.y },
+        items: menuItems(menu.target).map(item => ({ ...item, icon: item.id === 'sessionPin' || item.id === 'sessionUnpin' ? jsx(PinIcon, {}) : icon(item.icon) })),
+        onClose: closeMenu,
+        onSelect: (id: RemoteMenuAction) => {
+          closeMenu()
+          if (menuItems(menu.target).some(item => item.id === id)) selectRemoteAction(menu.target, id)
+        },
+      }) : null,
+
+      jsx(RenameDialog, {
+        key: 'remote-rename', t,
+        state: renameState,
+        onClose: () => setRename(null),
+        onSubmit: async (title: string) => {
+          if (!rename) return
+          setRename(null)
+          const isSession = rename.kind === 'session'
+          const id = isSession ? rename.sessionId : rename.workspaceId
+          await performAction(rename.hostId, 'rename:' + (isSession ? 'session:' : 'workspace:') + id, async () => {
+            requireSuccess(await writeMutation(
+              rename.hostId,
+              isSession ? API.sessionRename : API.workspaceRename,
+              isSession ? { sessionId: id, title } : { workspaceId: id, title },
+              { verify(snapshot) {
+                const confirmed = isSession
+                  ? sessionsInSnapshot(snapshot).some(session => sameSessionId(session.sessionId, id) && session.title === title)
+                  : snapshot.workspaces.some(workspace => workspace.backend === 'harness' && workspace.workspaceId === id && workspace.title === title) ||
+                    snapshot.projects?.some(project => (project.key === 'ws:' + id && project.title === title) ||
+                      project.worktrees.some(worktree => (worktree.workspaceId ?? snapshot.workspaceByPath?.[worktree.path]) === id && worktree.title === title))
+                if (confirmed) return { ok: true }
+              } },
+            ))
+          })
+        },
+      }),
+
+      activeArchive ? jsx(ConfirmActionDialog, {
+        key: 'remote-archive-active', t,
+        title: t('dsRemote.archiveActiveTitle'),
+        message: t('dsRemote.archiveActiveMessage', { name: activeArchive.title }),
+        confirmText: t('dsRemote.archiveActiveConfirm'),
+        onClose: () => setActiveArchive(null),
+        onConfirm: () => {
+          setActiveArchive(null)
+          void archiveSession(activeArchive, true)
+        },
+      }) : null,
+
+      createWorktree?.path ? jsx(CreateWorktreeDialog, {
+        key: 'remote-create-worktree', t,
+        state: { repoPath: createWorktree.path, label: createWorktree.title, baseCandidates: [] },
+        remoteRoutes: { branches: API.worktreeBranches, create: API.worktreeCreate },
+        post: (route: string, body: Record<string, unknown>) => route === API.worktreeBranches
+          ? postAction(createWorktree.hostId, route, body)
+          : writeMutation(createWorktree.hostId, route, body, {
+              hasReceipt: result => typeof result['worktreePath'] === 'string' && result['worktreePath'] !== '',
+              verify(snapshot) {
+                if (snapshot.tier !== 1) return
+                const worktree = snapshot.projects?.find(project => project.key === createWorktree.projectKey)?.worktrees
+                  .find(tree => tree.path === body['targetPath'] && tree.branch === body['branch'] && tree.exists)
+                if (worktree) return { ok: true, worktreePath: worktree.path }
+              },
+            }),
+        onClose: () => setCreateWorktree(null),
+        onBusy: () => {},
+        onError: (message: string) => feedback(createWorktree.hostId, message, { error: true }),
+        onWarning: (message: string | null) => { if (message) feedback(createWorktree.hostId, message) },
+        onCreated: (worktreePath: string | undefined, workspaceId: string | undefined) => {
+          if (worktreePath) {
+            const nodeKey = 'w:' + worktreePath
+            updateNode(createWorktree.hostId, 'harness', 'p:' + createWorktree.projectKey, { collapsed: false })
+            updateNode(createWorktree.hostId, 'harness', nodeKey, { collapsed: false })
+            if (workspaceId) {
+              void createSession({ kind: 'worktree', hostId: createWorktree.hostId, backend: 'harness', workspaceId, path: worktreePath, nodeKey, title: basenameOf(worktreePath), isMain: false })
+            }
+          }
+        },
+      }) : null,
+
+      removeWorktree ? jsx(RemoveWorktreeDialog, {
+        key: 'remote-remove-worktree', t,
+        target: { path: removeWorktree.path, label: removeWorktree.title },
+        remoteRoute: API.worktreeRemove,
+        post: (route: string, body: Record<string, unknown>) => writeMutation(removeWorktree.hostId, route, body, {
+          verify(snapshot) {
+            if (snapshot.tier === 1 && snapshot.projects && !snapshot.projects.some(project =>
+              project.worktrees.some(tree => tree.path === removeWorktree.path && tree.exists))) return { ok: true }
+          },
+        }),
+        onClose: () => setRemoveWorktree(null),
+        onBusy: () => {},
+        onError: (message: string) => feedback(removeWorktree.hostId, message, { error: true }),
+        onRemoved: () => {},
+      }) : null,
 
       // 添加远程主机入口
       jsx('div', {
@@ -1623,7 +2265,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
             alignItems: 'center',
             gap: 4,
           },
-          children: '+ 添加远程主机',
+          children: '+ ' + t('dsRemote.addHost'),
         }),
       }),
 
@@ -1659,16 +2301,17 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                 jsxs('div', {
                   style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
                   children: [
-                    jsx('strong', { style: { fontSize: 14 }, children: '添加远程主机分区（ds-harness-remote）' }),
+                    jsx('strong', { style: { fontSize: 14 }, children: t('dsRemote.pickerTitle') }),
                     jsx('button', {
                       type: 'button',
                       onClick: () => setPickerOpen(false),
                       style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 14 },
+                      'aria-label': t('dialog.cancel'),
                       children: '✕',
                     }),
                   ],
                 }),
-                pickerLoading ? jsx('div', { style: dimText(12), children: '正在查询远程主机…' }) : null,
+                pickerLoading ? jsx('div', { style: dimText(12), children: t('dsRemote.loadingHosts') }) : null,
                 pickerError !== null
                   ? jsx('div', {
                       style: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary, #EF4444)' },
@@ -1676,7 +2319,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                     })
                   : null,
                 !pickerLoading && pickerError === null && discoveredHosts.length === 0
-                  ? jsx('div', { style: dimText(12), children: '当前账号下暂无可用远程主机。' })
+                  ? jsx('div', { style: dimText(12), children: t('dsRemote.noHosts') })
                   : null,
                 ...discoveredHosts.map((host) => {
                   const alreadyPinned = pinnedIdSet.has(host.hostId)
@@ -1713,7 +2356,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                             }),
                             jsx('span', {
                               style: dimText(11),
-                              children: `${host.platform ?? 'unknown'} · ${host.online ? '在线' : '离线'}`,
+                              children: (host.platform ?? t('dsRemote.unknownPlatform')) + ' · ' + t(host.online ? 'dsRemote.online' : 'dsRemote.offline'),
                             }),
                           ],
                         }),
@@ -1721,6 +2364,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                           type: 'button',
                           disabled: alreadyPinned,
                           onClick: () => {
+                            updateHostUi(host.hostId, current => ({ ...current, connectionIntent: undefined }))
                             updatePinned((prev) =>
                               pinRemoteHost(prev, {
                                 hostId: host.hostId,
@@ -1740,7 +2384,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                             cursor: 'pointer',
                             opacity: alreadyPinned ? 0.5 : 1,
                           },
-                          children: alreadyPinned ? '已添加' : '添加',
+                          children: t(alreadyPinned ? 'dsRemote.alreadyPinned' : 'dsRemote.add'),
                         }),
                       ],
                     },
@@ -1752,15 +2396,4 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         : null,
     ],
   })
-}
-
-const menuItemStyle: CSSProperties = {
-  border: 'none',
-  background: 'transparent',
-  color: 'var(--dsw-alias-label-primary, inherit)',
-  textAlign: 'left',
-  padding: '6px 8px',
-  borderRadius: 6,
-  fontSize: 12,
-  cursor: 'pointer',
 }

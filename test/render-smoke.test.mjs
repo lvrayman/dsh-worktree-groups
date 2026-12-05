@@ -99,9 +99,8 @@ function buildPrimitivesFace() {
  * 最小 `slots` 面调用真实 `apply`，把它交出去的组件捕获下来 —— 这样烟测同时覆盖
  * 「注册时用的 children 声明 / locale / priority」这条真实路径，而不是直接 import 内部符号。
  */
-function loadClientBundle() {
+function loadClientBundle(face = buildPrimitivesFace()) {
   const source = readFileSync(path.join(ROOT, 'lib/client.js'), 'utf8')
-  const face = buildPrimitivesFace()
   let captured
   const window = {
     __ModuleLoader__: {
@@ -193,4 +192,15 @@ test('渲染烟测：宿主导出表里**没有任何**旧图标名时也不崩�
     const html = renderToStaticMarkup(React.createElement(registration.component, { ...hostProps(), wide }))
     assert.equal(html.includes('error.title'), false, `侧栏(wide=${wide}) 被错误边界接管了：${html.slice(0, 400)}`)
   }
+})
+
+test('portable bundle smoke renders the wide loading view and collapsed sidebar', () => {
+  const face = Object.fromEntries(['Button', 'Modal', 'Menu', 'StateDot'].map(name => [name, stubComponent('div')]))
+  const { registration } = loadClientBundle(face)
+  const wide = renderToStaticMarkup(React.createElement(registration.component, hostProps()))
+  const rail = renderToStaticMarkup(React.createElement(registration.component, { ...hostProps(), wide: false }))
+  assert.match(wide, /正在加载工作区/)
+  assert.match(wide, /搜索会话/)
+  assert.ok(rail.length > 0)
+  assert.doesNotMatch(rail, /正在加载工作区|搜索会话/)
 })

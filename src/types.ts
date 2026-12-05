@@ -77,6 +77,14 @@ export interface WorkspaceRow {
   remote?: WorkspaceRemoteView
 }
 
+/** 固定远程分区按后端提供的创建操作。 */
+export interface DsRemoteSessionCreateActions {
+  /** Harness 创建需要目标主机的持久原生网关。 */
+  readonly sessionCreate: boolean
+  /** ACP 使用独立的远程会话工具。 */
+  readonly acpSessionCreate: boolean
+}
+
 /** 一个会话行（宿主 sessions 快照的投影）。 */
 export interface SessionRow {
   sessionId: string
@@ -94,9 +102,11 @@ export interface SessionRow {
   blank: boolean
   cwd?: string
   parentSessionId?: string
-  origin?: 'subagent'
+  /** 来源由宿主提供，只有 'subagent' 表示子代理。 */
+  origin?: string
   pendingInteraction?: string
   completed?: boolean
+  runningSubagents?: number
   title?: string
 }
 

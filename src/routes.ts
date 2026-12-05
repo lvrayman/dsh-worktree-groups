@@ -40,7 +40,7 @@ import {
   getRemoteRepoFactsService,
   loadRemoteRepoFacts,
 } from './remote-repo-facts.js'
-import { createDsRemoteHostManager, DS_REMOTE_ROUTE_PATHS } from './ds-remote-bridge.js'
+import { createDsRemoteHostManager, DS_REMOTE_ACTION_ROUTES, DS_REMOTE_ROUTE_PATHS } from './ds-remote-bridge.js'
 
 import type { LedgerArchivedProject, LedgerData, LedgerStore } from './ledger.js'
 import type {
@@ -80,6 +80,8 @@ export const ROUTE_PATHS = {
   dsRemoteSessionPreset: DS_REMOTE_ROUTE_PATHS.sessionPreset,
   dsRemoteModelCatalog: DS_REMOTE_ROUTE_PATHS.modelCatalog,
   dsRemoteSwitchFull: DS_REMOTE_ROUTE_PATHS.switchFull,
+  ...Object.fromEntries(Object.entries(DS_REMOTE_ACTION_ROUTES).map(([action, path]) =>
+    ['dsRemote' + action[0]!.toUpperCase() + action.slice(1), path])),
 } as const
 
 /**
@@ -120,6 +122,7 @@ interface HostWorkspaceRegistry {
   create?: (path: string, title?: string) => Promise<HostWorkspaceEntity | undefined>
   delete?: (id: string) => Promise<boolean>
   archivedSessionIds?: unknown
+  pinnedSessionIds?: unknown
 }
 
 /** `ctx.sessionPersistence.list()` 的单项（宿主契约 §A1.2）。 */
@@ -159,6 +162,7 @@ interface SummaryLike {
   title?: unknown
   pendingInteraction?: unknown
   completed?: unknown
+  runningSubagents?: unknown
   projections?: { values?: { title?: unknown } }
 }
 
@@ -620,7 +624,7 @@ export async function loadSessionSummaries(
           blank: (entry as { seq?: unknown }).seq === 0,
           cwd: nonEmptyString(header?.cwd),
           parentSessionId: nonEmptyString(header?.parentSession),
-          origin: header?.origin === 'subagent' ? 'subagent' : undefined,
+          origin: nonEmptyString(header?.origin),
         })
       }
     }
@@ -723,10 +727,12 @@ function toSessionRow(
   const updatedAt = finiteNumber(summary?.updatedAt) ?? finiteNumber(header?.createdAt) ?? 0
   const cwd = nonEmptyString(summary?.cwd) ?? nonEmptyString(header?.cwd)
   const parentSessionId =
-    nonEmptyString(summary?.parentSessionId) ?? nonEmptyString(header?.parentSession)
-  const originValue = summary?.origin ?? header?.origin
+    nonEmptyString(summary?.parentSessionId) ?? nonEmptyString(summary?.parentSession) ?? nonEmptyString(header?.parentSession)
+  const origin = nonEmptyString(summary?.origin) ?? nonEmptyString(header?.origin)
   const title = summary === undefined ? undefined : summaryTitle(summary)
-  const pendingInteraction = nonEmptyString(summary?.pendingInteraction)
+  const pending = summary?.pendingInteraction
+  const pendingInteraction = nonEmptyString(isPlainRecord(pending) ? pending['kind'] : pending)
+  const runningSubagents = finiteNumber(summary?.runningSubagents)
   const completed = typeof summary?.completed === 'boolean' ? summary.completed : undefined
 
   const row: SessionRow = {
@@ -741,9 +747,12 @@ function toSessionRow(
   // 裁定 8：cwd 可缺失。缺失时不写该键，由 buildProjects 的 assignSession 归入未分组。
   if (cwd !== undefined) row.cwd = cwd
   if (parentSessionId !== undefined) row.parentSessionId = parentSessionId
-  if (originValue === 'subagent') row.origin = 'subagent'
+  if (origin !== undefined) row.origin = origin
   if (pendingInteraction !== undefined) row.pendingInteraction = pendingInteraction
   if (completed !== undefined) row.completed = completed
+  if (runningSubagents !== undefined && Number.isInteger(runningSubagents) && runningSubagents >= 0) {
+    row.runningSubagents = runningSubagents
+  }
   if (title !== undefined) row.title = title
   return row
 }
@@ -863,6 +872,7 @@ export interface TreeSnapshot {
   ledger: LedgerData
   sessions: SessionRow[]
   archivedSessionIds: string[]
+  pinnedSessionIds?: string[]
   /** 归一化工作区路径 → workspaceId。 */
   workspaceByPath: Record<string, string>
   /** 白名单：全部已知 worktree 路径（归一化）。 */
@@ -1311,11 +1321,21 @@ async function openRemoteGatewayStream(
   throw new Error('typertGateway does not support stream opening')
 }
 
+interface RemoteWorkspaceBaseline {
+  workspaces: WorkspaceRow[]
+  archivedSessionIds: string[]
+  pinnedSessionIds?: string[]
+}
+
+function optionalStringIds(value: unknown): string[] | undefined {
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : undefined
+}
+
 /** Tier 2：从远端 `workspace/follow` 首帧 baseline 读取工作区列表与归档会话集合（带超时防挂起）。 */
 async function readRemoteGatewayWorkspaces(
   gateway: HostTypertGateway,
   signal?: AbortSignal,
-): Promise<{ workspaces: WorkspaceRow[]; archivedSessionIds: string[] }> {
+): Promise<RemoteWorkspaceBaseline> {
   const lifetime = new AbortController()
   const timed = withRemoteTimeoutSignal(signal)
   const activeSignal = AbortSignal.any([timed.signal, lifetime.signal])
@@ -1360,15 +1380,10 @@ async function readRemoteGatewayWorkspaces(
           updatedAt: typeof raw['updatedAt'] === 'string' ? raw['updatedAt'] : '',
         })
       }
-      const rawArchived = baseline?.['archivedSessionIds']
-      const archivedSessionIds: string[] = []
-      if (Array.isArray(rawArchived)) {
-        for (const id of rawArchived) {
-          const s = nonEmptyString(id)
-          if (s !== undefined) archivedSessionIds.push(s)
-        }
-      }
-      return { workspaces, archivedSessionIds }
+      const archivedSessionIds = (optionalStringIds(baseline?.['archivedSessionIds']) ?? [])
+        .map(nonEmptyString).filter((id): id is string => id !== undefined)
+      const pinnedSessionIds = optionalStringIds(baseline?.['pinnedSessionIds'])
+      return { workspaces, archivedSessionIds, pinnedSessionIds }
     } finally {
       lifetime.abort()
       await iterator.return?.().catch(() => undefined)
@@ -1721,7 +1736,7 @@ async function scanRemoteGatewayRepos(
 /**
  * Tier 2：通过给定的远端 `HostTypertGateway` 收集远端主机的完整工作区/worktree 树快照。
  *
- * 当 `preloadedWorkspaces` 非空时直接复用（用于后台 `withToolRemote` 连接，无需额外开 `workspace/follow` 流）。
+ * 复用已预载的工作区目录，同时在网关支持流时读取 baseline 中的归档和置顶集合。
  */
 async function collectRemoteGatewaySnapshotWith(
   gateway: HostTypertGateway | undefined,
@@ -1751,12 +1766,11 @@ async function collectRemoteGatewaySnapshotWith(
     }
   }
 
-  const [{ workspaces, archivedSessionIds }, sessions] = await Promise.all([
-    preloadedWorkspaces !== undefined
-      ? Promise.resolve({ workspaces: [...preloadedWorkspaces], archivedSessionIds: [] as string[] })
-      : readRemoteGatewayWorkspaces(gateway, signal),
+  const [{ workspaces: followedWorkspaces, archivedSessionIds, pinnedSessionIds }, sessions] = await Promise.all([
+    readRemoteGatewayWorkspaces(gateway, signal),
     readRemoteGatewaySessions(gateway, signal),
   ])
+  const workspaces = preloadedWorkspaces !== undefined ? [...preloadedWorkspaces] : followedWorkspaces
 
   const { repos, pathToCommonDir, liveWorkspacePaths } = await scanRemoteGatewayRepos(
     gateway,
@@ -1814,6 +1828,7 @@ async function collectRemoteGatewaySnapshotWith(
     workspaces,
     sessions,
     archivedSessionIds,
+    pinnedSessionIds,
     repos: repoRecord,
     repoByWorkspacePath,
     workspaceByPath,
@@ -1853,6 +1868,7 @@ export async function buildTreePayloadFromRemoteGateway(
   ungrouped: SessionRow[]
   workspaceByPath: Record<string, string>
   archivedSessionIds: string[]
+  pinnedSessionIds?: string[]
 }> {
   const snapshot = await collectRemoteGatewaySnapshotWith(
     gateway,
@@ -1877,6 +1893,7 @@ export async function buildTreePayloadFromRemoteGateway(
     ungrouped,
     workspaceByPath: snapshot.workspaceByPath,
     archivedSessionIds: snapshot.archivedSessionIds,
+    ...(snapshot.pinnedSessionIds === undefined ? {} : { pinnedSessionIds: snapshot.pinnedSessionIds }),
   }
 }
 
@@ -2357,6 +2374,7 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
     ledger: ledgerData,
     sessions,
     archivedSessionIds,
+    pinnedSessionIds: optionalStringIds(registry?.pinnedSessionIds),
     workspaceByPath,
     knownWorktreePaths,
     knownRepoPaths,
@@ -2421,6 +2439,7 @@ export interface TreePayload {
   archivedSessionIds: string[]
   workspaceByPath: Record<string, string>
   archivedProjects: ArchivedProjectRow[]
+  pinnedSessionIds?: string[]
   /** 可选：仅当存在远程项目且 `remoteRepoFacts` 提供 Phase 2 写能力时附带；否则省略键以保持 0.1.7 逐字节兼容。 */
   remoteCapabilities?: RemoteRepoCapabilities
 }
@@ -2466,6 +2485,7 @@ export async function buildTreePayload(
     if (workspaceSignature(refreshed.workspaces) !== workspaceSignature(snapshot.workspaces)) {
       snapshot.workspaces = refreshed.workspaces
       snapshot.archivedSessionIds = loadArchivedSessionIds(refreshed.registry)
+      snapshot.pinnedSessionIds = optionalStringIds(refreshed.registry?.pinnedSessionIds)
     }
     // 被注销的 workspaceId 必须从路径索引里摘掉 —— 这一步与「注册表内容是否变」
     // 无关：`registry.delete()` 已成功，索引里的旧映射就是脏数据。
@@ -2565,6 +2585,7 @@ export async function buildTreePayload(
     archivedSessionIds: snapshot.archivedSessionIds,
     workspaceByPath: snapshot.workspaceByPath,
     archivedProjects: archivedRows,
+    ...(snapshot.pinnedSessionIds === undefined ? {} : { pinnedSessionIds: snapshot.pinnedSessionIds }),
     ...(remoteCapabilities === undefined ? {} : { remoteCapabilities }),
   }
 }
@@ -3367,6 +3388,7 @@ export function registerRoutes(ctx: Context): void {
 
   // 2026-12-04：ds-harness-remote 侧栏独立远程主机分区与内置远端会话视图端点。
   const dsRemote = createDsRemoteHostManager(ctx, {
+    readGatewayWorkspacePins: async (gateway, signal) => (await readRemoteGatewayWorkspaces(gateway, signal)).pinnedSessionIds,
     buildGatewayTree: (gateway, targetKey, preloadedWorkspaces, signal) =>
       buildTreePayloadFromRemoteGateway(gateway as HostTypertGateway, targetKey, preloadedWorkspaces, signal),
   })
@@ -3375,6 +3397,17 @@ export function registerRoutes(ctx: Context): void {
     const result = await dsRemote.listHosts()
     json(res, 200, result)
   })
+
+  for (const action of Object.keys(DS_REMOTE_ACTION_ROUTES) as (keyof typeof DS_REMOTE_ACTION_ROUTES)[]) {
+    register(DS_REMOTE_ACTION_ROUTES[action], action, async (req, res) => {
+      if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST')
+        return json(res, 405, { ok: false, error: 'Method not allowed' })
+      }
+      const result = await dsRemote.performAction(action, await readBody(req))
+      json(res, 200, result)
+    })
+  }
 
   register(ROUTE_PATHS.dsRemoteConnect, 'ds-remote-connect', async (req, res) => {
     const body = await readBody(req)
@@ -3386,7 +3419,12 @@ export function registerRoutes(ctx: Context): void {
   register(ROUTE_PATHS.dsRemoteDisconnect, 'ds-remote-disconnect', async (req, res) => {
     const body = await readBody(req)
     const hostId = bodyString(body, 'hostId') ?? ''
-    const result = dsRemote.disconnectHost(hostId)
+    const expectedConnectionGen = body['expectedConnectionGen']
+    if (expectedConnectionGen !== undefined && (typeof expectedConnectionGen !== 'number' ||
+      !Number.isSafeInteger(expectedConnectionGen) || expectedConnectionGen <= 0)) {
+      return json(res, 200, { ok: false, code: 'INVALID_INPUT', message: 'expectedConnectionGen 必须为正整数' })
+    }
+    const result = dsRemote.disconnectHost(hostId, expectedConnectionGen)
     json(res, 200, result)
   })
 
@@ -3402,7 +3440,7 @@ export function registerRoutes(ctx: Context): void {
   register(ROUTE_PATHS.dsRemoteSessionBind, 'ds-remote-session-bind', async (req, res) => {
     const body = await readBody(req)
     const workspaceId = bodyString(body, 'workspaceId')
-    const result = dsRemote.bindSession({
+    const result = await dsRemote.bindSession({
       hostId: bodyString(body, 'hostId') ?? '',
       sessionId: bodyString(body, 'sessionId') ?? '',
       ...(workspaceId !== undefined ? { workspaceId } : {}),
@@ -3452,11 +3490,15 @@ export function registerRoutes(ctx: Context): void {
   register(ROUTE_PATHS.dsRemoteSessionCreate, 'ds-remote-session-create', async (req, res) => {
     const body = await readBody(req)
     const preset = bodyString(body, 'preset')
+    const currentSessionId = bodyString(body, 'currentSessionId')
+    const reuseBlank = body['reuseBlank']
     const result = await dsRemote.createSession({
       hostId: bodyString(body, 'hostId') ?? '',
       backend: bodyString(body, 'backend') ?? '',
       workspaceId: bodyString(body, 'workspaceId') ?? '',
       ...(preset !== undefined ? { preset } : {}),
+      ...(currentSessionId === undefined ? {} : { currentSessionId }),
+      ...(typeof reuseBlank === 'boolean' ? { reuseBlank } : {}),
     })
     json(res, 200, result)
   })

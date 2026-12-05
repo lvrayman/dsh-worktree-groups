@@ -4,7 +4,86 @@
  * 零 React / DOM / 宿主依赖，可直接被 `node --test` 单测验证。
  */
 
+import type { DsRemoteHostSummary } from './ds-remote-bridge.js'
+import type { IconName } from './icons.js'
+import type { Translate } from './locales.js'
+import { indexRunningSubagentDescendants } from './tree-model.js'
 import type { ProjectNode, SessionRow, WorktreeNode } from './types.js'
+
+export type RemoteMenuTarget = { hostId: string } & (
+  | { kind: 'host'; canSwitch: boolean; includeNonHarness: boolean }
+  | { kind: 'project'; projectKey: string; path?: string; title: string }
+  | { kind: 'worktree'; backend: 'harness'; workspaceId?: string; path: string; title: string; isMain: boolean }
+  | { kind: 'workspace'; backend: string; workspaceId?: string; path?: string; title: string; projectKey?: string }
+  | { kind: 'session'; backend: string; sessionId: string; title: string; pinned?: boolean }
+)
+
+type RemoteActionFlags = NonNullable<DsRemoteHostSummary['actions']>
+export type RemoteMenuCapabilities = Pick<DsRemoteHostSummary, 'connected' | 'tier' | 'actions'> & { connecting?: boolean; legacyRoutes?: boolean }
+export type RemoteMenuAction = Exclude<keyof RemoteActionFlags, 'acpSessionCreate' | 'worktreeBranches' | 'workspaceUnarchive' | 'sessionUnarchive'>
+  | 'connect' | 'disconnect' | 'refresh' | 'toggleBackends' | 'switchFull' | 'unpinHost'
+  | 'copyPath' | 'copySessionId' | 'sessionUnpin' | 'restartRequired'
+
+export interface RemoteMenuItem {
+  id: RemoteMenuAction
+  label: string
+  icon: IconName
+  danger?: boolean
+}
+
+export function buildRemoteMenuItems(target: RemoteMenuTarget, capabilities: RemoteMenuCapabilities, t: Translate): RemoteMenuItem[] {
+  const items: RemoteMenuItem[] = []
+  const add = (id: RemoteMenuAction, key: string, icon: IconName, danger = false) =>
+    items.push({ id, label: t(key), icon, ...(danger ? { danger } : {}) })
+  const allows = (action: keyof RemoteActionFlags) => capabilities.connected && capabilities.actions?.[action] === true
+  const tier1 = capabilities.tier === 1
+  switch (target.kind) {
+    case 'host':
+      if (capabilities.connected) {
+        add('disconnect', 'dsRemote.disconnect', 'edit')
+        add('refresh', 'dsRemote.refresh', 'refresh')
+      } else if (capabilities.connecting) {
+        add('disconnect', 'dsRemote.cancelConnection', 'edit')
+      } else {
+        add('connect', 'dsRemote.connect', 'plus')
+      }
+      add('toggleBackends', target.includeNonHarness ? 'dsRemote.hideBackends' : 'dsRemote.showBackends', 'folderOpen')
+      if (target.canSwitch) add('switchFull', 'dsRemote.switchFull', 'panelLeft')
+      add('unpinHost', 'dsRemote.unpinHost', 'trash', true)
+      break
+    case 'project':
+      if (target.path?.trim()) add('copyPath', 'menu.copyPath', 'copy')
+      if (tier1 && target.path && allows('worktreeBranches') && allows('worktreeCreate')) add('worktreeCreate', 'worktree.create', 'branch')
+      if (tier1 && allows('workspaceArchive')) add('workspaceArchive', 'menu.archiveWorkspace', 'archive')
+      break
+    case 'workspace':
+    case 'worktree':
+      if ((target.backend === 'harness' && (target.workspaceId || target.path) && allows('sessionCreate')) ||
+        (target.backend === 'acp' && target.workspaceId && capabilities.actions?.acpSessionCreate === true)) {
+        add('sessionCreate', 'menu.newSession', 'plus')
+      }
+      if (target.path?.trim()) add('copyPath', 'menu.copyPath', 'copy')
+      if (target.backend === 'harness' && target.workspaceId && allows('workspaceRename')) add('workspaceRename', 'dialog.renameWorkspace', 'edit')
+      if (tier1 && target.backend === 'harness') {
+        if (target.kind === 'workspace' && target.projectKey && allows('workspaceArchive')) add('workspaceArchive', 'menu.archiveWorkspace', 'archive')
+        if (target.kind === 'worktree' && !target.isMain && target.workspaceId && target.path && allows('worktreeRemove')) add('worktreeRemove', 'worktree.remove', 'trash', true)
+      }
+      break
+    case 'session':
+      if (!target.sessionId) break
+      if (target.backend === 'harness') {
+        if (allows('sessionPin')) add(target.pinned ? 'sessionUnpin' : 'sessionPin', target.pinned ? 'dsRemote.unpinSession' : 'dsRemote.pinSession', 'edit')
+        if (allows('sessionRename')) add('sessionRename', 'menu.rename', 'edit')
+        if (allows('sessionFork')) add('sessionFork', 'menu.fork', 'branch')
+      }
+      add('copySessionId', 'dsRemote.copySessionId', 'copy')
+      if (target.backend === 'harness' && allows('sessionArchive')) add('sessionArchive', 'menu.archive', 'archive')
+  }
+  if (capabilities.legacyRoutes && (target.kind === 'project' || ('backend' in target && target.backend === 'harness'))) {
+    add('restartRequired', 'dsRemote.restartActions', 'refresh')
+  }
+  return items
+}
 
 export const PINNED_REMOTE_HOSTS_KEY = 'dsh-worktree-groups:ds-remote-hosts:v1'
 export const REMOTE_SESSION_BASE_LIMIT = 5
@@ -16,6 +95,94 @@ export interface StorageLike {
   getItem(key: string): string | null
   setItem(key: string, value: string): void
   removeItem?(key: string): void
+}
+
+export const REMOTE_UI_KEY = 'dsh-worktree-groups:ds-remote-ui:v1'
+export type RemoteUiBackend = 'harness' | 'acp' | 'codex'
+export interface RemoteUiNode {
+  collapsed?: boolean
+  expandLevel?: number
+}
+export interface RemoteUiHost {
+  connectionIntent?: 'connect' | 'disconnect'
+  collapsed?: boolean
+  backends?: Partial<Record<RemoteUiBackend, { nodes: Record<string, RemoteUiNode> }>>
+}
+export interface RemoteUiState {
+  version: 1
+  hosts: Record<string, RemoteUiHost>
+}
+
+function uiRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+
+function parseRemoteUiState(value: unknown): RemoteUiState {
+  const data = uiRecord(value)
+  const hosts = data?.['version'] === 1 ? uiRecord(data['hosts']) : undefined
+  const entries: [string, RemoteUiHost][] = []
+  for (const [hostId, rawHost] of Object.entries(hosts ?? {})) {
+    const host = uiRecord(rawHost)
+    if (!host || !hostId.trim()) continue
+    const entry: RemoteUiHost = {}
+    const intent = host['connectionIntent']
+    if (intent === 'connect' || intent === 'disconnect') entry.connectionIntent = intent
+    if (typeof host['collapsed'] === 'boolean') entry.collapsed = host['collapsed']
+    const backends = uiRecord(host['backends'])
+    for (const backend of ['harness', 'acp', 'codex'] as const) {
+      const nodes = uiRecord(uiRecord(backends?.[backend])?.['nodes'])
+      if (!nodes) continue
+      const nodeEntries: [string, RemoteUiNode][] = []
+      for (const [key, rawNode] of Object.entries(nodes)) {
+        const node = uiRecord(rawNode)
+        if (!node || !key.trim()) continue
+        const { collapsed, expandLevel } = node
+        nodeEntries.push([key, {
+          ...(typeof collapsed === 'boolean' ? { collapsed } : {}),
+          ...(typeof expandLevel === 'number' && Number.isSafeInteger(expandLevel) && expandLevel >= 0 ? { expandLevel } : {}),
+        }])
+      }
+      entry.backends ??= {}
+      entry.backends[backend] = { nodes: Object.fromEntries(nodeEntries) }
+    }
+    entries.push([hostId, entry])
+  }
+  return { version: 1, hosts: Object.fromEntries(entries) }
+}
+
+export function createRemoteUiStorage(storage?: StorageLike | null) {
+  let state: RemoteUiState = { version: 1, hosts: {} }
+  let storedRaw: string | null | undefined
+  const read = () => {
+    try {
+      const raw = storage?.getItem(REMOTE_UI_KEY)
+      if (raw !== storedRaw) {
+        storedRaw = raw
+        state = { version: 1, hosts: {} }
+        if (raw) state = parseRemoteUiState(JSON.parse(raw))
+      }
+    } catch {
+      // Keep the in-memory state when storage is denied.
+    }
+    return state
+  }
+  return {
+    read,
+    updateHost(hostId: string, update: (host: RemoteUiHost) => RemoteUiHost): RemoteUiState {
+      const { hosts } = read()
+      state = { version: 1, hosts: { ...hosts, [hostId]: update(Object.hasOwn(hosts, hostId) ? hosts[hostId]! : {}) } }
+      try {
+        if (storage) {
+          const raw = JSON.stringify(state)
+          storage.setItem(REMOTE_UI_KEY, raw)
+          storedRaw = raw
+        }
+      } catch {
+        // The current sidebar can still use its in-memory state.
+      }
+      return state
+    },
+  }
 }
 
 export interface PinnedRemoteHost {
@@ -41,6 +208,12 @@ export interface RemoteSessionItem {
   readonly running?: boolean
   readonly status?: string
   readonly blank?: boolean
+  readonly pinned?: boolean
+  readonly pendingInteraction?: string
+  readonly completed?: boolean
+  readonly runningSubagents?: number
+  readonly origin?: string
+  readonly parentSessionId?: string
 }
 
 export interface RemoteSessionTarget {
@@ -68,34 +241,70 @@ export function remoteWorkspaceKey(backend: string, workspaceId: string): string
   return `${backend}:${workspaceId}`
 }
 
+function parsePinnedRemoteHosts(raw: string | null): PinnedRemoteHost[] {
+  if (typeof raw !== 'string' || raw.trim() === '') return []
+  const parsed: unknown = JSON.parse(raw)
+  if (!Array.isArray(parsed)) return []
+  const out: PinnedRemoteHost[] = []
+  const seen = new Set<string>()
+  for (const item of parsed) {
+    if (item === null || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const hostId = typeof rec['hostId'] === 'string' ? rec['hostId'].trim() : ''
+    if (hostId === '' || seen.has(hostId)) continue
+    seen.add(hostId)
+    const name = typeof rec['name'] === 'string' && rec['name'].trim() !== '' ? rec['name'].trim() : hostId
+    const platform = typeof rec['platform'] === 'string' ? rec['platform'] : undefined
+    out.push({
+      hostId,
+      name,
+      ...(platform !== undefined ? { platform } : {}),
+      collapsed: rec['collapsed'] !== false,
+      includeNonHarness: rec['includeNonHarness'] === true,
+    })
+  }
+  return out
+}
+
 export function loadPinnedRemoteHosts(storage?: StorageLike | null): PinnedRemoteHost[] {
-  if (storage === undefined || storage === null) return []
   try {
-    const raw = storage.getItem(PINNED_REMOTE_HOSTS_KEY)
-    if (typeof raw !== 'string' || raw.trim() === '') return []
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    const out: PinnedRemoteHost[] = []
-    const seen = new Set<string>()
-    for (const item of parsed) {
-      if (item === null || typeof item !== 'object') continue
-      const rec = item as Record<string, unknown>
-      const hostId = typeof rec['hostId'] === 'string' ? rec['hostId'].trim() : ''
-      if (hostId === '' || seen.has(hostId)) continue
-      seen.add(hostId)
-      const name = typeof rec['name'] === 'string' && rec['name'].trim() !== '' ? rec['name'].trim() : hostId
-      const platform = typeof rec['platform'] === 'string' ? rec['platform'] : undefined
-      out.push({
-        hostId,
-        name,
-        ...(platform !== undefined ? { platform } : {}),
-        collapsed: rec['collapsed'] !== false,
-        includeNonHarness: rec['includeNonHarness'] === true,
-      })
-    }
-    return out
+    return parsePinnedRemoteHosts(storage?.getItem(PINNED_REMOTE_HOSTS_KEY) ?? null)
   } catch {
     return []
+  }
+}
+
+export function createPinnedRemoteHostsStorage(storage?: StorageLike | null) {
+  let hosts: PinnedRemoteHost[] = []
+  let storedRaw: string | null | undefined
+  const read = () => {
+    try {
+      const raw = storage?.getItem(PINNED_REMOTE_HOSTS_KEY)
+      if (raw !== undefined && raw !== storedRaw) {
+        storedRaw = raw
+        hosts = []
+        hosts = parsePinnedRemoteHosts(raw)
+      }
+    } catch {
+      // Keep in-memory edits if the browser denies storage access.
+    }
+    return hosts
+  }
+  return {
+    read,
+    update(updater: (hosts: PinnedRemoteHost[]) => PinnedRemoteHost[]): PinnedRemoteHost[] {
+      hosts = updater(read())
+      try {
+        if (storage) {
+          const raw = JSON.stringify(hosts)
+          storage.setItem(PINNED_REMOTE_HOSTS_KEY, raw)
+          storedRaw = raw
+        }
+      } catch {
+        // The current sidebar can still use its in-memory state.
+      }
+      return hosts
+    },
   }
 }
 
@@ -169,11 +378,10 @@ export function resolveRemoteSessionDisplayTitle(session: {
   readonly sessionId: string
   readonly title?: string
   readonly blank?: boolean
-}): string {
-  if (typeof session.title === 'string' && session.title.trim() !== '') {
-    return session.title.trim()
-  }
-  if (session.blank === true) return DEFAULT_NEW_REMOTE_SESSION_TITLE
+}, blankTitle = DEFAULT_NEW_REMOTE_SESSION_TITLE): string {
+  const title = session.title?.trim()
+  if (title && (title !== DEFAULT_NEW_REMOTE_SESSION_TITLE || session.blank !== true)) return title
+  if (session.blank === true) return blankTitle
   return session.sessionId
 }
 
@@ -345,11 +553,13 @@ export function findRemoteHostForSession(
   sessionId?: string,
 ): string | undefined {
   if (typeof sessionId !== 'string' || sessionId === '') return undefined
+  let match: string | undefined
   for (const [hostId, rt] of Object.entries(runtimeByHost)) {
-    if (rt.phase !== 'connected') continue
-    if (findSessionInHostState(rt, sessionId) !== undefined) return hostId
+    if (rt.phase !== 'connected' || findSessionInHostState(rt, sessionId) === undefined) continue
+    if (match !== undefined) return undefined
+    match = hostId
   }
-  return undefined
+  return match
 }
 
 export function remoteSessionNeedsSync(
@@ -372,20 +582,67 @@ export function remoteSessionNeedsSync(
   return false
 }
 
-export function filterVisibleRemoteTreeSessions(
-  sessions: readonly SessionRow[],
+export function remoteSessionRunning(session: RemoteSessionItem): boolean {
+  return session.running === true || (session.running === undefined && session.status === 'running')
+}
+
+export function sortRemoteSessions<T extends RemoteSessionItem>(sessions: readonly T[]): T[] {
+  const time = (s: T) => typeof s.updatedAt === 'number' && Number.isFinite(s.updatedAt) ? s.updatedAt : -Infinity
+  return [...sessions].sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true)
+    || Number(remoteSessionRunning(b)) - Number(remoteSessionRunning(a))
+    || time(b) - time(a))
+}
+
+interface RemoteSessionProjection {
+  pinnedIds: ReadonlySet<string>
+  runningChildrenById: ReadonlyMap<string, number>
+}
+
+export function remoteSessionProjection(
+  projects: readonly ProjectNode[],
+  ungrouped: readonly RemoteSessionItem[] = [],
+  pinnedSessionIds: readonly string[] = [],
+): RemoteSessionProjection {
+  const rows = new Map<string, RemoteSessionItem>()
+  const collect = (list: readonly RemoteSessionItem[]) => {
+    for (const row of list) rows.set(bareRemoteSessionId(row.sessionId), row)
+  }
+  collect(ungrouped)
+  for (const project of projects) {
+    collect(project.history ?? [])
+    collect(project.flatSessions ?? [])
+    for (const worktree of project.worktrees ?? []) collect(worktree.sessions ?? [])
+  }
+  const runningChildrenById = indexRunningSubagentDescendants([...rows.values()])
+  return { pinnedIds: new Set(pinnedSessionIds.map(bareRemoteSessionId)), runningChildrenById }
+}
+
+export function filterVisibleRemoteTreeSessions<T extends RemoteSessionItem>(
+  sessions: readonly T[],
   archivedSet: ReadonlySet<string>,
   activeSessionId?: string,
-): SessionRow[] {
-  return sessions
+  projection?: RemoteSessionProjection,
+  retainedBlankSessions?: ReadonlySet<string>,
+): T[] {
+  const visible = sessions
     .filter((s) => {
-      if (s.origin === 'subagent' || (typeof s.parentSessionId === 'string' && s.parentSessionId !== '')) return false
-      if (s.blank === true && !sameRemoteSessionId(s.sessionId, activeSessionId)) return false
+      if (s.origin === 'subagent') return false
       const bare = bareRemoteSessionId(s.sessionId)
+      if (s.blank === true && !sameRemoteSessionId(s.sessionId, activeSessionId) && !retainedBlankSessions?.has(bare)) return false
       if (archivedSet.has(s.sessionId) || archivedSet.has(bare) || archivedSet.has(`session-${bare}`)) return false
       return true
     })
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    .map(row => {
+      const id = bareRemoteSessionId(row.sessionId)
+      const pinned = row.pinned === true || projection?.pinnedIds.has(id) === true
+      const runningSubagents = row.runningSubagents ?? (projection?.runningChildrenById.get(id) || undefined)
+      return {
+        ...row,
+        ...(pinned ? { pinned } : {}),
+        ...(runningSubagents !== undefined ? { runningSubagents } : {}),
+      }
+    })
+  return sortRemoteSessions(visible)
 }
 
 export function insertOptimisticRemoteSession(
@@ -459,7 +716,9 @@ export function filterRemoteProjects(
   searchQuery: string,
   archivedSessionIds: readonly string[] = [],
   activeSessionId?: string,
+  state: { pinnedSessionIds?: readonly string[]; ungrouped?: readonly SessionRow[]; retainedBlankSessions?: ReadonlySet<string> } = {},
 ): ProjectNode[] {
+  const projection = remoteSessionProjection(projects, state.ungrouped, state.pinnedSessionIds)
   const archivedSet = new Set<string>()
   for (const id of archivedSessionIds) {
     if (typeof id === 'string' && id !== '') archivedSet.add(id)
@@ -468,11 +727,11 @@ export function filterRemoteProjects(
   const out: ProjectNode[] = []
 
   for (const proj of projects) {
-    const cleanHistory = filterVisibleRemoteTreeSessions(proj.history ?? [], archivedSet, activeSessionId)
-    const cleanFlat = filterVisibleRemoteTreeSessions(proj.flatSessions ?? [], archivedSet, activeSessionId)
+    const cleanHistory = filterVisibleRemoteTreeSessions(proj.history ?? [], archivedSet, activeSessionId, projection, state.retainedBlankSessions)
+    const cleanFlat = filterVisibleRemoteTreeSessions(proj.flatSessions ?? [], archivedSet, activeSessionId, projection, state.retainedBlankSessions)
     const cleanWorktrees: WorktreeNode[] = (proj.worktrees ?? []).map((wt) => ({
       ...wt,
-      sessions: filterVisibleRemoteTreeSessions(wt.sessions ?? [], archivedSet, activeSessionId),
+      sessions: filterVisibleRemoteTreeSessions(wt.sessions ?? [], archivedSet, activeSessionId, projection, state.retainedBlankSessions),
     }))
 
     if (query === '') {
@@ -565,10 +824,7 @@ export function visibleRemoteSessions(
   expandedAll: boolean
 } {
   const safeSteps = Number.isFinite(expandSteps) && expandSteps > 0 ? Math.floor(expandSteps) : 0
-  let limit = REMOTE_SESSION_BASE_LIMIT
-  for (let k = 1; k <= safeSteps; k += 1) {
-    limit += REMOTE_SESSION_BASE_LIMIT * k
-  }
+  const limit = REMOTE_SESSION_BASE_LIMIT * (1 + safeSteps * (safeSteps + 1) / 2)
   const total = sessions.length
   if (total <= limit) {
     return {
@@ -1097,6 +1353,7 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
     sessionSvc: ClientSessionsServiceLike,
     meta: {
       sessionId: string
+      hostId?: string
       blank?: boolean
       title?: string
       placeholderTitle?: string
@@ -1128,6 +1385,7 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
     const blank = typeof snap?.blank === 'boolean' ? (meta.blank === false ? false : snap.blank) : meta.blank === true
     return {
       id: meta.sessionId,
+      ...(meta.hostId !== undefined ? { hostId: meta.hostId } : {}),
       displayTitle: title ?? meta.placeholderTitle ?? meta.sessionId,
       running: snap?.running ?? false,
       retainedBy,

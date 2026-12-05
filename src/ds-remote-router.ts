@@ -57,6 +57,11 @@ function isGlobalLocalEndpoint(endpoint: string): boolean {
   return false
 }
 
+export function forkSessionId(result: unknown): string | undefined {
+  const id = isPlainObject(result) ? result['sessionId'] : result
+  return typeof id === 'string' && id.trim() !== '' ? id : undefined
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -120,7 +125,13 @@ export interface SessionScopedTypertRouterOptions {
 }
 
 export interface SessionScopedTypertRouter {
-  bindSession(hostId: string, sessionId?: string, workspaceId?: string): void
+  bindSession(hostId: string, sessionId: string, workspaceId?: string): string | undefined
+  bindSessionReceipt(hostId: string, sessionId: string, workspaceId?: string): string | undefined
+  retainSessionBinding(hostId: string, sessionId: string): void
+  sessionBindingError(hostId: string, sessionId: string): string | undefined
+  replaceHostSessions(hostId: string, sessionIds: readonly string[]): void
+  hasHostSession(hostId: string, sessionId: string): boolean
+  confirmHostSession(hostId: string, sessionId: string): void
   bindWorkspace(hostId: string, workspaceId: string): void
   attachHostEvents(hostId: string): void
   unbindHost(hostId: string): void
@@ -131,7 +142,20 @@ export interface SessionScopedTypertRouter {
 export function createSessionScopedTypertRouter(
   options: SessionScopedTypertRouterOptions,
 ): SessionScopedTypertRouter {
-  const sessionToHost = new Map<string, string>()
+  interface SessionOwnership {
+    readonly hosts: Set<string>
+    // 通过同一连接的会话目录或创建/分叉回执确认，独立于树的展示范围。
+    readonly confirmedHosts: Set<string>
+    // 断线时保留，阻止已打开会话的请求落入本机或被其他主机接管。
+    boundHostId?: string
+    // 写回执能证明同一个 ID 来自另一个主机，源主机断线后也保留此证据。
+    conflictingReceipt?: boolean
+  }
+
+  const sessions = new Map<string, SessionOwnership>()
+  const treeSessions = new Map<string, Set<string>>()
+  const disconnectedError = '远端主机连接已断开或尚未重新确认会话归属，请重新连接'
+  const conflictError = '远端会话 ID 存在跨主机归属冲突，无法使用原生路由'
   const workspaceToHost = new Map<string, string>()
 
   interface LocalEventSink {
@@ -272,19 +296,57 @@ export function createSessionScopedTypertRouter(
 
 
 
-  const bindSession = (hostId: string, sessionId?: string, workspaceId?: string): void => {
+  const ownershipOf = (id: string): SessionOwnership => {
+    let ownership = sessions.get(id)
+    if (ownership === undefined) {
+      ownership = { hosts: new Set(), confirmedHosts: new Set() }
+      sessions.set(id, ownership)
+    }
+    return ownership
+  }
+
+  const replaceHostSessions = (hostId: string, sessionIds: readonly string[]): void => {
+    const next = new Set<string>()
+    for (const raw of sessionIds) {
+      const id = nonEmptyString(raw)
+      if (id !== undefined) next.add(bareSessionId(id))
+    }
+    next.delete('')
+    for (const id of treeSessions.get(hostId) ?? []) {
+      const ownership = sessions.get(id)
+      if (ownership === undefined || next.has(id) || ownership.confirmedHosts.has(hostId)) continue
+      ownership.hosts.delete(hostId)
+      if (ownership.hosts.size === 0 && ownership.boundHostId === undefined) sessions.delete(id)
+    }
+    if (next.size === 0) treeSessions.delete(hostId)
+    else treeSessions.set(hostId, next)
+    for (const id of next) ownershipOf(id).hosts.add(hostId)
+  }
+
+  const confirmHostSession = (hostId: string, sessionId: string): void => {
+    const id = bareSessionId(sessionId.trim())
+    if (id === '' || options.resolveHostGateway(hostId) === undefined) return
+    const ownership = ownershipOf(id)
+    ownership.hosts.add(hostId)
+    ownership.confirmedHosts.add(hostId)
+  }
+
+  const hasOwnershipConflict = (ownership: SessionOwnership): boolean =>
+    ownership.hosts.size > 1 || ownership.conflictingReceipt === true
+
+  const bindSession = (hostId: string, sessionId: string, workspaceId?: string): string | undefined => {
     const h = hostId.trim()
-    if (h === '') return
-    if (typeof sessionId === 'string' && sessionId.trim() !== '') {
-      const s = sessionId.trim()
-      const bare = bareSessionId(s)
-      sessionToHost.set(s, h)
-      sessionToHost.set(bare, h)
-      sessionToHost.set(`session-${bare}`, h)
+    const id = bareSessionId(sessionId.trim())
+    if (h === '' || id === '') return '缺少 hostId 或 sessionId'
+    if (options.resolveHostGateway(h) === undefined) return disconnectedError
+    confirmHostSession(h, sessionId)
+    const ownership = ownershipOf(id)
+    if (hasOwnershipConflict(ownership) || (ownership.boundHostId !== undefined && ownership.boundHostId !== h)) {
+      return conflictError
     }
-    if (typeof workspaceId === 'string' && workspaceId.trim() !== '') {
-      workspaceToHost.set(workspaceId.trim(), h)
-    }
+    ownership.boundHostId = h
+    if (workspaceId !== undefined) bindWorkspace(h, workspaceId)
+    return undefined
   }
 
   const bindWorkspace = (hostId: string, workspaceId: string): void => {
@@ -292,6 +354,13 @@ export function createSessionScopedTypertRouter(
     const w = workspaceId.trim()
     if (h === '' || w === '') return
     workspaceToHost.set(w, h)
+  }
+
+  const ownsBoundSession = (hostId: string, sessionId: unknown, gateway: RemoteLiveGatewayLike): boolean => {
+    const id = nonEmptyString(sessionId)
+    if (id === undefined || options.resolveHostGateway(hostId) !== gateway) return false
+    const ownership = sessions.get(bareSessionId(id))
+    return ownership?.boundHostId === hostId && !hasOwnershipConflict(ownership) && ownership.hosts.has(hostId)
   }
 
   const attachHostEvents = (hostId: string): void => {
@@ -325,11 +394,10 @@ export function createSessionScopedTypertRouter(
           if (fType === 'waterfall') {
             if (options.isFullRemoteMode()) continue
             const eventId = typeof frame['eventId'] === 'string' ? frame['eventId'] : ''
-            if (eventId === '' || remoteClientId === undefined) continue
-            if (typeof frame['agentId'] === 'string' && frame['agentId'].trim() !== '') {
-              bindSession(h, frame['agentId'])
-            }
-            const delivered = deliverFrameToLocalClients(frame)
+            if (eventId === '' || remoteClientId === undefined || remoteEventRoutes.has(eventId)) continue
+            const delivered = ownsBoundSession(h, frame['agentId'], remoteGw)
+              ? deliverFrameToLocalClients(frame)
+              : 0
             if (delivered > 0) {
               remoteEventRoutes.set(eventId, {
                 hostId: h,
@@ -349,7 +417,8 @@ export function createSessionScopedTypertRouter(
           }
           if (fType === 'cancel') {
             const eventId = typeof frame['eventId'] === 'string' ? frame['eventId'] : ''
-            if (eventId !== '' && remoteEventRoutes.delete(eventId)) {
+            if (remoteEventRoutes.get(eventId)?.hostId === h) {
+              remoteEventRoutes.delete(eventId)
               deliverFrameToLocalClients(frame)
             }
           }
@@ -373,7 +442,7 @@ export function createSessionScopedTypertRouter(
           if (options.isFullRemoteMode()) continue
           if (!isPlainObject(frame)) continue
           if (frame['type'] === 'baseline') continue
-          if (typeof frame['sessionId'] !== 'string' || !Array.isArray(frame['changes'])) continue
+          if (!Array.isArray(frame['changes']) || !ownsBoundSession(h, frame['sessionId'], remoteGw)) continue
           for (const sink of activeControlSinks) {
             sink.push(frame)
           }
@@ -391,12 +460,22 @@ export function createSessionScopedTypertRouter(
       bridge.ac.abort()
     }
     cancelHostPendingEvents(hostId)
-    for (const [k, v] of sessionToHost) {
-      if (v === hostId) sessionToHost.delete(k)
+    treeSessions.delete(hostId)
+    for (const [id, ownership] of sessions) {
+      ownership.hosts.delete(hostId)
+      ownership.confirmedHosts.delete(hostId)
+      if (ownership.hosts.size === 0 && ownership.boundHostId === undefined) sessions.delete(id)
     }
     for (const [k, v] of workspaceToHost) {
       if (v === hostId) workspaceToHost.delete(k)
     }
+  }
+
+  const boundSessionError = (hostId: string, ownership: SessionOwnership | undefined): string | undefined => {
+    if (ownership?.boundHostId === undefined) return disconnectedError
+    if (ownership.boundHostId !== hostId || hasOwnershipConflict(ownership)) return conflictError
+    if (!ownership.hosts.has(hostId) || options.resolveHostGateway(hostId) === undefined) return disconnectedError
+    return undefined
   }
 
   const resolveHostForPayload = (endpoint: string, payload: unknown): string | undefined => {
@@ -404,14 +483,43 @@ export function createSessionScopedTypertRouter(
     if (isGlobalLocalEndpoint(endpoint)) return undefined
     const { sessionId, workspaceId } = extractRoutingIds(payload)
     if (sessionId !== undefined) {
-      const hit = sessionToHost.get(sessionId) ?? sessionToHost.get(bareSessionId(sessionId))
-      if (hit !== undefined) return hit
+      const ownership = sessions.get(bareSessionId(sessionId))
+      if (ownership?.boundHostId === undefined) return undefined
+      const hostId = ownership.boundHostId
+      const bindingError = boundSessionError(hostId, ownership)
+      if (bindingError !== undefined) throw new Error(bindingError)
+      return hostId
     }
     if (workspaceId !== undefined) {
       const hit = workspaceToHost.get(workspaceId)
       if (hit !== undefined) return hit
     }
     return undefined
+  }
+
+  // 创建回执确认 ID 来自远端，即使此时连接已经断开也禁止回落本机。
+  const retainSessionBinding = (hostId: string, sessionId: string): void => {
+    const id = bareSessionId(sessionId.trim())
+    if (id === '') return
+    const ownership = ownershipOf(id)
+    ownership.boundHostId ??= hostId
+    if (ownership.boundHostId !== hostId) ownership.conflictingReceipt = true
+  }
+
+  const bindSessionReceipt = (hostId: string, sessionId: string, workspaceId?: string): string | undefined => {
+    const bindingError = bindSession(hostId, sessionId, workspaceId)
+    if (bindingError !== undefined) retainSessionBinding(hostId, sessionId)
+    return bindingError
+  }
+
+  const bindForkResult = (hostId: string, gateway: RemoteLiveGatewayLike, result: unknown): void => {
+    const sessionId = forkSessionId(result)
+    if (sessionId === undefined) return
+    if (options.resolveHostGateway(hostId) !== gateway) {
+      retainSessionBinding(hostId, sessionId)
+      return
+    }
+    bindSessionReceipt(hostId, sessionId)
   }
 
   const install = (gateway: HostTypertGatewayMutable): (() => void) => {
@@ -437,11 +545,10 @@ export function createSessionScopedTypertRouter(
                   ...(isPlainObject(request['args']) ? { args: request['args'] } : {}),
                   ...(request['signal'] instanceof AbortSignal ? { signal: request['signal'] } : {}),
                 })
-                if (endpoint === 'session/fork' && typeof res === 'string' && res !== '') {
-                  bindSession(hostId, res)
-                }
+                if (endpoint === 'session/fork') bindForkResult(hostId, remoteGw, res)
                 return res
               }
+              throw new Error('远端网关不支持该 RPC')
             }
             return origInvoke.call(gateway, request)
           }
@@ -461,6 +568,7 @@ export function createSessionScopedTypertRouter(
                   request['signal'] instanceof AbortSignal ? request['signal'] : new AbortController().signal
                 return remoteGw.open(endpoint, { args: request['args'] }, signal, request['uplink'])
               }
+              throw new Error('远端网关不支持该流')
             }
             return origStream.call(gateway, request)
           }
@@ -506,7 +614,12 @@ export function createSessionScopedTypertRouter(
                 return { ok: true, value: undefined }
               }
             }
-            const hostId = resolveHostForPayload(endpoint, payload)
+            let hostId: string | undefined
+            try {
+              hostId = resolveHostForPayload(endpoint, payload)
+            } catch (error) {
+              return { ok: false, error: { message: error instanceof Error ? error.message : String(error) } }
+            }
             if (hostId !== undefined) {
               const remoteGw = options.resolveHostGateway(hostId)
               if (typeof remoteGw?.dispatch === 'function') {
@@ -514,13 +627,13 @@ export function createSessionScopedTypertRouter(
                 if (
                   endpoint === 'session/fork' &&
                   isPlainObject(res) &&
-                  res['ok'] === true &&
-                  typeof res['value'] === 'string'
+                  res['ok'] === true
                 ) {
-                  bindSession(hostId, res['value'])
+                  bindForkResult(hostId, remoteGw, res['value'])
                 }
                 return res
               }
+              return { ok: false, error: { message: '远端网关不支持该 RPC' } }
             }
             return origDispatch.apply(gateway, args)
           }
@@ -543,11 +656,11 @@ export function createSessionScopedTypertRouter(
               const localStream = await Reflect.apply(origOpen, gateway, arguments)
               return multiplexLocalEventStream(localStream)
             }
-            if (!options.isFullRemoteMode() && ep === 'session/control') {
+            const hostId = resolveHostForPayload(ep, payload)
+            if (hostId === undefined && !options.isFullRemoteMode() && ep === 'session/control') {
               const localStream = await Reflect.apply(origOpen, gateway, arguments)
               return multiplexLocalControlStream(localStream)
             }
-            const hostId = resolveHostForPayload(ep, payload)
             if (hostId !== undefined) {
               const remoteGw = options.resolveHostGateway(hostId)
               if (typeof remoteGw?.open === 'function') {
@@ -557,6 +670,7 @@ export function createSessionScopedTypertRouter(
                 const uplink = is5Arg ? arg2 : undefined
                 return remoteGw.open(ep, payload, signal, uplink)
               }
+              throw new Error('远端网关不支持该流')
             }
             return Reflect.apply(origOpen, gateway, arguments)
           }
@@ -578,6 +692,12 @@ export function createSessionScopedTypertRouter(
 
   return {
     bindSession,
+    bindSessionReceipt,
+    retainSessionBinding,
+    sessionBindingError: (hostId, sessionId) => boundSessionError(hostId, sessions.get(bareSessionId(sessionId.trim()))),
+    replaceHostSessions,
+    hasHostSession: (hostId, sessionId) => sessions.get(bareSessionId(sessionId))?.hosts.has(hostId) === true,
+    confirmHostSession,
     bindWorkspace,
     attachHostEvents,
     unbindHost,
