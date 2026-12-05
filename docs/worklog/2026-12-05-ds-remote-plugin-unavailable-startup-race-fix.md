@@ -86,4 +86,5 @@
 - **版本**：`package.json` 与 `package-lock.json` 根版本更新至 `0.3.3`。
 - **发布前验证**：`npm run typecheck`、`npm run build`、`npm test`（809 项：805 通过、4 跳过）、`npm pack --dry-run`（94 个文件；未生成 tarball）及 `git diff --check` 均退出码 **0**。
 - **线上与认证**：发布前 `npm view dsh-worktree-groups version` 返回 `0.3.2`；npm whoami 在 T-10 记录为未登录，发布后复核认证状态。
-- **提交与远端**：待执行；完成后记录 commit、tag、push、npm 线上版本和认证状态。
+- **提交与远端**：已完成。发布提交 `f600ef692e5aa06fd47d0a6071f281def9764177` 已创建；标签 `v0.3.3` 指向该提交；`origin/master` 与 `origin/v0.3.3` 均已推送并核验指向该提交（`git ls-remote --tags origin v0.3.3` 返回相同 SHA）。
+- **npm 发布状态**：未执行 `npm publish`。发布后复核 `npm whoami` 返回 **E401 Unauthorized**，`npm view dsh-worktree-groups version` 仍为 **0.3.2**；待用户完成 `npm login && npm publish`。
