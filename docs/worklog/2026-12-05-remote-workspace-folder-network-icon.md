@@ -49,3 +49,10 @@
 - T14 独立只读复核（high 档位）通过：`npm run typecheck` 退出 0；定向测试 80 通过；全量测试 831 项，827 通过、4 跳过、0 失败；`git diff --check` 与 `git status --short` 均退出 0。
 - 主代理在 macOS DeepSeek Harness 桌面应用（windowId 1663）刷新后，经 Computer Use 截图目视核验：远程工作区文件夹（包括 ESIotKit、dsh-ssh-remote、OneAnker、EufyDemoApp、电脑助理、dsh-worktree-groups、Mega/iOS、AnyWork、LogAnalyst、AI-DRIVEN-TEST、zx_mqtt_kmm、Megabox 等）右下角均清晰呈现白底和灰色线性地球线框，线重与文件夹一致，白色衬底干净隔离文件夹边角且无裁切。
 - 运行中的远程工作区 OneAnkerKit 呈蓝框文件夹及白底蓝色地球线框，层次清晰。暗色主题对比度尚未实机验证。
+
+## v0.3.4 发布记录
+
+- **版本**：`package.json` 与 `package-lock.json` 根版本更新至 `0.3.4`。
+- **发布前验证**：`npm run typecheck`、`npm run build`、`npm test`（831 项：827 通过、4 跳过、0 失败）、`npm pack --dry-run`（96 个文件，411.1 kB 压缩 / 1.7 MB 解包，未生成 tarball）及 `git diff --check` 均退出码 **0**。
+- **提交、标签与推送**：已完成。发布提交 `bfb47e08a2c16e396c44462984f0ad0118763b41`（含前置提交 `8a4e458` 远程会话点击不置顶修复）与标签 `v0.3.4` 均已推送至 `origin`，`git ls-remote --tags origin v0.3.4` 核验一致。
+- **npm 发布状态**：受阻于 **EOTP**（npm 账号 `raymanlvvvvvv` 已登录，但发布需要一次性验证码 / 浏览器 2FA 授权）。当前线上版本仍为 `0.3.3`，需由用户在终端交互完成 `npm publish`（或传入 `--otp=<code>`）。
