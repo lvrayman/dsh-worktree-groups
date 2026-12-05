@@ -112,6 +112,7 @@ interface RemoteUiState {
 
 ### 可见会话与状态字段
 
+- 点击或打开已有远程会话仅选中查看，不更新 `updatedAt`，也不自动置顶。
 - 按目标主机 `pinnedSessionIds` 或明确的会话置顶状态投影置顶图标。同一列表在过滤后、分页前比较置顶、运行、`updatedAt` 降序，完全相同保留既有输入顺序。对缺少时间的旧快照按最低更新时间处理。
 - 远端 `running` 或运行态 `status` 驱动运行标记，`pendingInteraction` 驱动待确认标记。后台完成态只取远端明确提供的完成状态，如 `completed`，由忙变闲本身不足以推断完成。子代理胶囊只展示正数，优先使用远端 `runningSubagents`，缺省时按同主机可核实的运行中子代理聚合。`SessionRow.origin?: string` 保留来源。只把 `origin === 'subagent'` 视作子代理，过滤其独立行并用于聚合子代理数，普通 fork 即使带 `parentSessionId` 也照常显示。
 - `TreePayload.pinnedSessionIds?: string[]` 和连接快照支持置顶 ID。旧 Tier 1 `/tree` 缺该字段时可读同主机的 `workspace/follow`。无来源的完成、置顶和子代理数据按未知处理，避免虚构状态或串用本地会话数据。

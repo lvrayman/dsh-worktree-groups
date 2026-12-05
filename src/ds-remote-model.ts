@@ -225,6 +225,8 @@ export interface RemoteSessionTarget {
   readonly workspacePath: string
   readonly sessionId: string
   readonly sessionTitle: string
+  readonly updatedAt?: number
+  readonly running?: boolean
   readonly blank?: boolean
 }
 
@@ -416,21 +418,19 @@ function patchRemoteSessionRowWithLive(
         ? entry['blank']
         : row.blank
 
-  const nextRunning = typeof entry['running'] === 'boolean' ? entry['running'] : row.running
+  const nextRunning = entry['runningAuthoritative'] !== false && typeof entry['running'] === 'boolean' ? entry['running'] : row.running
 
   const liveUpdated =
     typeof entry['updatedAt'] === 'number' && Number.isFinite(entry['updatedAt']) ? entry['updatedAt'] : undefined
-  const nextUpdatedAt =
-    liveUpdated !== undefined && liveUpdated > row.updatedAt ? liveUpdated : row.updatedAt
-  const priorActivity = row.lastActivityAt ?? row.updatedAt
-  const nextLastActivityAt = nextUpdatedAt > priorActivity ? nextUpdatedAt : priorActivity
+  const nextUpdatedAt = liveUpdated === undefined ? row.updatedAt : (pickTrustedUpdatedAt(row.updatedAt, liveUpdated) ?? row.updatedAt)
+  const nextLastActivityAt = liveUpdated === undefined ? row.lastActivityAt : (pickTrustedUpdatedAt(row.lastActivityAt, nextUpdatedAt) ?? row.lastActivityAt)
 
   if (
     nextTitle === row.title &&
     nextBlank === row.blank &&
     nextRunning === row.running &&
-    nextUpdatedAt === row.updatedAt &&
-    nextLastActivityAt === (row.lastActivityAt ?? row.updatedAt)
+    Object.is(nextUpdatedAt, row.updatedAt) &&
+    Object.is(nextLastActivityAt, row.lastActivityAt)
   ) {
     return row
   }
@@ -441,7 +441,7 @@ function patchRemoteSessionRowWithLive(
     ...(nextBlank !== undefined ? { blank: nextBlank } : {}),
     running: nextRunning,
     updatedAt: nextUpdatedAt,
-    lastActivityAt: nextLastActivityAt,
+    ...(nextLastActivityAt !== undefined ? { lastActivityAt: nextLastActivityAt } : {}),
   }
 }
 
@@ -657,11 +657,12 @@ export function insertOptimisticRemoteSession(
 ): ProjectNode[] {
   const sid = input.sessionId.trim()
   if (sid === '') return [...projects]
-  const ts = input.now ?? Date.now()
+  const ts = typeof input.now === 'number' && Number.isFinite(input.now) ? input.now : undefined
   const row: SessionRow = {
     sessionId: sid,
-    updatedAt: ts,
-    lastActivityAt: ts,
+    // 旧快照和复用会话可能没有时间；类型定义仍要求 number。
+    updatedAt: ts as number,
+    lastActivityAt: ts as number,
     running: false,
     blank: true,
     ...(typeof input.path === 'string' && input.path !== '' ? { cwd: input.path } : {}),
@@ -1180,6 +1181,7 @@ export interface RemoteSessionProjector {
       title?: string
       cwd?: string
       updatedAt?: number
+      running?: boolean
     },
   ): void
   attachModelDirectories(
@@ -1315,6 +1317,11 @@ function createRemoteModelCatalogDirectory(
  * 2. DSH `dsh-client-ui-model-selection` 的 `ModelDirectoryResolver` 全局共享一个本地 `catalog`
  *    （调用无参 `session/modelCatalog`），导致远端会话下拉模型列表显示本地模型。
  */
+function pickTrustedUpdatedAt(...candidates: unknown[]): number | undefined {
+  const valid = candidates.filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+  return valid.length ? Math.max(...valid) : undefined
+}
+
 export function createRemoteSessionProjector(): RemoteSessionProjector {
   const metas = new Map<
     string,
@@ -1327,7 +1334,8 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
       title?: string
       placeholderTitle?: string
       cwd?: string
-      updatedAt: number
+      updatedAt: number | undefined
+      running?: boolean
     }
   >()
   const restorers = new Map<object, () => void>()
@@ -1358,10 +1366,14 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
       title?: string
       placeholderTitle?: string
       cwd?: string
-      updatedAt: number
+      updatedAt: number | undefined
+      running?: boolean
     },
     retainedBy: Record<string, number>,
+    existing?: Record<string, unknown>,
   ): Record<string, unknown> => {
+    const updatedAt = pickTrustedUpdatedAt(existing?.['updatedAt'], meta.updatedAt)
+    meta.updatedAt = updatedAt
     const record = sessionSvc.scopes instanceof Map ? sessionSvc.scopes.get(meta.sessionId) : undefined
     const snap = typeof record?.session?.getSnapshot === 'function' ? record.session.getSnapshot() : undefined
     const snapRec = snap !== undefined && snap !== null && typeof snap === 'object' ? (snap as Record<string, unknown>) : undefined
@@ -1387,10 +1399,11 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
       id: meta.sessionId,
       ...(meta.hostId !== undefined ? { hostId: meta.hostId } : {}),
       displayTitle: title ?? meta.placeholderTitle ?? meta.sessionId,
-      running: snap?.running ?? false,
+      running: snap !== undefined ? snap?.running : typeof meta.running === 'boolean' ? meta.running : typeof existing?.['running'] === 'boolean' ? existing['running'] : false,
+      runningAuthoritative: snap !== undefined,
       retainedBy,
       blank,
-      updatedAt: meta.updatedAt,
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
       ...(projectionValues !== undefined ? { projectionValues } : {}),
       ...(title !== undefined ? { title } : {}),
       ...(meta.cwd !== undefined && meta.cwd !== '' ? { cwd: meta.cwd } : {}),
@@ -1408,14 +1421,16 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
         typeof sessionSvc.retentionSnapshot === 'function'
           ? (sessionSvc.retentionSnapshot(id)?.retainedBy ?? {})
           : (sessionSvc.scopes.get(id)?.retention?.retainedBy ?? {})
-      const nextRow = buildRow(sessionSvc, meta, retainedBy)
       const prevRow = state.byId[id]
+      const nextRow = buildRow(sessionSvc, meta, retainedBy, prevRow)
       if (
         prevRow !== undefined &&
         prevRow['title'] === nextRow['title'] &&
         prevRow['displayTitle'] === nextRow['displayTitle'] &&
         prevRow['blank'] === nextRow['blank'] &&
-        prevRow['running'] === nextRow['running']
+        prevRow['running'] === nextRow['running'] &&
+        prevRow['runningAuthoritative'] === nextRow['runningAuthoritative'] &&
+        prevRow['updatedAt'] === nextRow['updatedAt']
       ) {
         continue
       }
@@ -1432,6 +1447,10 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
     const orig = sessionSvc.projectList
     if (typeof orig !== 'function') return
     const wrapped = function (this: ClientSessionsServiceLike): void {
+      const previous = this.list?.getSnapshot?.()?.byId
+      for (const [id, meta] of metas) {
+        meta.updatedAt = pickTrustedUpdatedAt(previous?.[id]?.['updatedAt'], meta.updatedAt)
+      }
       orig.call(this)
       injectRetained(this)
       if (pendingOpenSessionId !== undefined && this.scopes instanceof Map && this.scopes.has(pendingOpenSessionId)) {
@@ -1481,6 +1500,7 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
       const rawTitle = typeof options?.title === 'string' ? options.title.trim() : ''
       const isPlaceholderTitle = targetBlank && (rawTitle === '' || rawTitle === DEFAULT_NEW_REMOTE_SESSION_TITLE)
       const prevMeta = metas.get(sessionId)
+      const existingRow = sessionSvc.list?.getSnapshot?.()?.byId?.[sessionId]
       const realTitle = !isPlaceholderTitle && rawTitle !== '' ? rawTitle : prevMeta?.title
       const resolvedBlank = prevMeta?.blank === false ? false : targetBlank
       const meta = {
@@ -1492,7 +1512,8 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
         ...(realTitle !== undefined && realTitle !== '' ? { title: realTitle } : {}),
         ...(isPlaceholderTitle ? { placeholderTitle: rawTitle || DEFAULT_NEW_REMOTE_SESSION_TITLE } : {}),
         ...(options?.cwd !== undefined && options.cwd !== '' ? { cwd: options.cwd } : {}),
-        updatedAt: options?.updatedAt ?? Date.now(),
+        updatedAt: pickTrustedUpdatedAt(existingRow?.['updatedAt'], prevMeta?.updatedAt, options?.updatedAt),
+        running: typeof options?.running === 'boolean' ? options.running : prevMeta?.running ?? (typeof existingRow?.['running'] === 'boolean' ? existingRow['running'] : undefined),
       }
       metas.set(sessionId, meta)
       ensureWrapped(sessionSvc)
@@ -1525,16 +1546,17 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
       const state = sessionSvc.list?.getSnapshot?.()
       if (state !== undefined && state !== null && typeof state.byId === 'object' && state.byId !== null) {
         const existing = state.byId[sessionId]
-        if (existing === undefined || existing['blank'] !== targetBlank) {
-          const retainedBy =
-            typeof sessionSvc.retentionSnapshot === 'function'
-              ? (sessionSvc.retentionSnapshot(sessionId)?.retainedBy ?? {})
-              : {}
+        const retainedBy =
+          typeof sessionSvc.retentionSnapshot === 'function'
+            ? (sessionSvc.retentionSnapshot(sessionId)?.retainedBy ?? {})
+            : (existing?.['retainedBy'] as Record<string, number> | undefined) ?? {}
+        const nextRow = buildRow(sessionSvc, meta, retainedBy, existing)
+        if (existing === undefined || existing['blank'] !== nextRow['blank'] || existing['running'] !== nextRow['running'] || existing['runningAuthoritative'] !== nextRow['runningAuthoritative'] || !Object.is(existing['updatedAt'], nextRow['updatedAt'])) {
           sessionSvc.list?.set?.({
             ...state,
             byId: {
               ...state.byId,
-              [sessionId]: buildRow(sessionSvc, meta, retainedBy),
+              [sessionId]: nextRow,
             },
           })
         }

@@ -354,6 +354,8 @@ function createBridge(ctx: Context, remoteProjector: RemoteSessionProjector): Si
         ...(options?.blank !== undefined ? { blank: options.blank } : {}),
         ...(options?.title !== undefined ? { title: options.title } : {}),
         ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+        ...(options?.updatedAt !== undefined ? { updatedAt: options.updatedAt } : {}),
+        ...(options?.running !== undefined ? { running: options.running } : {}),
       })
       const workspace = uiWorkspace()
       if (typeof workspace?.openSession === 'function') {

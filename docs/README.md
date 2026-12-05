@@ -162,6 +162,7 @@
 | 2026-12-04 | [修复远端会话 askHuman / 提问面板在本机不弹出](worklog/2026-12-04-remote-ask-human-question-panel-fix.md) |
 | 2026-12-04 | [修复远端新建会话打开模型选择后切换其他模型无效](worklog/2026-12-04-remote-model-select-control-stream-fix.md) |
 | 2026-12-05 | [固定远程分区菜单与交互对齐](worklog/2026-12-05-remote-context-menu-and-ux-parity.md) |
+| 2026-12-05 | [远程会话点击不自动上浮](worklog/2026-12-05-remote-session-click-no-auto-top.md) |
 
 ## 架构决策记录（ADR）
 

@@ -5,6 +5,7 @@ import { buildSync } from 'esbuild'
 import React from 'react'
 import jsxRuntime from 'react/jsx-runtime'
 import { registerRoutes } from '../lib/routes.js'
+import { createRemoteSessionProjector } from '../lib/ds-remote-model.js'
 
 const prefix = '/dsh-worktree-groups/ds-remote'
 const hostId = 'mbp'
@@ -107,7 +108,7 @@ function setup({ hostStates = { [hostId]: connected }, props = {}, respond = () 
     nodes.push(node)
     walk(node.props.children, path + '/children')
   }
-  const render = () => { effects = []; nodes = []; walk(root); effects.forEach(effect => effect()); return nodes }
+  const render = () => { effects = []; nodes = []; walk(React.cloneElement(root, props)); effects.forEach(effect => effect()); return nodes }
   const settle = async () => { render(); await new Promise(setImmediate); return render() }
   const getHosts = async () => (await fetch(prefix + '/hosts', { method: 'GET' })).json()
   const dispose = () => {
@@ -568,8 +569,203 @@ test('an uncertain HTTP 200 write refreshes once and surfaces the server error',
   }
 })
 
+test('opening an existing remote session passes its timestamp', async t => {
+  const app = setup({ respond: route => route === '/session/bind' ? { ok: true, nativeRouting: true } : { ok: true } })
+  t.after(() => app.dispose())
+  row(await app.settle(), workspace.path).props.onClick()
+  row(app.render(), session.title).props.onClick()
+  await app.settle()
+  assert.equal(app.nativeOpens[0]?.updatedAt, 10)
+})
+
+test('new sessions receive creation time while reused blanks retain their time', async t => {
+  for (const reusedBlank of [false, true]) {
+    const state = { ...connected, projects: [{ ...project, flatSessions: [{ ...session, blank: true }] }] }
+    let snapshot = { ids: [], byId: {} }
+    const projector = createRemoteSessionProjector()
+    t.after(() => projector.dispose())
+    const props = { onOpenNativeRemoteSession: target => { projector.prepareForNativeOpen(svc, target.sessionId, { ...target, title: target.sessionTitle }); props.activeSessionId = target.sessionId; props.opened = target } }
+    const svc = { list: { getSnapshot: () => snapshot, set: next => { snapshot = next; props.liveSessionsById = next.byId } } }
+    const app = setup({ props, hostStates: { [hostId]: state }, respond: route => route === '/session/create' ? { ok: true, sessionId: reusedBlank ? 's1' : 'new', reusedBlank, nativeRouting: true } : { ok: true } })
+    t.after(() => app.dispose())
+    const nodes = await app.settle()
+    find(nodes, node => node.props['aria-label'] === 'menu.newSession').props.onClick(inputEvent())
+    await app.settle()
+    assert.equal(props.opened?.sessionId, reusedBlank ? 's1' : 'new')
+    if (reusedBlank) assert.equal(props.opened.updatedAt, 10)
+    else assert.ok(Number.isFinite(props.opened.updatedAt))
+    assert.equal(snapshot.byId[props.opened.sessionId].updatedAt, props.opened.updatedAt)
+    assert.equal(row(app.render(), reusedBlank ? session.title : 'dsRemote.newSession').props['aria-selected'], true)
+  }
+})
+
+test('reused existing blank remains visible when binding fails', async t => {
+  const blank = { ...session, blank: true }
+  const state = { ...connected, projects: [{ ...project, flatSessions: [blank] }] }
+  const app = setup({ hostStates: { [hostId]: state }, respond: route => route === '/session/create' ? { ok: true, sessionId: 's1', reusedBlank: true, nativeRouting: false, bindingError: 'bind failed' } : { ok: true } })
+  t.after(() => app.dispose())
+  find(await app.settle(), n => n.props['aria-label'] === 'menu.newSession').props.onClick(inputEvent())
+  const nodes = await app.settle()
+  assert.equal(row(nodes, session.title).props['aria-selected'], false)
+  assert.equal(app.nativeOpens.length, 0)
+  assert.ok(nodes.some(n => n.props.children === 'bind failed'))
+})
+
+test('reused missing blank is immediately visible even when binding fails', async t => {
+  for (const nativeRouting of [true, false]) {
+    const props = { onOpenNativeRemoteSession: target => { props.activeSessionId = target.sessionId; props.opened = target } }
+    const app = setup({ props, respond: route => route === '/session/create' ? { ok: true, sessionId: 'missing', reusedBlank: true, nativeRouting } : { ok: true } })
+    t.after(() => app.dispose())
+    find(await app.settle(), n => n.props['aria-label'] === 'menu.newSession').props.onClick(inputEvent())
+    const nodes = await app.settle()
+    assert.ok(nodes.some(n => n.props.role === 'treeitem' && n.props.title === 'dsRemote.newSession'))
+    if (nativeRouting) assert.equal(props.opened.updatedAt, undefined)
+    else assert.equal(app.nativeOpens.length, 0)
+  }
+})
+
+test('missing reused blank projects without a timestamp and remains selected after live overlay', async t => {
+  let snapshot = { ids: [], byId: {} }
+  const projector = createRemoteSessionProjector()
+  t.after(() => projector.dispose())
+  const props = { onOpenNativeRemoteSession: target => {
+    props.opened = target
+    projector.prepareForNativeOpen(svc, target.sessionId, { ...target, title: target.sessionTitle })
+    props.activeSessionId = target.sessionId
+  } }
+  const svc = { list: { getSnapshot: () => snapshot, set: next => { snapshot = next; props.liveSessionsById = next.byId } } }
+  const app = setup({ props, respond: route => route === '/session/create'
+    ? { ok: true, sessionId: 'reused', reusedBlank: true, nativeRouting: true } : { ok: true } })
+  t.after(() => app.dispose())
+  find(await app.settle(), n => n.props['aria-label'] === 'menu.newSession').props.onClick(inputEvent())
+  await app.settle()
+  const nodes = app.render()
+  assert.equal(props.opened.blank, true)
+  assert.equal(props.opened.updatedAt, undefined)
+  assert.equal(snapshot.byId.reused.blank, true)
+  assert.equal(snapshot.byId.reused.updatedAt, undefined)
+  const sessions = nodes.filter(n => n.props.role === 'treeitem' && ['s1', 'reused'].includes(n.props['data-session-id']))
+  assert.deepEqual(sessions.map(n => n.props['data-session-id']), ['s1', 'reused'])
+  assert.equal(sessions[1].props['aria-selected'], true)
+})
+
+test('fork projection does not feed source time or running state into the refreshed tree', async t => {
+  const sourceRow = { ...session, running: true, updatedAt: 2000 }
+  const fork = { sessionId: 'forked', title: 'Forked', blank: false, running: false, updatedAt: 1000, origin: 'fork', parentSessionId: 's1' }
+  const state = { ...connected, actions: { ...connected.actions, sessionFork: true }, projects: [{ ...project, flatSessions: [sourceRow] }] }
+  const middle = { ...session, sessionId: 'middle', title: 'Middle', updatedAt: 1500 }
+  const refreshed = { ...state, projects: [{ ...project, flatSessions: [sourceRow, middle, fork] }] }
+  let snapshot = { ids: [], byId: {} }
+  const projector = createRemoteSessionProjector()
+  t.after(() => projector.dispose())
+  const props = { onOpenNativeRemoteSession: target => {
+    props.opened = target
+    projector.prepareForNativeOpen(svc, target.sessionId, { ...target, title: target.sessionTitle })
+    props.activeSessionId = target.sessionId
+  } }
+  const svc = { list: { getSnapshot: () => snapshot, set: next => { snapshot = next; props.liveSessionsById = next.byId } } }
+  const app = setup({ props, hostStates: { [hostId]: state }, respond: route => route === '/session/fork'
+    ? { ok: true, sessionId: 'forked', nativeRouting: true } : route === '/connect' ? { ok: true, state: refreshed } : { ok: true } })
+  t.after(() => app.dispose())
+  openSessionMenu(app, await app.settle()); select(app.render(), 'sessionFork')
+  await app.settle(); const nodes = app.render()
+  assert.equal(props.opened.updatedAt, undefined)
+  assert.equal(props.opened.running, false)
+  assert.equal(snapshot.byId.forked.updatedAt, undefined)
+  assert.equal(snapshot.byId.forked.running, false)
+  const sessions = nodes.filter(n => n.props.role === 'treeitem' && ['s1', 'middle', 'forked'].includes(n.props['data-session-id']))
+  assert.deepEqual(sessions.map(n => n.props['data-session-id']), ['s1', 'middle', 'forked'])
+  assert.equal(sessions[2].props['aria-selected'], true)
+})
+
+test('click projects running state into host and returns it to sorted selected rows', async t => {
+  const rows = [{ ...session, sessionId: 'run', title: 'Run', running: true, updatedAt: 1000 }, { ...session, sessionId: 'new', title: 'New', updatedAt: 2000 }]
+  const state = { ...connected, projects: [{ ...project, flatSessions: rows }] }
+  let snapshot = { ids: [], byId: {} }
+  const scopes = new Map()
+  const svc = { scopes, list: { getSnapshot: () => snapshot, set: value => { snapshot = value; props.liveSessionsById = value.byId } }, projectList() { snapshot = { ids: [], byId: {} } } }
+  const projector = createRemoteSessionProjector()
+  t.after(() => projector.dispose())
+  const props = { onOpenNativeRemoteSession: target => { projector.prepareForNativeOpen(svc, target.sessionId, { ...target, title: target.sessionTitle, cwd: target.workspacePath }); props.activeSessionId = target.sessionId } }
+  const app = setup({ hostStates: { [hostId]: state }, props, respond: route => route === '/session/bind' ? { ok: true, nativeRouting: true } : { ok: true } })
+  t.after(() => app.dispose())
+  row(await app.settle(), workspace.path).props.onClick()
+  row(app.render(), 'Run').props.onClick()
+  await app.settle(); let nodes = app.render()
+  assert.equal(snapshot.byId.run.running, true)
+  assert.deepEqual(nodes.filter(n => n.props.role === 'treeitem' && ['Run', 'New'].includes(n.props.title)).map(n => n.props.title), ['Run', 'New'])
+  assert.equal(row(nodes, 'Run').props['aria-selected'], true)
+  scopes.set('run', { session: { getSnapshot: () => ({ running: false, blank: false }) } })
+  svc.projectList(); props.liveSessionsById = snapshot.byId
+  await app.settle(); nodes = app.render()
+  assert.deepEqual(nodes.filter(n => n.props.role === 'treeitem' && ['Run', 'New'].includes(n.props.title)).map(n => n.props.title), ['New', 'Run'])
+})
+
+for (const initial of [false, true]) test('reopening after remote running transition from ' + initial + ' preserves sorting and selection through projection', async t => {
+  const old = { ...session, sessionId: 'old', title: 'Old', running: initial, updatedAt: 1000 }
+  const newer = { ...session, sessionId: 'new', title: 'New', updatedAt: 2000 }
+  let remote = { ...connected, projects: [{ ...project, flatSessions: [old, newer] }] }
+  let snapshot = { ids: [], byId: {} }
+  const projector = createRemoteSessionProjector()
+  t.after(() => projector.dispose())
+  const props = { onOpenNativeRemoteSession: target => {
+    props.opened = target
+    projector.prepareForNativeOpen(svc, target.sessionId, { ...target, title: target.sessionTitle })
+    props.activeSessionId = target.sessionId
+  } }
+  const svc = { scopes: new Map(), list: { getSnapshot: () => snapshot, set: value => { snapshot = value; props.liveSessionsById = value.byId } } }
+  const app = setup({ hostStates: { [hostId]: remote }, props, respond: route => route === '/connect'
+    ? { ok: true, state: remote } : route === '/session/bind' ? { ok: true, nativeRouting: true } : { ok: true } })
+  t.after(() => app.dispose())
+  row(await app.settle(), workspace.path).props.onClick()
+  row(app.render(), 'Old').props.onClick(); await app.settle()
+  for (const running of [!initial]) {
+    remote = { ...remote, projects: [{ ...project, flatSessions: [{ ...old, running }, newer] }] }
+    row(app.render(), 'Remote-MBP').props.onContextMenu(inputEvent()); select(app.render(), 'refresh')
+    await app.settle()
+    assert.equal(props.liveSessionsById, snapshot.byId)
+    assert.deepEqual(app.render().filter(n => n.props.role === 'treeitem' && ['Old', 'New'].includes(n.props.title)).map(n => n.props.title), running ? ['Old', 'New'] : ['New', 'Old'])
+    row(app.render(), 'Old').props.onClick(); await app.settle()
+    const nodes = app.render()
+    assert.equal(props.opened.running, running)
+    assert.equal(snapshot.byId.old.running, running)
+    assert.deepEqual(nodes.filter(n => n.props.role === 'treeitem' && ['Old', 'New'].includes(n.props.title)).map(n => n.props.title), running ? ['Old', 'New'] : ['New', 'Old'])
+    assert.equal(row(nodes, 'Old').props['aria-selected'], true)
+  }
+})
+
+test('clicking idle and missing-time rows retains order and selection through host projection', async t => {
+  for (const clicked of ['Old', 'No time']) {
+    const rows = [
+      { ...session, sessionId: 'pin', title: 'Pinned', pinned: true, updatedAt: 10 },
+      { ...session, sessionId: 'run', title: 'Running', running: true, updatedAt: 20 },
+      { ...session, sessionId: 'new', title: 'New', updatedAt: 2000 },
+      { ...session, sessionId: 'old', title: 'Old', updatedAt: 1000, lastActivityAt: 1000 },
+      { ...session, sessionId: 'none', title: 'No time', updatedAt: undefined },
+    ]
+    let snapshot = { ids: [], byId: {} }
+    const projector = createRemoteSessionProjector()
+    t.after(() => projector.dispose())
+    const props = { onOpenNativeRemoteSession: target => { projector.prepareForNativeOpen(svc, target.sessionId, { ...target, title: target.sessionTitle }); props.activeSessionId = target.sessionId } }
+    const svc = { list: { getSnapshot: () => snapshot, set: next => { snapshot = next; props.liveSessionsById = next.byId } } }
+    const app = setup({ hostStates: { [hostId]: { ...connected, projects: [{ ...project, flatSessions: rows }] } }, props, respond: route => route === '/session/bind' ? { ok: true, nativeRouting: true } : { ok: true } })
+    t.after(() => app.dispose())
+    row(await app.settle(), workspace.path).props.onClick()
+    row(app.render(), clicked).props.onClick(); await app.settle()
+    const nodes = app.render()
+    assert.deepEqual(nodes.filter(n => n.props.role === 'treeitem' && rows.some(r => r.title === n.props.title)).map(n => n.props.title), ['Pinned', 'Running', 'New', 'Old', 'No time'])
+    assert.equal(row(nodes, clicked).props['aria-selected'], true)
+    assert.equal(snapshot.byId[clicked === 'Old' ? 'old' : 'none'].updatedAt, clicked === 'Old' ? 1000 : undefined)
+    if (clicked === 'Old') {
+      snapshot.byId.old.updatedAt = 3000
+      row(app.render(), 'Old').props.onClick(); await app.settle()
+      assert.equal(snapshot.byId.old.updatedAt, 3000)
+    }
+  }
+})
+
 test('session menu toggles pinning and only opens a fork with native routing', async () => {
-  const state = { ...connected, actions: { ...connected.actions, sessionPin: true, sessionFork: true } }
+  const state = { ...connected, projects: [{ ...project, flatSessions: [{ ...session, running: true }] }], actions: { ...connected.actions, sessionPin: true, sessionFork: true } }
   const app = setup({ hostStates: { [hostId]: state }, respond: (route) => {
     if (route === '/session/fork') return { ok: true, sessionId: 'forked', nativeRouting: true }
     if (route === '/connect') return { ok: true, state: { ...state, pinnedSessionIds: ['s1'] } }
@@ -586,6 +782,8 @@ test('session menu toggles pinning and only opens a fork with native routing', a
   await app.settle()
   assert.deepEqual(app.requests.find(({ route }) => route === '/session/fork')?.body, { hostId, sessionId: 's1' })
   assert.equal(app.nativeOpens[0]?.sessionId, 'forked')
+  assert.equal(app.nativeOpens[0]?.updatedAt, undefined)
+  assert.equal(app.nativeOpens[0]?.running, false)
   assert.equal(app.nativeOpens[0]?.hostId, hostId)
 })
 

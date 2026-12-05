@@ -347,6 +347,125 @@ test('ds-remote-model: filterRemoteProjects 支持按项目/worktree/会话过�
   assert.equal(miss.length, 0)
 })
 
+test('opening without a timestamp does not invent activity', () => {
+  let state = { ids: [], byId: {} }
+  const svc = { list: { getSnapshot: () => state, set: next => { state = next } } }
+  const projector = createRemoteSessionProjector()
+  projector.prepareForNativeOpen(svc, 'old', { title: 'Old' })
+  assert.equal(state.byId.old.updatedAt, undefined)
+  projector.dispose()
+})
+
+test('opening and live projection retain ordering and trusted timestamps', async () => {
+  const { sortRemoteSessions } = await import('../lib/ds-remote-model.js')
+  let state = { ids: [], byId: {} }
+  const scopes = new Map([['old', { retention: { retainedBy: { mainView: 1 } } }]])
+  const svc = { scopes, list: { getSnapshot: () => state, set: next => { state = next } }, projectList() { state = { ids: [], byId: {} } } }
+  const projector = createRemoteSessionProjector()
+  const rows = [{ sessionId: 'old', updatedAt: 10, lastActivityAt: 12, running: false }, { sessionId: 'new', updatedAt: 20, running: false }]
+  projector.prepareForNativeOpen(svc, 'old', { updatedAt: 10 })
+  const patched = applyRemoteLiveSessions([], rows, state.byId).ungrouped
+  assert.equal(patched[0].updatedAt, 10)
+  assert.equal(patched[0].lastActivityAt, 12)
+  assert.deepEqual(sortRemoteSessions(patched).map(r => r.sessionId), ['new', 'old'])
+  state.byId.old.updatedAt = 30
+  projector.prepareForNativeOpen(svc, 'old', { updatedAt: 10 })
+  svc.projectList()
+  assert.equal(state.byId.old.updatedAt, 30)
+  projector.dispose()
+})
+
+for (const [initial, next] of [[false, true], [true, false]]) {
+  test('reopening without scope synchronizes running ' + initial + ' → ' + next, () => {
+    let state = { ids: [], byId: {} }
+    const svc = { scopes: new Map(), list: { getSnapshot: () => state, set: value => { state = value } } }
+    const projector = createRemoteSessionProjector()
+    projector.prepareForNativeOpen(svc, 'remote', { running: initial, updatedAt: 10 })
+    projector.prepareForNativeOpen(svc, 'remote', { running: next, updatedAt: 20 })
+    assert.equal(state.byId.remote.running, next)
+    assert.equal(state.byId.remote.updatedAt, 20)
+    assert.equal(applyRemoteLiveSessions([], [{ sessionId: 'remote', running: next }], state.byId).ungrouped[0].running, next)
+    const row = state.byId.remote
+    projector.prepareForNativeOpen(svc, 'remote', { running: next, updatedAt: 20 })
+    assert.equal(state.byId.remote, row)
+    projector.dispose()
+  })
+}
+
+test('reopening honors the live scope over stale running input', () => {
+  let state = { ids: [], byId: {} }
+  const scopes = new Map()
+  const svc = { scopes, list: { getSnapshot: () => state, set: value => { state = value } } }
+  const projector = createRemoteSessionProjector()
+  projector.prepareForNativeOpen(svc, 'remote', { running: false })
+  scopes.set('remote', { session: { getSnapshot: () => ({ running: true, blank: false }) } })
+  projector.prepareForNativeOpen(svc, 'remote', { running: false })
+  assert.equal(state.byId.remote.running, true)
+  assert.equal(applyRemoteLiveSessions([], [{ sessionId: 'remote', running: true }], state.byId).ungrouped[0].running, true)
+  projector.dispose()
+})
+
+for (const initial of [false, true]) {
+  test('remote refresh wins over a projection without a scope: ' + initial, () => {
+    let state = { ids: [], byId: {} }
+    const svc = { scopes: new Map(), list: { getSnapshot: () => state, set: value => { state = value } } }
+    const projector = createRemoteSessionProjector()
+    try {
+      projector.prepareForNativeOpen(svc, 'remote', { running: initial })
+      assert.equal(state.byId.remote.runningAuthoritative, false)
+      assert.equal(applyRemoteLiveSessions([], [{ sessionId: 'remote', running: !initial }], state.byId).ungrouped[0].running, !initial)
+    } finally { projector.dispose() }
+  })
+}
+
+test('scope readiness changes authority even when running is unchanged', () => {
+  let state = { ids: [], byId: {} }
+  let running = false
+  const scopes = new Map()
+  const svc = { scopes, list: { getSnapshot: () => state, set: value => { state = value } }, projectList() {} }
+  const projector = createRemoteSessionProjector()
+  try {
+    projector.prepareForNativeOpen(svc, 'remote', { running: false })
+    scopes.set('remote', { session: { getSnapshot: () => ({ running, blank: false }) } })
+    svc.projectList()
+    assert.equal(state.byId.remote.runningAuthoritative, true)
+    assert.equal(applyRemoteLiveSessions([], [{ sessionId: 'remote', running: true }], state.byId).ungrouped[0].running, false)
+    running = true
+    svc.projectList()
+    assert.equal(applyRemoteLiveSessions([], [{ sessionId: 'remote', running: false }], state.byId).ungrouped[0].running, true)
+    scopes.get('remote').session.getSnapshot = () => undefined
+    projector.prepareForNativeOpen(svc, 'remote', { running: true })
+    assert.equal(state.byId.remote.runningAuthoritative, false)
+  } finally { projector.dispose() }
+})
+
+test('live timestamps merge only finite values and never go backwards', () => {
+  const rows = [{ sessionId: 'missing', running: false }, { sessionId: 'old', updatedAt: 20, lastActivityAt: 25, running: false }]
+  let result = applyRemoteLiveSessions([], rows, { missing: { updatedAt: 10 }, old: { updatedAt: NaN, running: true } }).ungrouped
+  assert.equal(result[0].updatedAt, 10)
+  assert.equal(result[1].updatedAt, 20)
+  assert.equal(result[1].lastActivityAt, 25)
+  result = applyRemoteLiveSessions([], result, { old: { updatedAt: 15 } }).ungrouped
+  assert.equal(result[1].updatedAt, 20)
+  assert.equal(result[1].lastActivityAt, 25)
+})
+
+test('live time combinations retain finite maximum or preserve invalid tree values', () => {
+  const values = [0, -1, NaN, Infinity, -Infinity, undefined]
+  for (const tree of values) for (const live of values) {
+    const rows = [{ sessionId: 'x', updatedAt: tree, lastActivityAt: tree, running: false }]
+    const row = applyRemoteLiveSessions([], rows, { x: { updatedAt: live } }).ungrouped[0]
+    const expected = Number.isFinite(live) ? (Number.isFinite(tree) ? Math.max(tree, live) : live) : tree
+    assert.ok(Object.is(row.updatedAt, expected), 'tree=' + String(tree) + ' live=' + String(live))
+  }
+})
+
+test('unchanged NaN timestamps retain identity when live timestamp is invalid', () => {
+  const rows = [{ sessionId: 'nan', updatedAt: NaN, lastActivityAt: NaN, running: false }]
+  const result = applyRemoteLiveSessions([], rows, { nan: { updatedAt: NaN } })
+  assert.equal(result.ungrouped, rows)
+})
+
 test('ds-remote-model: RemoteSessionProjector 仅注入 byId 不污染 ids，并在 projectList 重建时保留已 retain 的远端会话', () => {
   let state = {
     ids: ['local-1'],
@@ -555,6 +674,10 @@ test('ds-remote-model: insertOptimisticRemoteSession 立即将新建会话插入
     ['session-new-1', 'session-old'],
   )
   assert.equal(updated[0].worktrees[0].sessions[0].blank, true)
+
+  const unknown = insertOptimisticRemoteSession(projects, { workspaceId: 'ws-1', path: '/repo', sessionId: 'reused' })
+  assert.equal(unknown[0].worktrees[0].sessions[0].updatedAt, undefined)
+  assert.equal(unknown[0].worktrees[0].sessions[0].lastActivityAt, undefined)
 
   // 重复插入同一 sessionId 不重复追加
   const deduped = insertOptimisticRemoteSession(updated, {

@@ -252,6 +252,8 @@ export interface SidebarBridge {
       blank?: boolean
       title?: string
       cwd?: string
+      updatedAt?: number
+      running?: boolean
     },
   ): void
 }
@@ -2875,6 +2877,8 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
               workspaceTitle: target.workspaceTitle,
               blank: target.blank === true,
               title: target.sessionTitle,
+              updatedAt: target.updatedAt,
+              running: target.running,
               cwd: target.workspacePath,
             })
           } else {
@@ -3085,6 +3089,8 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
             workspaceTitle: target.workspaceTitle,
             blank: target.blank === true,
             title: target.sessionTitle,
+            updatedAt: target.updatedAt,
+            running: target.running,
             cwd: target.workspacePath,
           })
         } else {

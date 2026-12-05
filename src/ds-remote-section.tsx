@@ -1565,16 +1565,20 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
       const sessionId: string = result['sessionId']
       if (fullRemoteModeRef.current || isDocumentFullRemote() || uiStore.read().hosts[hostId]?.connectionIntent === 'disconnect') return
       updateNode(hostId, backend, nodeKey, { collapsed: false })
+      const snapshot = runtimeByHostRef.current[hostId]
+      const existing = snapshot && sessionsInSnapshot(snapshot).find(row => sameSessionId(row.sessionId, sessionId))
+      const now = Date.now()
+      const updatedAt = existing ? (typeof existing.updatedAt === 'number' && Number.isFinite(existing.updatedAt) ? existing.updatedAt : undefined) : result['reusedBlank'] === true ? undefined : now
       const openTarget: RemoteSessionTarget = {
         hostId, hostName: pinnedHostsRef.current.find(host => host.hostId === hostId)?.name ?? hostId,
         backend, workspaceId, workspaceTitle: target.workspaceTitle ?? title, workspacePath: path,
-        sessionId, sessionTitle: t('dsRemote.newSession'), blank: true,
+        sessionId, sessionTitle: t('dsRemote.newSession'), blank: true, updatedAt, running: existing?.running ?? false,
       }
       if (backend === 'harness') {
         setRuntimeByHost(prev => {
           const host = prev[hostId]
-          if (!host?.projects) return prev
-          return { ...prev, [hostId]: { ...host, projects: insertOptimisticRemoteSession(host.projects, { workspaceId, path, sessionId }) } }
+          if (!host?.projects || existing) return prev
+          return { ...prev, [hostId]: { ...host, projects: insertOptimisticRemoteSession(host.projects, { workspaceId, path, sessionId, now: updatedAt }) } }
         })
         if (result['nativeRouting'] === true) {
           openNative(openTarget)
@@ -1800,7 +1804,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
             retainUnopenedSession(hostId, sessionId)
             throw new Error(bindingErrorMessage(result, t))
           }
-          openNative({ ...source, sessionId, blank: false })
+          openNative({ ...source, sessionId, blank: false, updatedAt: undefined, running: false })
         })
         break
       }
@@ -1884,6 +1888,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         backend: ctxInfo.backend, workspaceId: ctxInfo.workspaceId,
         workspaceTitle: ctxInfo.workspaceTitle, workspacePath: ctxInfo.workspacePath,
         sessionId: s.sessionId, sessionTitle: title, blank: s.blank === true,
+        updatedAt: typeof s.updatedAt === 'number' && Number.isFinite(s.updatedAt) ? s.updatedAt : undefined,
+        running: remoteSessionRunning(s),
       }
       return jsx(TreeSessionRow, {
         key: nodeKey + ':s:' + s.sessionId, depth, label: title, t, sessionId: s.sessionId,
