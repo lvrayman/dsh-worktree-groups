@@ -34,6 +34,9 @@ function setup({ hostStates = { [hostId]: connected }, props = {}, respond = () 
   const clipboard = []
   const components = new Map()
   let hooks, cursor, effects, nodes
+  let disposed = false
+  let writesAfterDispose = 0
+  let stateWrites = 0
   const remember = (init) => {
     const index = cursor++
     if (!(index in hooks)) hooks[index] = init()
@@ -43,7 +46,7 @@ function setup({ hostStates = { [hostId]: connected }, props = {}, respond = () 
     ...React,
     useState(initial) {
       const slot = remember(() => ({ value: typeof initial === 'function' ? initial() : initial }))
-      return [slot.value, (next) => { slot.value = typeof next === 'function' ? next(slot.value) : next }]
+      return [slot.value, (next) => { stateWrites += 1; if (disposed) writesAfterDispose += 1; slot.value = typeof next === 'function' ? next(slot.value) : next }]
     },
     useRef: (current) => remember(() => ({ current })),
     useMemo(factory, deps) {
@@ -107,7 +110,11 @@ function setup({ hostStates = { [hostId]: connected }, props = {}, respond = () 
   const render = () => { effects = []; nodes = []; walk(root); effects.forEach(effect => effect()); return nodes }
   const settle = async () => { render(); await new Promise(setImmediate); return render() }
   const getHosts = async () => (await fetch(prefix + '/hosts', { method: 'GET' })).json()
-  return { render, settle, requests, storage, storageChanged, nativeOpens, clipboard, getHosts }
+  const dispose = () => {
+    disposed = true
+    for (const slots of components.values()) for (const slot of slots) slot.cleanup?.()
+  }
+  return { render, settle, requests, storage, storageChanged, nativeOpens, clipboard, getHosts, browser, dispose, get writesAfterDispose() { return writesAfterDispose }, get stateWrites() { return stateWrites } }
 }
 
 function inputEvent(extra = {}) {
@@ -1461,4 +1468,211 @@ test('a lost worktree removal receipt needs a Tier 1 snapshot to verify removal'
     assert.equal(nodes.some(node => node.type === 'host-modal'), tier === 2)
     assert.equal(nodes.some(node => node.props.children === 'dsRemote.mutationUnconfirmed'), tier === 2)
   }
+})
+
+test('startup host discovery retries unavailable plugin responses and clears transient feedback', async () => {
+  let reads = 0
+  const app = setup({ respondHosts: response => {
+    reads += 1
+    return reads === 1 ? { ...response, ok: false, available: false, code: 'REMOTE_PLUGIN_UNAVAILABLE' }
+      : { ...response, ok: true, available: true, hosts: [{ hostId, name: 'MBP', online: true, connected: true }], states: { [hostId]: connected } }
+  } })
+  const initial = await app.settle()
+  assert.equal(initial.some(node => node.props.children === 'dsRemote.pluginUnavailable'), false)
+  await new Promise(resolve => setTimeout(resolve, 650))
+  const recovered = await app.settle()
+  assert.ok(app.requests.filter(({ route }) => route === '/hosts').length >= 2)
+  assert.equal(recovered.some(node => node.props.children === 'dsRemote.pluginUnavailable'), false)
+  assert.ok(row(recovered, workspace.path))
+})
+
+test('plugin and capability errors have precise Chinese locale messages', async () => {
+  const { createT, zh } = await import('../lib/locales.js')
+  createT()
+  assert.equal(zh['dsRemote.clientUnavailable'], 'ds-harness-remote 已启用，正在初始化远程客户端，请稍后重试。')
+  assert.equal(zh['dsRemote.capabilityUnavailable'], 'ds-harness-remote 缺少当前操作所需的远程能力。')
+})
+
+test('startup retry exhaustion shows the client-specific message after the bounded grace period', async () => {
+  let reads = 0
+  const app = setup({ hostStates: {}, respondHosts: response => { reads += 1; return { ...response, ok: false, available: false, code: 'REMOTE_CLIENT_UNAVAILABLE' } } })
+  const initial = await app.settle()
+  assert.equal(initial.some(node => node.props.role === 'alert'), false)
+  await new Promise(resolve => setTimeout(resolve, 11_300))
+  const nodes = await app.settle()
+  assert.equal(reads, 7)
+  assert.equal(nodes.some(node => node.props.role === 'alert'), true)
+  assert.equal(find(nodes, node => node.props.role === 'alert').props.children[0].props.children, 'dsRemote.clientUnavailable')
+})
+
+test('focus refresh recovers a pinned host with an availability feedback', async () => {
+  let reads = 0
+  const app = setup({ respondHosts: response => {
+    reads += 1
+    if (reads === 1) throw new Error('temporary host registry failure')
+    return { ...response, ok: true, available: true, hosts: [{ hostId, name: 'MBP', online: true, connected: true }], states: { [hostId]: connected } }
+  } })
+  await app.settle()
+  app.browser.dispatchEvent(new Event('focus'))
+  const nodes = await app.settle()
+  assert.ok(app.requests.filter(({ route }) => route === '/hosts').length >= 2)
+  assert.equal(nodes.some(node => node.props.children === 'dsRemote.pluginUnavailable'), false)
+})
+
+test('a stale hosts success cannot clear a newer connection error', async () => {
+  let releaseOld
+  let reads = 0
+  const oldHosts = new Promise(resolve => { releaseOld = resolve })
+  const app = setup({
+    respondHosts: response => {
+      reads += 1
+      return reads === 1 ? oldHosts : { ...response, ok: false, available: false, code: 'REMOTE_CALL_FAILED' }
+    },
+    respond: route => route === '/connect' ? { ok: false, message: 'new connection failure' } : { ok: true },
+  })
+  await app.settle()
+  find(app.render(), node => node.type === 'button' && node.props.children === '+ dsRemote.addHost').props.onClick()
+  await app.settle()
+  const header = row(app.render(), 'Remote-MBP')
+  const connect = find(app.render(), node => node.type === 'button' && (node.props.children === 'dsRemote.loadingHosts' || node.props.children === 'dsRemote.connect'))
+  connect.props.onClick({ stopPropagation() {} })
+  await app.settle()
+  const alert = find(app.render(), node => node.props.role === 'alert')
+  assert.equal(alert.props.children[0].props.children, 'new connection failure')
+  releaseOld({ ok: true, available: true, hosts: [{ hostId, name: 'MBP', online: true, connected: true }], states: { [hostId]: connected } })
+  await new Promise(setImmediate)
+  const nodes = await app.settle()
+  assert.equal(find(nodes, node => node.props.role === 'alert').props.children[0].props.children, 'new connection failure')
+  assert.ok(header)
+})
+
+test('late host responses after unmount do not submit component state', async () => {
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const app = setup({ respondHosts: () => pending })
+  await app.settle()
+  app.dispose()
+  const writesBefore = app.writesAfterDispose
+  release({ ok: true, available: true, hosts: [{ hostId, name: 'MBP', online: true, connected: true }], states: { [hostId]: connected } })
+  await new Promise(setImmediate)
+  await new Promise(setImmediate)
+  assert.equal(app.writesAfterDispose, writesBefore)
+})
+
+test('focus recovery does not reconnect a host unpinned while its hosts request is pending', async () => {
+  let reads = 0
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const app = setup({ respondHosts: response => {
+    reads += 1
+    if (reads === 1) throw new Error('temporary host registry failure')
+    return pending
+  } })
+  await app.settle()
+  app.browser.dispatchEvent(new Event('focus'))
+  assert.equal(app.requests.filter(({ route }) => route === '/hosts').length, 2)
+  app.storage.set('dsh-worktree-groups:ds-remote-hosts:v1', JSON.stringify([]))
+  app.storageChanged('dsh-worktree-groups:ds-remote-hosts:v1')
+  app.render()
+  release({ ok: true, available: true, hosts: [{ hostId, name: 'MBP', online: true }], states: {} })
+  await new Promise(setImmediate)
+  await app.settle()
+  assert.equal(app.requests.some(({ route }) => route === '/connect'), false)
+})
+
+test('a successful hosts refresh preserves a prior write operation error', async () => {
+  const app = setup({ respond: route => route === '/workspace/rename' ? { ok: false, message: 'write operation failed' } : { ok: true, state: connected } })
+  row(await app.settle(), workspace.path).props.onContextMenu(inputEvent())
+  select(app.render(), 'workspaceRename')
+  const editing = await app.settle()
+  const title = find(editing, node => node.type === 'input' && node.props['aria-label'] === 'dialog.renameWorkspace')
+  title.props.onChange({ target: { value: 'Changed' } })
+  find(app.render(), node => node.type === 'host-button' && node.props.children === 'dialog.confirm').props.onClick()
+  let nodes = await app.settle()
+  assert.ok(nodes.some(node => node.props.role === 'alert'))
+  find(nodes, node => node.type === 'button' && node.props.children === '+ dsRemote.addHost').props.onClick()
+  nodes = await app.settle()
+  assert.ok(app.requests.some(({ route }) => route === '/hosts'))
+  assert.equal(find(nodes, node => node.props.role === 'alert').props.children[0].props.children, 'write operation failed')
+})
+
+test('late hosts response after switching to full remote mode does not write component state', async () => {
+  let reads = 0
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const app = setup({ respondHosts: response => {
+    reads += 1
+    return reads === 1 ? { ...response, ok: true, available: true, hosts: [{ hostId, name: 'MBP', online: true, connected: true }], states: { [hostId]: connected } } : pending
+  } })
+  await app.settle()
+  find(app.render(), node => node.type === 'button' && node.props.children === '+ dsRemote.addHost').props.onClick()
+  assert.equal(app.requests.filter(({ route }) => route === '/hosts').length, 2)
+  await app.settle()
+  row(app.render(), 'Remote-MBP').props.onContextMenu(inputEvent())
+  select(app.render(), 'switchFull')
+  const switched = await app.settle()
+  assert.equal(switched.some(node => node.props['data-ds-remote-sections'] === 'true'), false)
+  const writesAfterSwitch = app.stateWrites
+  release({ ok: true, available: true, hosts: [{ hostId, name: 'MBP', online: true, connected: true }], states: { [hostId]: connected } })
+  await new Promise(setImmediate)
+  await app.settle()
+  assert.equal(app.stateWrites, writesAfterSwitch)
+})
+
+test('a newer hosts read makes the startup request irrelevant for both success and error replies', async () => {
+  for (const staleReply of [
+    { ok: true, available: true, hosts: [{ hostId, name: 'Old', online: true }], states: { [hostId]: { phase: 'disconnected', connected: false } } },
+    { ok: false, available: false, code: 'REMOTE_CLIENT_UNAVAILABLE' },
+  ]) {
+    let releaseStartup
+    let firstResponse
+    let reads = 0
+    const startup = new Promise(resolve => { releaseStartup = resolve })
+    const app = setup({ respondHosts: response => {
+      reads += 1
+      if (reads === 1) { firstResponse = response; return startup }
+      return { ...response, ok: true, available: true, hosts: [{ hostId, name: 'MBP', online: true, connected: true }], states: { [hostId]: connected } }
+    } })
+    await app.settle()
+    find(app.render(), node => node.type === 'button' && node.props.children === '+ dsRemote.addHost').props.onClick()
+    await app.settle()
+    assert.equal(reads, 2, 'the picker finished a newer healthy hosts read')
+    releaseStartup({ ...firstResponse, ...staleReply })
+    await new Promise(setImmediate)
+    await app.settle()
+    await new Promise(resolve => setTimeout(resolve, 650))
+    const nodes = await app.settle()
+    assert.ok(nodes.some(node => JSON.stringify(node.props.children ?? null).includes('MBP')), 'the newer picker snapshot remains visible')
+    assert.equal(nodes.some(node => JSON.stringify(node.props.children ?? null).includes('Old')), false, 'the obsolete startup response does not overwrite newer host data')
+    assert.equal(app.requests.some(({ route }) => route === '/connect'), false, 'the obsolete startup snapshot must not reconnect the host')
+    assert.equal(app.requests.filter(({ route }) => route === '/hosts').length, 2, 'an obsolete client error must not restart startup backoff')
+    assert.equal(nodes.some(node => node.props.role === 'alert' && node.props.children[0]?.props.children === 'dsRemote.clientUnavailable'), false)
+  }
+})
+
+test('a picker response superseded by a focus refresh keeps fresh hosts and clears its loading state', async () => {
+  let reads = 0
+  let releasePicker
+  let firstResponse
+  const pickerRequest = new Promise(resolve => { releasePicker = resolve })
+  const app = setup({ respondHosts: response => {
+    reads += 1
+    if (reads === 1) throw new Error('temporary host registry failure')
+    if (reads === 2) { firstResponse = response; return pickerRequest }
+    return { ...response, ok: true, available: true, hosts: [{ hostId: 'fresh-host', name: 'Fresh Host', online: false }], states: {} }
+  } })
+  await app.settle()
+  find(app.render(), node => node.type === 'button' && node.props.children === '+ dsRemote.addHost').props.onClick()
+  await app.settle()
+  assert.ok(app.render().some(node => node.props.children === 'dsRemote.loadingHosts'))
+  app.browser.dispatchEvent(new Event('focus'))
+  let nodes = await app.settle()
+  assert.equal(reads, 3, 'focus completed a newer non-picker hosts read')
+  assert.ok(nodes.some(node => JSON.stringify(node.props.children ?? null).includes('Fresh Host')), 'the focus snapshot populated the picker hosts')
+  releasePicker({ ...firstResponse, ok: true, available: true, hosts: [{ hostId: 'stale-host', name: 'Stale Host', online: true }], states: {} })
+  await new Promise(setImmediate)
+  nodes = await app.settle()
+  assert.equal(nodes.some(node => node.props.children === 'dsRemote.loadingHosts'), false, 'the picker request must stop loading when its own query was superseded')
+  assert.ok(nodes.some(node => JSON.stringify(node.props.children ?? null).includes('Fresh Host')), 'the stale picker response must not replace the newer hosts')
+  assert.equal(nodes.some(node => JSON.stringify(node.props.children ?? null).includes('Stale Host')), false)
 })

@@ -106,6 +106,14 @@
 | [接口契约 §1.8](INTERFACES.md#fixed-remote-api) | 固定分区连接与能力、工作区与 worktree 操作、Harness 和 ACP 创建、显式路由绑定与回执不确定语义 |
 | [工作记录](worklog/2026-12-05-remote-context-menu-and-ux-parity.md) | 已完成。含 TDD、宿主重启后的三态路由发现修复和完整 Tier 1 CUA 实机验收。T-40 终审通过放行（0 Blocker / 0 Important），全量 794 项测试（790 通过 / 0 失败 / 4 跳过） |
 
+## 本次缺陷修复（2026-12-05）：固定远程主机的插件启动竞态与粘滞错误
+
+| 文档 | 用途 |
+| --- | --- |
+| [接口契约 §1.8](INTERFACES.md) | Cordis 服务查找兜底、三类不可用错误、启动重试与反馈恢复规则 |
+| [技术设计](design/2026-12-04-ds-harness-remote-section.md) | bridge 能力诊断、约 11 秒启动宽限、过期错误清除与竞态保护 |
+| [工作记录](worklog/2026-12-05-ds-remote-plugin-unavailable-startup-race-fix.md) | 根因、TDD Red→Green 证据、验证结果与变更清单 |
+
 ## 历史审查与复核
 
 以下为不同阶段的审查记录，不代表本次重新验证或当前问题仍然存在。

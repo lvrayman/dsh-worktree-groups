@@ -60,6 +60,8 @@ function isTier1Action(action: DsRemoteAction): boolean {
 
 export type DsRemoteErrorCode =
   | 'REMOTE_PLUGIN_UNAVAILABLE'
+  | 'REMOTE_CLIENT_UNAVAILABLE'
+  | 'REMOTE_CAPABILITY_UNAVAILABLE'
   | 'REMOTE_NOT_SIGNED_IN'
   | 'INVALID_INPUT'
   | 'REMOTE_CALL_FAILED'
@@ -228,23 +230,44 @@ export function generateOperationId(prefix = 'dshwg'): string {
 }
 
 /** 惰性获取 `ds-harness-remote` 提供的客户端运行时服务；缺失时返回 `undefined`。 */
-export function getDsRemoteClient(ctx: Context): DsRemoteClientLike | undefined {
-  let service: unknown
+function getCordisService(ctx: Context, name: string): unknown {
+  if (ctx === null || typeof ctx !== 'object') return undefined
+  const primary = ctx as unknown as Record<string, unknown>
+  const scopes: Record<string, unknown>[] = [primary]
   try {
-    const get = (ctx as unknown as { get?: (name: string) => unknown }).get
-    if (typeof get === 'function') service = get.call(ctx, DS_REMOTE_SERVICE_NAME)
-  } catch {
-    // 忽略并走属性兜底
-  }
-  if (service === undefined) {
-    try {
-      service = (ctx as unknown as Record<string, unknown>)[DS_REMOTE_SERVICE_NAME]
-    } catch {
-      service = undefined
+    const root = (ctx as unknown as { root?: unknown }).root
+    if (root !== null && typeof root === 'object' && root !== ctx) {
+      scopes.push(root as Record<string, unknown>)
     }
+  } catch { /* Some Cordis contexts expose a throwing root getter. */ }
+  for (const scope of scopes) {
+    if (!scope) continue
+    try {
+      const get = scope['get']
+      if (typeof get === 'function') {
+        const service = (get as (serviceName: string) => unknown).call(scope, name)
+        if (service !== undefined && service !== null) return service
+      }
+    } catch { /* Service may not be registered in this fiber. */ }
+    try {
+      const service = scope[name]
+      if (service !== undefined && service !== null) return service
+    } catch { /* Cordis may throw for undeclared property access. */ }
   }
-  if (service === null || typeof service !== 'object') return undefined
-  return service as DsRemoteClientLike
+  return undefined
+}
+
+export function getDsRemoteClient(ctx: Context): DsRemoteClientLike | undefined {
+  const service = getCordisService(ctx, DS_REMOTE_SERVICE_NAME)
+  return service !== null && typeof service === 'object' ? service as DsRemoteClientLike : undefined
+}
+
+function unavailableRemote(ctx: Context, capability?: string): { code: DsRemoteErrorCode; message: string } {
+  if (capability) return { code: 'REMOTE_CAPABILITY_UNAVAILABLE', message: `ds-harness-remote 缺少当前操作所需能力：${capability}` }
+  if (getCordisService(ctx, 'dshRemote') !== undefined) {
+    return { code: 'REMOTE_CLIENT_UNAVAILABLE', message: 'ds-harness-remote 已启用，但远程客户端尚未就绪或未配置客户端模式' }
+  }
+  return { code: 'REMOTE_PLUGIN_UNAVAILABLE', message: 'ds-harness-remote 插件未安装或未启用' }
 }
 
 function classifyRemoteError(error: unknown): { code: DsRemoteErrorCode; message: string } {
@@ -1106,11 +1129,7 @@ export function createDsRemoteHostManager(
     return serializeByHost(hostKey, async () => {
       const client = getDsRemoteClient(ctx)
       if (client === undefined || typeof client.runSessionTool !== 'function') {
-        return {
-          ok: false,
-          code: 'REMOTE_PLUGIN_UNAVAILABLE',
-          message: 'ds-harness-remote 插件未安装或未启用',
-        }
+        return { ok: false, ...unavailableRemote(ctx, client ? 'runSessionTool' : undefined) }
       }
       const scoped = createScopedSignal(signal)
       try {
@@ -1281,6 +1300,7 @@ export function createDsRemoteHostManager(
       const client = getDsRemoteClient(ctx)
       const { globalMode, activeTargetDeviceId } = readGlobalMode(client)
       if (client === undefined || typeof client.devices !== 'function') {
+        const unavailable = unavailableRemote(ctx, client ? 'devices' : undefined)
         return {
           ok: false,
           available: false,
@@ -1289,8 +1309,7 @@ export function createDsRemoteHostManager(
           hosts: [],
           states: allSnapshots(),
           supportedRoutes,
-          code: 'REMOTE_PLUGIN_UNAVAILABLE',
-          message: 'ds-harness-remote 插件未安装或未启用',
+          ...unavailable,
         }
       }
       const scoped = createScopedSignal(signal, 15_000)
@@ -1329,15 +1348,9 @@ export function createDsRemoteHostManager(
         return { ok: false, code: 'INVALID_INPUT', message: 'hostId 不能为空' }
       }
       const client = getDsRemoteClient(ctx)
-      if (
-        client === undefined ||
-        (typeof client.connection?.connect !== 'function' && typeof client.discoverToolWorkspaces !== 'function')
-      ) {
-        return {
-          ok: false,
-          code: 'REMOTE_PLUGIN_UNAVAILABLE',
-          message: 'ds-harness-remote 插件未安装或未启用',
-        }
+      if (client === undefined) return { ok: false, ...unavailableRemote(ctx) }
+      if (typeof client.connection?.connect !== 'function' && typeof client.discoverToolWorkspaces !== 'function') {
+        return { ok: false, ...unavailableRemote(ctx, 'connection.connect / discoverToolWorkspaces') }
       }
       const st = getOrCreateState(trimmed)
       if (st.pendingConnection !== undefined) return st.pendingConnection
@@ -1640,11 +1653,7 @@ export function createDsRemoteHostManager(
         } else {
           const client = getDsRemoteClient(ctx)
           if (client === undefined || typeof client.withToolRemote !== 'function') {
-            return {
-              ok: false,
-              code: 'REMOTE_PLUGIN_UNAVAILABLE',
-              message: 'ds-harness-remote 插件未安装或不支持后台工作区注册',
-            }
+            return { ok: false, ...unavailableRemote(ctx, client ? 'withToolRemote' : undefined) }
           }
           created = await client.withToolRemote(hostId, scoped.signal, async (remote, activeSignal) => {
             const rpc = remote.client?.rpc
@@ -2007,11 +2016,7 @@ export function createDsRemoteHostManager(
       }
       const client = getDsRemoteClient(ctx)
       if (client === undefined || typeof client.setMode !== 'function') {
-        return {
-          ok: false,
-          code: 'REMOTE_PLUGIN_UNAVAILABLE',
-          message: 'ds-harness-remote 插件未安装或未启用',
-        }
+        return { ok: false, ...unavailableRemote(ctx, client ? 'setMode' : undefined) }
       }
       const scoped = createScopedSignal(signal, 45_000)
       try {

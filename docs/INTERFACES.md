@@ -433,7 +433,9 @@ export function attachLastActivityTimes(rows: SessionActivityBearing[]): void
 | `POST /session/bind` | `{ hostId: string, sessionId: string, workspaceId?: string }` | 返回 `{ ok: boolean, nativeRouting: boolean, routerReady?: boolean, hasLiveGateway?: boolean, code?: DsRemoteErrorCode, message?: string }`。 `ok: true, nativeRouting: false` 表示已登记绑定但当前传输无法原生路由。 |
 | `POST /session/create` | `{ hostId: string, backend: string, workspaceId: string, preset?: string, reuseBlank?: boolean, currentSessionId?: string }` | Harness 要求存活持久连接和目标网关，成功体为 `{ ok: true, sessionId: string, nativeRouting: boolean, reusedBlank: boolean, bindingError?: string }`。非 Harness 走 `remote_create_session` 工具并保留其回执字段，固定分区对 ACP 提供该入口。工具明确拒绝时含 `code`、`message` 和原 `receipt`。 |
 
-`DsRemoteWorkspace` 含 `backend: string`、`workspaceId: string`、`path: string`、`title: string`。`DsRemoteUnavailableBackend` 含 `backend: string`、`code: string`。`DsRemoteErrorCode` 取值为 `REMOTE_PLUGIN_UNAVAILABLE`、`REMOTE_NOT_SIGNED_IN`、`INVALID_INPUT`、`REMOTE_CALL_FAILED`。
+`DsRemoteWorkspace` 含 `backend: string`、`workspaceId: string`、`path: string`、`title: string`。`DsRemoteUnavailableBackend` 含 `backend: string`、`code: string`。`DsRemoteErrorCode` 取值为 `REMOTE_PLUGIN_UNAVAILABLE`、`REMOTE_CLIENT_UNAVAILABLE`、`REMOTE_CAPABILITY_UNAVAILABLE`、`REMOTE_NOT_SIGNED_IN`、`INVALID_INPUT`、`REMOTE_CALL_FAILED`。
+
+**Cordis 服务查找与错误分类**：宿主桥接层首先通过注入上下文的 `ctx.get(name)` 查找，未取得时通过 `ctx.root.get(name)` 兜底；两处查找都须捕获 Cordis 服务未注册时的异常。`dshRemoteClient` 与宿主服务 `dshRemote` 分别探测：两者均缺失返回 `REMOTE_PLUGIN_UNAVAILABLE`（提示安装并启用插件）；已发现 `dshRemote`、但 `dshRemoteClient` 尚未提供或客户端模式未配置返回 `REMOTE_CLIENT_UNAVAILABLE`；客户端服务存在但当前操作所需方法缺失返回 `REMOTE_CAPABILITY_UNAVAILABLE`，并指出所需能力。能力按操作检查：主机列表需要 `devices`；连接至少需要 `connection.connect` 或 `discoverToolWorkspaces` 之一（两者均缺失时不可用）；远程会话工具需要 `runSessionTool`；完整模式切换需要 `setMode`；远程桥接操作需要 `withToolRemote`。
 
 **会话归属、空白复用与回执**
 
@@ -442,6 +444,11 @@ export function attachLastActivityTimes(rows: SessionActivityBearing[]): void
 - Harness 创建和 HTTP fork 得到有效 `sessionId` 后立即登记回执，连接已断时保留远端归属。树刷新后再检查绑定冲突和原生传输。写入已确认而绑定失败时返回 `{ ok: true, sessionId, nativeRouting: false, bindingError }`，创建仍附带 `reusedBlank`。客户端保留结果并提示绑定错误。原生 Typert fork 也登记来源主机的字符串或对象回执，并原样返回宿主结果。
 - 树和目录只提供归属证据。原生会话 RPC 和流要求显式绑定或已登记的写入回执，禁止通过被动发现自动认领。 `$events/waterfall` 与 `session/control` 增量只转发当前网关上归属明确、无冲突的绑定会话。冲突回执在路由器进程内保留，断线后保留绑定墓碑，防止已确认的远端会话回落本机或串到其他主机。
 - 写入已经发出而回执缺失时，传输中断、超时及 Tier 1 HTTP 5xx（包括带 JSON 体）返回 HTTP 200 `{ ok: false, error, uncertainOutcome: true }`，部分既有端点还附 `code` 和 `message`。服务端在连接存活时补取快照，客户端据此刷新目标主机并呈现错误，禁止自动重发写入。明确业务拒绝及只读 `/worktree/branches` 查询超时省略 `uncertainOutcome`。HTTP 响应本身丢失时，客户端也优先通过可用快照核实。
+
+**启动恢复与固定行反馈**
+
+- 固定主机分区挂载时的首次 `GET /hosts`，若返回 `REMOTE_PLUGIN_UNAVAILABLE` 或 `REMOTE_CLIENT_UNAVAILABLE`，按 `[500, 1000, 1500, 2000, 3000, 3000]` ms 有界退避重试（总宽限约 11 秒）。期间隐藏对应插件/客户端不可用反馈；重试成功后同步主机并清理旧错误，耗尽后才显示准确错误文案。定时器在卸载、完整 Remote 模式切换及固定主机集合变化时取消，异步结果按请求代际丢弃过期回写。
+- `GET /hosts` 返回 `ok: true, available: true` 时清除全部主机的可用性错误，并清除已连接主机的过期连接错误；保留与 hosts 可用性无关的写操作错误。单台主机重连开始或成功时，仅清除该主机过期的可用性/连接错误。窗口重新聚焦或文档重新可见时，如存在固定主机处于可用性错误，触发恢复刷新。手动关闭反馈仍有效。
 
 **客户端兼容约定**
 

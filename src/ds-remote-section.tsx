@@ -593,6 +593,7 @@ interface HostFeedback {
   message: string
   undo?: () => Promise<void>
   error?: boolean
+  kind?: 'availability' | 'connection' | 'operation'
   requiresLegacyRoutes?: boolean
 }
 
@@ -630,6 +631,8 @@ function remoteError(body: RemoteResponse, t: Translate, fallback = 'error.load'
     case 'EMPTY_RESPONSE': return t('dsRemote.emptyResponse', { status: body['status'] })
     case 'INVALID_RESPONSE': return t('dsRemote.invalidResponse', { status: body['status'] })
     case 'REMOTE_PLUGIN_UNAVAILABLE': return t('dsRemote.pluginUnavailable')
+    case 'REMOTE_CLIENT_UNAVAILABLE': return t('dsRemote.clientUnavailable')
+    case 'REMOTE_CAPABILITY_UNAVAILABLE': return t('dsRemote.capabilityUnavailable')
     case 'REMOTE_NOT_SIGNED_IN': return t('dsRemote.notSignedIn')
     default: return body['error'] || body['message'] || t(fallback)
   }
@@ -818,12 +821,15 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pickerLoading, setPickerLoading] = useState(false)
   const [pickerError, setPickerError] = useState<string | null>(null)
+  const pickerRequestSeqRef = useRef(0)
   const [discoveredHosts, setDiscoveredHosts] = useState<DiscoveredHost[]>([])
 
   const restoredHosts = useRef(new Set<string>())
   const pinnedHostsRef = useRef(pinnedHosts)
   pinnedHostsRef.current = pinnedHosts
   const hostsReadSeqRef = useRef(0)
+  const hostsSnapshotSeqRef = useRef(0)
+  const focusRestoreSeqRef = useRef(0)
   const appliedHostsReadSeqRef = useRef(0)
   const appliedKnownRoutesSeqRef = useRef(0)
   const connectSeqRef = useRef<Record<string, number>>({})
@@ -858,7 +864,29 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   useEffect(() => { setMenu(null) }, [props.closeMenuSignal])
 
   const feedback = useCallback((hostId: string, message: string, options: Omit<HostFeedback, 'message'> = {}) => {
-    setFeedbackByHost(prev => ({ ...prev, [hostId]: { message, ...options } }))
+    setFeedbackByHost(prev => ({ ...prev, [hostId]: { message, kind: options.kind ?? 'operation', ...options } }))
+  }, [])
+  const clearFeedback = useCallback((hostId: string, kinds: readonly HostFeedback['kind'][]) => {
+    setFeedbackByHost(prev => {
+      const current = prev[hostId]
+      if (!current || !kinds.includes(current.kind)) return prev
+      const next = { ...prev }
+      delete next[hostId]
+      return next
+    })
+  }, [])
+  const clearRecoveredHostsFeedback = useCallback((states: Record<string, HostRuntimeState>) => {
+    setFeedbackByHost(prev => {
+      let next = prev
+      for (const [id, current] of Object.entries(prev)) {
+        const connected = states[id]?.phase === 'connected' || states[id]?.connected === true
+        if (current.kind === 'availability' || (connected && current.kind === 'connection')) {
+          if (next === prev) next = { ...prev }
+          delete next[id]
+        }
+      }
+      return next
+    })
   }, [])
   const dismissFeedback = (hostId: string) => setFeedbackByHost(prev => {
     const next = { ...prev }
@@ -901,21 +929,28 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     return 'unknown'
   }, [noteConnectedActions, updateRouteDiscovery])
 
-  const readHosts = useCallback(async (isCurrent?: () => boolean) => {
+  const readHosts = useCallback(async (isCurrent?: () => boolean, snapshot = true) => {
     const seq = ++hostsReadSeqRef.current
+    const snapshotSeq = snapshot ? ++hostsSnapshotSeqRef.current : hostsSnapshotSeqRef.current
     const response = await parseJsonResponse(await fetch(API.hosts, { method: 'GET', cache: 'no-store' }), false)
     const rawHosts: unknown = response['hosts']
     const hosts = Array.isArray(rawHosts) ? rawHosts.filter(isDiscoveredHost) : []
-    const discovery = mounted.current && (isCurrent?.() ?? true)
+    const current = mounted.current && !fullRemoteModeRef.current && !isDocumentFullRemote()
+      && (isCurrent?.() ?? true)
+    const latest = current && snapshot && snapshotSeq === hostsSnapshotSeqRef.current
+    if (latest && response['globalMode'] !== 'remote' && response['ok'] === true && response['available'] === true) {
+      clearRecoveredHostsFeedback({ ...runtimeByHostRef.current, ...(response['states'] ?? {}) })
+    }
+    const discovery = current
       ? applyHostsRouteDiscovery(response, hosts, seq)
       : 'unknown'
-    return { response, hosts, discovery, seq }
-  }, [applyHostsRouteDiscovery])
+    return { response, hosts, discovery, seq, current, latest }
+  }, [applyHostsRouteDiscovery, clearRecoveredHostsFeedback])
 
   const probeHostRoutes = useCallback(() => {
     if (routeDiscoveryRef.current.kind !== 'unknown' || probingRoutes.current) return
     probingRoutes.current = true
-    void readHosts()
+    void readHosts(undefined, false)
       .catch(() => { /* A failed probe leaves discovery unknown. */ })
       .finally(() => { probingRoutes.current = false })
   }, [readHosts])
@@ -1042,6 +1077,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     }
     const seq = (connectSeqRef.current[hostId] ?? 0) + 1
     connectSeqRef.current[hostId] = seq
+    clearFeedback(hostId, ['availability', 'connection'])
     const wasConnected = runtimeByHostRef.current[hostId]?.phase === 'connected'
     if (!wasConnected) {
       setRuntimeByHost(prev => ({ ...prev, [hostId]: { ...(prev[hostId] ?? disconnectedRuntime), phase: 'connecting', connected: false } }))
@@ -1060,7 +1096,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
       if (!wasConnected || lostConnection) {
         setRuntimeByHost(prev => ({ ...prev, [hostId]: { ...(prev[hostId] ?? disconnectedRuntime), phase: 'error', connected: false } }))
       }
-      if (entry.notify) feedback(hostId, message, { error: true })
+      if (entry.notify) feedback(hostId, message, { error: true, kind: 'connection' })
     }
     lastSilentRefreshAtRef.current[hostId] = Date.now()
     entry.request = (async () => {
@@ -1075,8 +1111,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
           const deadline = Date.now() + 50_000
           for (;;) {
             if (!current()) return
-            const { response: hosts, hosts: summaries } = await readHosts(current)
-            if (!current()) return
+            const { response: hosts, hosts: summaries, latest: hostsCurrent } = await readHosts(current)
+            if (!hostsCurrent || !current()) return
             if (hosts['globalMode'] === 'remote') {
               setFullRemoteMode(true)
               return
@@ -1119,6 +1155,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         const st = res['state']
         if (res['ok'] === true && st) {
           const snapshot = hostRuntime(st)
+          clearFeedback(hostId, ['availability', 'connection'])
           if (hasConnectedActions(snapshot)) noteConnectedActions()
           if (snapshot.connected) probeHostRoutes()
           if (!options?.followStorage && entry.explicit && snapshot.connected) {
@@ -1145,7 +1182,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     })()
     connections.current.set(hostId, entry)
     return entry.request
-  }, [feedback, t, uiStore, updateHostUi, explicitlyDisconnected, noteConnectedActions, probeHostRoutes, readHosts])
+  }, [feedback, clearFeedback, t, uiStore, updateHostUi, explicitlyDisconnected, noteConnectedActions, probeHostRoutes, readHosts])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -1278,11 +1315,37 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     return () => clearInterval(timer)
   }, [activeRemoteNeedsSync, activeRemoteHostId, connectHost, fullRemoteMode])
 
-  // 4. 窗口重新聚焦时节流静默刷新已连接远端主机，同步远端机器上的改名/新会话。
+  // 4. 窗口重新聚焦时刷新已连接远端主机，并恢复可用性错误的固定主机。
+  const pinnedHostsForFocus = JSON.stringify(pinnedHosts.map(host => host.hostId))
   useEffect(() => {
     if (fullRemoteMode || typeof window === 'undefined') return
+    let active = true
     const refreshConnected = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const availabilityErrors = pinnedHostsRef.current.filter(({ hostId }) => feedbackByHost[hostId]?.kind === 'availability')
+      if (availabilityErrors.length > 0) {
+        const requestSeq = ++focusRestoreSeqRef.current
+        const current = () => active && mounted.current && requestSeq === focusRestoreSeqRef.current
+          && !fullRemoteModeRef.current && !isDocumentFullRemote()
+          && JSON.stringify(pinnedHostsRef.current.map(host => host.hostId)) === pinnedHostsForFocus
+        void readHosts(current).then(({ response, hosts, latest: hostsLatest }) => {
+          if (!hostsLatest || !current() || response['globalMode'] === 'remote'
+            || response['ok'] !== true || response['available'] !== true) return
+          setDiscovering(false)
+          setDiscoveredHosts(hosts)
+          for (const { hostId } of availabilityErrors) {
+            if (!current()) return
+            if (!pinnedHostsRef.current.some(host => host.hostId === hostId)) continue
+            if (feedbackByHost[hostId]?.kind !== 'availability') continue
+            const state = runtimeByHostRef.current[hostId]
+            if (state?.phase === 'connected' || state?.phase === 'connecting') continue
+            if (explicitlyDisconnected.has(hostId) || uiStore.read().hosts[hostId]?.connectionIntent === 'disconnect') continue
+            if (hosts.some(host => host.hostId === hostId && host.online) && !connections.current.has(hostId)) {
+              void connectHost(hostId, { silent: true })
+            }
+          }
+        }).catch(() => undefined)
+      }
       const now = Date.now()
       for (const [hostId, rt] of Object.entries(runtimeByHostRef.current)) {
         if (rt.phase !== 'connected') continue
@@ -1292,16 +1355,14 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
       }
     }
     window.addEventListener('focus', refreshConnected)
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', refreshConnected)
-    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', refreshConnected)
     return () => {
+      active = false
+      focusRestoreSeqRef.current += 1
       window.removeEventListener('focus', refreshConnected)
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', refreshConnected)
-      }
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', refreshConnected)
     }
-  }, [connectHost, fullRemoteMode])
+  }, [connectHost, fullRemoteMode, feedbackByHost, readHosts, pinnedHostsForFocus, explicitlyDisconnected, uiStore])
 
   const disconnectHost = useCallback((hostId: string): Promise<void> => {
     const pending = disconnects.current.get(hostId)
@@ -1325,7 +1386,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         if (result['ok'] !== true) throw new Error(remoteError(result, t, 'dsRemote.disconnectFailed'))
       })
       .catch(error => {
-        if (connectSeqRef.current[hostId] === seq) feedback(hostId, errorText(error), { error: true })
+        if (connectSeqRef.current[hostId] === seq) feedback(hostId, errorText(error), { error: true, kind: 'connection' })
       })
       .finally(() => { disconnects.current.delete(hostId) })
     disconnects.current.set(hostId, request)
@@ -1338,8 +1399,24 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     setDiscovering(true)
     const startingSeq = { ...connectSeqRef.current }
     let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const retryDelays = [500, 1000, 1500, 2000, 3000, 3000]
+    let lastRequestSeq = 0
     const load = async () => {
-      const { response: res, hosts } = await readHosts(() => !cancelled)
+      let res: RemoteResponse
+      let hosts: DiscoveredHost[]
+      for (let attempt = 0; ; attempt += 1) {
+        lastRequestSeq = hostsSnapshotSeqRef.current + 1
+        const result = await readHosts(() => !cancelled)
+        res = result.response
+        hosts = result.hosts
+        if (cancelled || !result.current || !result.latest) return
+        const notReady = res['code'] === 'REMOTE_PLUGIN_UNAVAILABLE' || res['code'] === 'REMOTE_CLIENT_UNAVAILABLE'
+        if (!notReady || attempt >= retryDelays.length) break
+        await new Promise<void>(resolve => { timer = setTimeout(resolve, retryDelays[attempt]) })
+        timer = undefined
+        if (cancelled || hostsSnapshotSeqRef.current !== lastRequestSeq) return
+      }
       if (cancelled) return
       if (res['globalMode'] === 'remote' || isDocumentFullRemote()) { setFullRemoteMode(true); return }
       setDiscoveredHosts(hosts)
@@ -1353,51 +1430,74 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         if (connected || snapshot?.phase === 'connected') {
           hydrated[id] = hostRuntime({ ...summary, ...snapshot })
           restoredHosts.current.add(id)
-        } else if (summary?.online && !restoredHosts.current.has(id)) {
+        } else if (res['ok'] === true && summary?.online && !restoredHosts.current.has(id)) {
           restoredHosts.current.add(id)
           void connectHost(id, { silent: true })
         } else if (snapshot?.phase === 'disconnected' || snapshot?.phase === 'error') {
           hydrated[id] = hostRuntime(snapshot, snapshot.phase)
         }
-        if (res['ok'] !== true && !connected) feedback(id, remoteError(res, t, 'dsRemote.listHostsFailed'), { error: true })
+        if (res['ok'] !== true && !connected) {
+          const unavailable = res['code'] === 'REMOTE_PLUGIN_UNAVAILABLE' || res['code'] === 'REMOTE_CLIENT_UNAVAILABLE'
+          feedback(id, remoteError(res, t, 'dsRemote.listHostsFailed'), { error: true, kind: unavailable ? 'availability' : 'connection' })
+        }
       }
       setRuntimeByHost(prev => ({ ...prev, ...hydrated }))
       if (Object.values(hydrated).some(hasConnectedActions)) probeHostRoutes()
     }
     void load().catch(error => {
-      if (cancelled) return
+      if (cancelled || !mounted.current || fullRemoteModeRef.current || hostsSnapshotSeqRef.current !== lastRequestSeq) return
       for (const { hostId } of pinnedHostsRef.current) {
         if (runtimeByHostRef.current[hostId]?.phase !== 'connected' && uiStore.read().hosts[hostId]?.connectionIntent !== 'disconnect') {
-          feedback(hostId, errorText(error), { error: true })
+          feedback(hostId, errorText(error), { error: true, kind: 'availability' })
         }
       }
-    }).finally(() => { if (!cancelled) setDiscovering(false) })
-    return () => { cancelled = true }
-  }, [fullRemoteMode, pinnedHostIds, uiStore, connectHost, feedback, t, readHosts, probeHostRoutes])
+    }).finally(() => {
+      if (!cancelled && mounted.current && !fullRemoteModeRef.current && hostsSnapshotSeqRef.current === lastRequestSeq) setDiscovering(false)
+    })
+    return () => { cancelled = true; if (timer !== undefined) clearTimeout(timer) }
+  }, [fullRemoteMode, pinnedHostIds, uiStore, connectHost, feedback, clearRecoveredHostsFeedback, t, readHosts, probeHostRoutes])
 
   const openHostPicker = useCallback(async () => {
+    const pickerSeq = ++pickerRequestSeqRef.current
     setPickerOpen(true)
     setPickerLoading(true)
     setPickerError(null)
+    const requestSeq = hostsSnapshotSeqRef.current + 1
     try {
-      const { response: res, hosts } = await readHosts()
+      const { response: res, hosts, latest } = await readHosts()
+      if (!latest || !mounted.current || fullRemoteModeRef.current || isDocumentFullRemote()) return
       if (res['globalMode'] === 'remote') {
         setFullRemoteMode(true)
         setPickerOpen(false)
         return
       }
+      setDiscovering(false)
       if (res['ok'] === true && Array.isArray(res['hosts'])) {
         setDiscoveredHosts(hosts)
+        const hydrated: Record<string, HostRuntimeState> = {}
+        for (const { hostId } of pinnedHostsRef.current) {
+          if (connections.current.has(hostId) || uiStore.read().hosts[hostId]?.connectionIntent === 'disconnect') continue
+          const summary = hosts.find(host => host.hostId === hostId)
+          const snapshot = res['states']?.[hostId]
+          if (snapshot?.phase === 'connected' || snapshot?.connected === true || summary?.connected === true) {
+            hydrated[hostId] = hostRuntime({ ...summary, ...snapshot })
+          } else if (snapshot?.phase === 'disconnected' || snapshot?.phase === 'error') {
+            hydrated[hostId] = hostRuntime(snapshot, snapshot.phase)
+          }
+        }
+        if (Object.keys(hydrated).length > 0) setRuntimeByHost(prev => ({ ...prev, ...hydrated }))
       } else {
         setDiscoveredHosts([])
         setPickerError(remoteError(res, t, 'dsRemote.listHostsFailed'))
       }
     } catch (err) {
-      setPickerError(err instanceof Error ? err.message : String(err))
+      if (mounted.current && !fullRemoteModeRef.current && pickerRequestSeqRef.current === pickerSeq && hostsSnapshotSeqRef.current === requestSeq) {
+        setPickerError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setPickerLoading(false)
+      if (mounted.current && !fullRemoteModeRef.current && pickerRequestSeqRef.current === pickerSeq) setPickerLoading(false)
     }
-  }, [t, readHosts])
+  }, [t, readHosts, uiStore])
 
   const canOpenNative = (hostId: string) =>
     !fullRemoteModeRef.current && !isDocumentFullRemote() && uiStore.read().hosts[hostId]?.connectionIntent !== 'disconnect'
@@ -1593,8 +1693,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     const seq = connectSeqRef.current[hostId]
     try {
       const isCurrent = () => connectSeqRef.current[hostId] === seq
-      const { response: res, hosts, discovery, seq: hostsSeq } = await readHosts(isCurrent)
-      if (!mounted.current || !isCurrent() || hostsSeq < appliedHostsReadSeqRef.current) return
+      const { response: res, hosts, discovery, seq: hostsSeq, latest } = await readHosts(isCurrent)
+      if (!latest || !mounted.current || !isCurrent() || hostsSeq < appliedHostsReadSeqRef.current) return
       if (discovery === 'legacy') {
         feedback(hostId, t('dsRemote.restartRequired'), { requiresLegacyRoutes: true })
         return

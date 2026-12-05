@@ -12,7 +12,7 @@
 
 | 模块 | 路径 | 职责 |
 | --- | --- | --- |
-| 宿主桥接层 | `src/ds-remote-bridge.ts` | 惰性获取 `ctx.get('dshRemoteClient')`，维护每台主机的连接态与工作区/会话缓存，封装高阶工具方法调用与降级错误归一化 |
+| 宿主桥接层 | `src/ds-remote-bridge.ts` | 惰性获取 `dshRemoteClient`，依次查找注入 ctx 与 `ctx.root`，维护每台主机的连接态与工作区/会话缓存，按插件/客户端/具体能力分别归一化错误 |
 | 宿主路由注册 | `src/routes.ts` | 在 `/dsh-worktree-groups/ds-remote/*` 下注册只读/写 HTTP 端点 |
 | 纯前端模型 | `src/ds-remote-model.ts` | 零 React/DOM 依赖：固定主机持久化、后端与搜索过滤、渐进式展开计算、远端会话记录解析与运行/审批态提取 |
 | 侧栏分区组件 | `src/ds-remote-section.tsx` | 渲染 `Remote-<主机名>` 可折叠分区、独立连接/断开按钮、添加远程主机弹窗、两级树（`Remote Workspace → Sessions`）与 `+` 新建会话 |
@@ -37,10 +37,13 @@
 
 ## 4. 关键状态与降级规则
 
-1. **未安装 / 未登录降级**：`dshRemoteClient` 缺失返回 `REMOTE_PLUGIN_UNAVAILABLE`；调用抛未登录错误归一化为 `REMOTE_NOT_SIGNED_IN`，前端展示清晰引导文案而不崩溃。
-2. **启动默认断开**：浏览器刷新或 DSH 重启后，所有已固定 `Remote Host Section` 初始连接态均为 `disconnected`，仅在用户点击「连接」后发起网络握手。
-3. **断线保留缓存**：连接异常或刷新失败时保留最近一次成功拉取的工作区缓存并置灰提示，支持一键重连；主动点击「断开」则退出连接态并收起内容。
-4. **完整 Remote 模式隐藏**：当 `document.documentElement.classList.contains('dshRemoteTargetActive')` 或宿主 `globalMode === 'remote'` 时，隐藏所有 `Remote Host Section`；切回本地后自动恢复。
+1. **服务与能力降级**：`getDsRemoteClient(ctx)` 安全查找 `ctx.get('dshRemoteClient')`，未命中时兜底 `ctx.root.get('dshRemoteClient')`。同时探测 `dshRemote`：两服务都缺失返回 `REMOTE_PLUGIN_UNAVAILABLE`；仅 `dshRemote` 存在、客户端服务未就绪或客户端模式未配置时返回 `REMOTE_CLIENT_UNAVAILABLE`；客户端服务存在但当前动作缺少 `devices`、`runSessionTool`、`withToolRemote` 或 `setMode` 时返回 `REMOTE_CAPABILITY_UNAVAILABLE`；连接能力在 `connection.connect` 与 `discoverToolWorkspaces` 两条兼容路径均缺失时返回该错误。调用抛未登录错误归一化为 `REMOTE_NOT_SIGNED_IN`。
+2. **挂载启动宽限**：固定主机挂载请求 `/hosts` 遇插件/客户端未就绪错误时，在约 11 秒窗口内按 `[500, 1000, 1500, 2000, 3000, 3000]` ms 重试；宽限内不显示误导的安装提示，耗尽后展示与错误码对应的提示。卸载、模式切换或固定主机集合变化均取消退避 timer，并用 generation 校验阻止陈旧异步结果写回。
+3. **自动恢复与反馈清理**：`GET /hosts` 成功且 `available:true` 时清除可用性类错误和已连接主机的旧连接错误，不清理写操作错误；重连开始/成功仅清除对应主机旧可用性/连接错误。聚焦/重新可见时，若固定主机存在可用性错误则触发恢复刷新；手动关闭反馈仍可用。
+4. **未登录**：调用抛未登录错误归一化为 `REMOTE_NOT_SIGNED_IN`，前端展示清晰引导文案而不崩溃。
+5. **启动默认断开**：浏览器刷新或 DSH 重启后，所有已固定 `Remote Host Section` 初始连接态均为 `disconnected`，仅在用户点击「连接」后发起网络握手。
+6. **断线保留缓存**：连接异常或刷新失败时保留最近一次成功拉取的工作区缓存并置灰提示，支持一键重连；主动点击「断开」则退出连接态并收起内容。
+7. **完整 Remote 模式隐藏**：当 `document.documentElement.classList.contains('dshRemoteTargetActive')` 或宿主 `globalMode === 'remote'` 时，隐藏所有 `Remote Host Section`；切回本地后自动恢复。
 
 ## 5. 测试边界（TDD）
 

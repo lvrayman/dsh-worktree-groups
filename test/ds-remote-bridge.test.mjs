@@ -682,3 +682,40 @@ test('failed tree refresh retains the last snapshot of a live connection', async
   assert.deepEqual(result.state.pinnedSessionIds, ['pinned'])
   assert.deepEqual(result.state.workspaceByPath, { '/repo': 'ws' })
 })
+
+test('bridge resolves client from ctx.root when entry context has no registration', async () => {
+  const client = { status: () => ({ mode: 'local' }), devices: async () => [{ deviceId: 'root-host', name: 'Root Host', online: true }] }
+  const ctx = { get: name => name === 'dshRemote' ? {} : undefined, root: { get: name => name === 'dshRemoteClient' ? client : undefined } }
+  const result = await createDsRemoteHostManager(ctx).listHosts()
+  assert.equal(result.ok, true)
+  assert.equal(result.hosts[0].hostId, 'root-host')
+})
+
+test('bridge distinguishes missing client and missing capability', async () => {
+  const installedOnly = { get: name => name === 'dshRemote' ? {} : undefined }
+  const clientMissing = await createDsRemoteHostManager(installedOnly).listHosts()
+  assert.equal(clientMissing.code, 'REMOTE_CLIENT_UNAVAILABLE')
+  const noDevices = { get: name => name === 'dshRemoteClient' ? {} : undefined }
+  const capabilityMissing = await createDsRemoteHostManager(noDevices).listHosts()
+  assert.equal(capabilityMissing.code, 'REMOTE_CAPABILITY_UNAVAILABLE')
+  const missingSetMode = await createDsRemoteHostManager({ get: name => name === 'dshRemoteClient' ? {} : undefined }).switchFullRemote('host')
+  assert.equal(missingSetMode.code, 'REMOTE_CAPABILITY_UNAVAILABLE')
+})
+
+test('bridge reports a missing plugin only when both host services are absent', async () => {
+  const result = await createDsRemoteHostManager({ get: () => undefined }).listHosts()
+  assert.equal(result.code, 'REMOTE_PLUGIN_UNAVAILABLE')
+})
+
+test('bridge safely handles non-object contexts and a throwing or self-referential root', async () => {
+  for (const ctx of [null, undefined, 7, 'context']) {
+    const result = await createDsRemoteHostManager(ctx).listHosts()
+    assert.equal(result.code, 'REMOTE_PLUGIN_UNAVAILABLE')
+  }
+  const throwingRoot = { get: () => undefined }
+  Object.defineProperty(throwingRoot, 'root', { get() { throw new Error('root getter failed') } })
+  assert.equal((await createDsRemoteHostManager(throwingRoot).listHosts()).code, 'REMOTE_PLUGIN_UNAVAILABLE')
+  const selfRoot = { get: () => undefined }
+  selfRoot.root = selfRoot
+  assert.equal((await createDsRemoteHostManager(selfRoot).listHosts()).code, 'REMOTE_PLUGIN_UNAVAILABLE')
+})
