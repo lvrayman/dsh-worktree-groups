@@ -2052,3 +2052,98 @@ test('live sessionStatus and liveProjectionsBySession update remote running dot 
   await app.settle()
   assert.equal(openedTarget?.running, true)
 })
+
+test('2026-12-06/AC1-AC2-AC5 DsRemoteSections 经 onRecentSessionsChange 与 recentActionsRef 向「最近」桥接快照、打开与右键菜单', async t => {
+  const snapshots = []
+  const recentActionsRef = { current: null }
+  let openedTarget
+  const props = {
+    activeSessionId: 's1',
+    activeSessionIsLocal: false,
+    onRecentSessionsChange: snap => { snapshots.push(snap) },
+    recentActionsRef,
+    onOpenNativeRemoteSession: target => { openedTarget = target },
+  }
+  const app = setup({
+    pinnedHosts: [{ hostId, name: 'MBP', collapsed: true }],
+    hostStates: { [hostId]: connected },
+    props,
+    respond: route => route === '/session/bind' ? { ok: true, nativeRouting: true, running: false } : { ok: true },
+  })
+  t.after(() => app.dispose())
+
+  await app.settle()
+  assert.ok(snapshots.length >= 1, '连接后即使主机分区折叠也必须上报远程最近会话快照')
+  const latest = snapshots[snapshots.length - 1]
+  assert.equal(latest.sessions.length, 1)
+  assert.equal(latest.sessions[0].sessionId, 's1')
+  assert.equal(latest.sessions[0].hostName, 'MBP')
+  assert.equal(latest.sessions[0].workspaceTitle, 'AnyWork')
+  assert.equal(latest.sessions[0].isCurrent, true)
+  assert.equal(latest.activeRemoteHostId, hostId)
+
+  // 无变化重渲染不得重复触发 onRecentSessionsChange
+  const countBefore = snapshots.length
+  app.render()
+  assert.equal(snapshots.length, countBefore, '无变化重渲染不应重复上报快照')
+
+  // 经 recentActionsRef 打开远端会话走与分区内相同的 /session/bind 路径
+  assert.equal(typeof recentActionsRef.current?.openSession, 'function')
+  recentActionsRef.current.openSession({
+    hostId,
+    hostName: 'MBP',
+    backend: 'harness',
+    workspaceId: workspace.workspaceId,
+    workspaceTitle: workspace.title,
+    workspacePath: workspace.path,
+    sessionId: 's1',
+    sessionTitle: 'Remote conversation',
+  })
+  await app.settle()
+  assert.equal(openedTarget?.sessionId, 's1')
+
+  // 经 recentActionsRef 打开远程会话右键菜单（不传 trigger 也不能抛错）
+  assert.equal(typeof recentActionsRef.current?.openSessionMenu, 'function')
+  recentActionsRef.current.openSessionMenu(
+    {
+      hostId,
+      backend: 'harness',
+      sessionId: 's1',
+      title: 'Remote conversation',
+      sessionTarget: {
+        hostId,
+        hostName: 'MBP',
+        backend: 'harness',
+        workspaceId: workspace.workspaceId,
+        workspaceTitle: workspace.title,
+        workspacePath: workspace.path,
+        sessionId: 's1',
+        sessionTitle: 'Remote conversation',
+      },
+    },
+    { x: 40, y: 80 },
+  )
+  const nodesWithMenu = app.render()
+  const menuEl = find(nodesWithMenu, n => n.type === 'host-menu')
+  assert.ok(menuEl, '经 recentActionsRef 触发右键应弹出宿主远程会话菜单')
+  const menuIds = (menuEl.props.items ?? []).map(i => i.id)
+  assert.ok(menuIds.includes('sessionRename') && menuIds.includes('sessionArchive'))
+  menuEl.props.onClose?.()
+  app.render()
+
+  // activeSessionIsLocal=true 时，本地同 ID 会话不得让远端同 ID 误高亮
+  props.activeSessionIsLocal = true
+  await app.settle()
+  const afterLocal = snapshots[snapshots.length - 1]
+  assert.equal(afterLocal.activeRemoteHostId, undefined)
+  assert.equal(afterLocal.sessions[0].isCurrent, false)
+
+  // 断开远程主机后，最近会话快照立即清空
+  props.activeSessionIsLocal = false
+  const hostBtn = find(app.render(), n => n.type === 'button' && n.props?.children === 'dsRemote.disconnect')
+  assert.ok(hostBtn, '应存在断开连接按钮')
+  hostBtn.props.onClick({ stopPropagation() {} })
+  await app.settle()
+  const afterDisconnect = snapshots[snapshots.length - 1]
+  assert.deepEqual(afterDisconnect.sessions, [], '断开远程主机后应立即清空该主机的最近会话')
+})

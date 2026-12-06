@@ -103,6 +103,7 @@
 | 文档 | 用途 |
 | --- | --- |
 | [技术设计](design/2026-12-05-remote-section-context-menu-and-ux-parity.md) | 主机隔离、菜单能力矩阵、状态水合与持久化、降级、TDD 和真机验收 |
+| [技术设计](design/2026-12-06-recent-remote-sessions.md) | 远程会话纳入底部「最近」分区、两类远程会话行内地球图标、连接态桥接与防碰撞设计 |
 | [接口契约 §1.8](INTERFACES.md#fixed-remote-api) | 固定分区连接与能力、工作区与 worktree 操作、Harness 和 ACP 创建、显式路由绑定与回执不确定语义 |
 | [工作记录](worklog/2026-12-05-remote-context-menu-and-ux-parity.md) | 已完成。含 TDD、宿主重启后的三态路由发现修复和完整 Tier 1 CUA 实机验收。T-40 终审通过放行（0 Blocker / 0 Important），全量 794 项测试（790 通过 / 0 失败 / 4 跳过） |
 
@@ -165,6 +166,8 @@
 | 2026-12-05 | [固定远程分区菜单与交互对齐](worklog/2026-12-05-remote-context-menu-and-ux-parity.md) |
 | 2026-12-05 | [远程会话点击不自动上浮](worklog/2026-12-05-remote-session-click-no-auto-top.md) |
 | 2026-12-06 | [修复远程会话及子代理工作态识别（停止按钮与侧栏运行图标）](worklog/2026-12-06-remote-running-status-and-subagent-fix.md) |
+| 2026-12-06 | [远程会话纳入「最近」分区并展示网络图标需求澄清（Grill）](worklog/2026-12-06-recent-remote-sessions-grill.md) |
+| 2026-12-06 | [远程会话纳入「最近」分区并展示网络图标实现](worklog/2026-12-06-recent-remote-sessions-impl.md)（[技术设计](design/2026-12-06-recent-remote-sessions.md)） |
 
 ## 架构决策记录（ADR）
 

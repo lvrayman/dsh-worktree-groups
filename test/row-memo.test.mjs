@@ -68,3 +68,21 @@ test('行对象多出 / 少了字段 ⇒ 不相等', () => {
   const withExtra = row({ pendingInteraction: 'approval' })
   assert.equal(sessionRowPropsEqual(props({ row: withExtra }), props()), false)
 })
+
+test('2026-12-06 remoteOrigin 字段按内容浅比较：等值新对象跳过重绘、任一属性变化触发重绘', () => {
+  const originA = { kind: 'ds-remote', hostId: 'mbp', hostName: 'MBP', backend: 'harness', workspaceId: 'w1', workspaceTitle: 'Repo', workspacePath: '/r' }
+  const originASame = { ...originA }
+  const originBDiff = { ...originA, hostName: 'MBP-2' }
+  assert.equal(
+    sessionRowPropsEqual(props({ row: row({ remoteOrigin: originA }) }), props({ row: row({ remoteOrigin: originASame }) })),
+    true,
+  )
+  assert.equal(
+    sessionRowPropsEqual(props({ row: row({ remoteOrigin: originA }) }), props({ row: row({ remoteOrigin: originBDiff }) })),
+    false,
+  )
+  assert.equal(
+    sessionRowPropsEqual(props({ row: row({ remoteOrigin: originA }) }), props({ row: row() })),
+    false,
+  )
+})

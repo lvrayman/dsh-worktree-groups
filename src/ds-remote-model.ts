@@ -8,7 +8,7 @@ import type { DsRemoteHostSummary } from './ds-remote-bridge.js'
 import type { IconName } from './icons.js'
 import type { Translate } from './locales.js'
 import { indexRunningSubagentDescendants } from './tree-model.js'
-import type { ProjectNode, SessionRow, WorktreeNode } from './types.js'
+import type { ProjectNode, RecentRemoteSessionInput, SessionRow, WorktreeNode } from './types.js'
 
 export type RemoteMenuTarget = { hostId: string } & (
   | { kind: 'host'; canSwitch: boolean; includeNonHarness: boolean }
@@ -204,6 +204,7 @@ export interface RemoteSessionItem {
   readonly sessionId: string
   readonly title?: string
   readonly updatedAt?: number
+  readonly lastActivityAt?: number
   readonly createdAt?: number
   readonly running?: boolean
   readonly status?: string
@@ -399,6 +400,29 @@ export type LiveRemoteProjectionsBySession = Readonly<
   Record<string, { readonly values?: Readonly<Record<string, unknown>> } | undefined>
 >
 
+function isRetainedLiveEntry(entry: Record<string, unknown>): boolean {
+  const retainedBy = entry['retainedBy']
+  if (retainedBy === null || typeof retainedBy !== 'object' || Array.isArray(retainedBy)) return false
+  for (const v of Object.values(retainedBy as Record<string, unknown>)) {
+    if (typeof v === 'number' && v > 0) return true
+  }
+  return false
+}
+
+/**
+ * 宿主 ClientSessions.projectList() 为 subagentCatalog 中尚未打开（未进入 scopes）的子代理
+ * 生成默认行时，会写入 `running: false` 且不带 `runningAuthoritative`。
+ * 此类未打开子代理的 `running: false` 不能作为权威空闲态覆盖远端树快照中的 `running: true`。
+ */
+function isAuthoritativeLiveByIdRunning(entry: Record<string, unknown>): boolean {
+  if (entry['runningAuthoritative'] === false) return false
+  if (entry['origin'] === 'subagent' && entry['runningAuthoritative'] !== true) {
+    if (entry['running'] === true) return true
+    return isRetainedLiveEntry(entry)
+  }
+  return true
+}
+
 function lookupLiveRemoteEntry(
   liveById: Readonly<Record<string, Record<string, unknown>>> | undefined,
   sessionId: string,
@@ -531,7 +555,7 @@ function countLiveRunningSubagents(
       continue
     }
     const entry = lookupLiveRemoteEntry(liveById, cid)
-    if (entry !== undefined && entry['runningAuthoritative'] !== false && typeof entry['running'] === 'boolean') {
+    if (entry !== undefined && isAuthoritativeLiveByIdRunning(entry) && typeof entry['running'] === 'boolean') {
       if (entry['running']) runningCount += 1
     }
   }
@@ -571,7 +595,7 @@ function patchRemoteSessionRowWithLive(
 
   const statusRunning = typeof statusEntry?.running === 'boolean' ? statusEntry.running : undefined
   const byIdRunning =
-    entry !== undefined && entry['runningAuthoritative'] !== false && typeof entry['running'] === 'boolean'
+    entry !== undefined && isAuthoritativeLiveByIdRunning(entry) && typeof entry['running'] === 'boolean'
       ? entry['running']
       : undefined
   const ownRunning = statusRunning ?? byIdRunning ?? row.running
@@ -817,6 +841,224 @@ export function remoteSessionProjection(
   }
   const runningChildrenById = indexRunningSubagentDescendants([...rows.values()])
   return { pinnedIds: new Set(pinnedSessionIds.map(bareRemoteSessionId)), runningChildrenById }
+}
+
+export interface CollectRemoteRecentHostInput {
+  readonly hostId: string
+  readonly hostName: string
+  readonly includeNonHarness: boolean
+  readonly phase: string
+  readonly treeMode?: string
+  readonly projects?: readonly ProjectNode[]
+  readonly ungrouped?: readonly SessionRow[]
+  readonly workspaces: readonly RemoteWorkspaceItem[]
+  readonly workspaceByPath?: Readonly<Record<string, string>>
+  readonly archivedSessionIds?: readonly string[]
+  readonly pinnedSessionIds?: readonly string[]
+}
+
+export interface CollectRemoteRecentInput {
+  readonly hosts: readonly CollectRemoteRecentHostInput[]
+  readonly wsSessions: Readonly<Record<string, readonly RemoteSessionItem[] | undefined>>
+  readonly activeRemoteHostId?: string
+  readonly activeSessionId?: string
+  readonly activeInlineSession?: RemoteSessionTarget | null
+  readonly fullRemoteMode?: boolean
+  readonly fallbackNewSessionTitle: string
+}
+
+export interface DsRemoteRecentSnapshot {
+  readonly sessions: readonly RecentRemoteSessionInput[]
+  readonly activeRemoteHostId?: string
+  readonly hasInlineActiveSession: boolean
+}
+
+function remoteRecentActivityTime(item: { readonly updatedAt?: number; readonly lastActivityAt?: number }): number {
+  const u = typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : -Infinity
+  const a = typeof item.lastActivityAt === 'number' && Number.isFinite(item.lastActivityAt) ? item.lastActivityAt : -Infinity
+  return Math.max(u, a)
+}
+
+function fallbackProjectWorkspaceId(
+  project: ProjectNode,
+  workspaceByPath?: Readonly<Record<string, string>>,
+): string {
+  for (const wt of project.worktrees ?? []) {
+    if (wt.workspaceId) return wt.workspaceId
+  }
+  if (project.mainPath && workspaceByPath?.[project.mainPath]) {
+    return workspaceByPath[project.mainPath]!
+  }
+  if (project.key.startsWith('ws:')) return project.key.slice(3)
+  return ''
+}
+
+export function collectRemoteRecentSessions(input: CollectRemoteRecentInput): RecentRemoteSessionInput[] {
+  if (input.fullRemoteMode === true) return []
+
+  const byKey = new Map<string, RecentRemoteSessionInput>()
+
+  const upsert = (entry: RecentRemoteSessionInput) => {
+    const bare = bareRemoteSessionId(entry.sessionId)
+    if (bare === '') return
+    const key = `${entry.hostId}|${entry.backend}|${bare}`
+    const prev = byKey.get(key)
+    if (prev === undefined || remoteRecentActivityTime(entry) > remoteRecentActivityTime(prev)) {
+      byKey.set(key, entry)
+    }
+  }
+
+  for (const host of input.hosts) {
+    if (host.phase !== 'connected') continue
+    const archivedSet = new Set(host.archivedSessionIds ?? [])
+    const projection = remoteSessionProjection(
+      host.projects ?? [],
+      host.ungrouped ?? [],
+      host.pinnedSessionIds ?? [],
+    )
+    const hasWorktreeTree =
+      (host.treeMode === 'tier1' || host.treeMode === 'tier2') && Array.isArray(host.projects)
+
+    const isCurrentFor = (backend: string, sessionId: string): boolean => {
+      if (
+        input.activeRemoteHostId === host.hostId &&
+        backend === 'harness' &&
+        sameRemoteSessionId(sessionId, input.activeSessionId)
+      ) {
+        return true
+      }
+      if (
+        input.activeInlineSession != null &&
+        input.activeInlineSession.hostId === host.hostId &&
+        input.activeInlineSession.backend === backend &&
+        sameRemoteSessionId(sessionId, input.activeInlineSession.sessionId)
+      ) {
+        return true
+      }
+      return false
+    }
+
+    const collectList = (
+      list: readonly RemoteSessionItem[],
+      ctx: { backend: string; workspaceId: string; workspaceTitle: string; workspacePath: string },
+    ) => {
+      for (const s of list) {
+        if (s.origin === 'subagent') continue
+        const bare = bareRemoteSessionId(s.sessionId)
+        if (bare === '') continue
+        if (archivedSet.has(s.sessionId) || archivedSet.has(bare) || archivedSet.has(`session-${bare}`)) continue
+        const isCurrent = isCurrentFor(ctx.backend, s.sessionId)
+        if (s.blank === true && !isCurrent) continue
+        const subagentCount = s.runningSubagents ?? projection.runningChildrenById.get(bare) ?? 0
+        const pinned = s.pinned === true || projection.pinnedIds.has(bare)
+        const running = remoteSessionRunning({ ...s, runningSubagents: subagentCount })
+        const title = resolveRemoteSessionDisplayTitle(s, input.fallbackNewSessionTitle)
+        const updatedAt = typeof s.updatedAt === 'number' && Number.isFinite(s.updatedAt) ? s.updatedAt : undefined
+        const lastActivityAt = typeof s.lastActivityAt === 'number' && Number.isFinite(s.lastActivityAt) ? s.lastActivityAt : undefined
+        upsert({
+          hostId: host.hostId,
+          hostName: host.hostName,
+          backend: ctx.backend,
+          workspaceId: ctx.workspaceId,
+          workspaceTitle: ctx.workspaceTitle,
+          workspacePath: ctx.workspacePath,
+          sessionId: s.sessionId,
+          title,
+          ...(updatedAt !== undefined ? { updatedAt } : {}),
+          ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
+          running,
+          completed: s.completed === true,
+          blank: s.blank === true,
+          ...(s.pendingInteraction !== undefined ? { pendingInteraction: s.pendingInteraction } : {}),
+          subagentCount,
+          isCurrent,
+          ...(pinned ? { pinned: true } : {}),
+        })
+      }
+    }
+
+    if (hasWorktreeTree) {
+      for (const project of host.projects ?? []) {
+        const fallbackWsId = fallbackProjectWorkspaceId(project, host.workspaceByPath)
+        for (const wt of project.worktrees ?? []) {
+          collectList(wt.sessions ?? [], {
+            backend: 'harness',
+            workspaceId: wt.workspaceId ?? fallbackWsId,
+            workspaceTitle: project.title,
+            workspacePath: wt.path,
+          })
+        }
+        collectList(project.flatSessions ?? [], {
+          backend: 'harness',
+          workspaceId: fallbackWsId,
+          workspaceTitle: project.title,
+          workspacePath: project.mainPath ?? '',
+        })
+        collectList(project.history ?? [], {
+          backend: 'harness',
+          workspaceId: fallbackWsId,
+          workspaceTitle: project.title,
+          workspacePath: project.mainPath ?? '',
+        })
+      }
+      collectList(host.ungrouped ?? [], {
+        backend: 'harness',
+        workspaceId: '',
+        workspaceTitle: '',
+        workspacePath: '',
+      })
+    }
+
+    const flatSourceWorkspaces = hasWorktreeTree
+      ? host.workspaces.filter((ws) => ws.backend !== 'harness')
+      : host.workspaces
+    for (const ws of flatSourceWorkspaces) {
+      if (!host.includeNonHarness && ws.backend !== 'harness') continue
+      const loaded = input.wsSessions[`${host.hostId}|${remoteWorkspaceKey(ws.backend, ws.workspaceId)}`]
+      if (loaded === undefined || loaded.length === 0) continue
+      collectList(loaded, {
+        backend: ws.backend,
+        workspaceId: ws.workspaceId,
+        workspaceTitle: ws.title,
+        workspacePath: ws.path,
+      })
+    }
+  }
+
+  return [...byKey.values()]
+}
+
+function remoteRecentItemEqual(a: RecentRemoteSessionInput, b: RecentRemoteSessionInput): boolean {
+  return (
+    a.hostId === b.hostId &&
+    a.hostName === b.hostName &&
+    a.backend === b.backend &&
+    a.workspaceId === b.workspaceId &&
+    a.workspaceTitle === b.workspaceTitle &&
+    a.workspacePath === b.workspacePath &&
+    a.sessionId === b.sessionId &&
+    a.title === b.title &&
+    Object.is(a.updatedAt, b.updatedAt) &&
+    Object.is(a.lastActivityAt, b.lastActivityAt) &&
+    a.running === b.running &&
+    a.completed === b.completed &&
+    a.blank === b.blank &&
+    a.pendingInteraction === b.pendingInteraction &&
+    a.subagentCount === b.subagentCount &&
+    a.isCurrent === b.isCurrent &&
+    a.pinned === b.pinned
+  )
+}
+
+export function remoteRecentSnapshotsEqual(a: DsRemoteRecentSnapshot, b: DsRemoteRecentSnapshot): boolean {
+  if (a === b) return true
+  if (a.activeRemoteHostId !== b.activeRemoteHostId) return false
+  if (a.hasInlineActiveSession !== b.hasInlineActiveSession) return false
+  if (a.sessions.length !== b.sessions.length) return false
+  for (let i = 0; i < a.sessions.length; i += 1) {
+    if (!remoteRecentItemEqual(a.sessions[i]!, b.sessions[i]!)) return false
+  }
+  return true
 }
 
 export function filterVisibleRemoteTreeSessions<T extends RemoteSessionItem>(

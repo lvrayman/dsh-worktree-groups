@@ -1178,9 +1178,26 @@ export function createDsRemoteHostManager(
     st.archivedProjects = data?.archivedProjects && [...data.archivedProjects]
     st.pinnedSessionIds = data?.pinnedSessionIds && [...data.pinnedSessionIds]
     if (st.liveRemote !== undefined) {
-      router.replaceHostSessions(hostId, sessionRows(st).map(({ sessionId }) => sessionId))
+      const rows = sessionRows(st)
+      router.replaceHostSessions(hostId, rows.map(({ sessionId }) => sessionId))
       if (st.liveGateway !== undefined && st.liveRemote.features?.remoteGateway !== false) {
         bindTreeWorkspaces(hostId, data, st.workspaces)
+        const seeds: RemoteHostSessionStateSeed[] = []
+        for (const row of rows) {
+          const isSubagent = row.origin === 'subagent'
+          // Tier 1 父行 running 可能仅由子代理运行推导而来，不作为父会话自身 running 种子
+          const ownRunningKnown =
+            isSubagent ||
+            st.treeMode !== 'tier1' ||
+            !(typeof row.runningSubagents === 'number' && row.runningSubagents > 0)
+          seeds.push({
+            sessionId: row.sessionId,
+            ...(row.origin !== undefined ? { origin: row.origin } : {}),
+            ...(row.parentSessionId !== undefined ? { parentSessionId: row.parentSessionId } : {}),
+            ...(ownRunningKnown && typeof row.running === 'boolean' ? { running: row.running } : {}),
+          })
+        }
+        if (seeds.length > 0) router.seedHostSessionStates(hostId, seeds)
       }
     }
     st.fetchedAt = Date.now()
@@ -1427,8 +1444,8 @@ export function createDsRemoteHostManager(
       st.workspaces = workspaces
       st.unavailable = unavailable
       st.treeMode = treeMode
-      publishTree(trimmed, st, treeData)
       ensureRouterInstalled()
+      publishTree(trimmed, st, treeData)
       router.attachHostEvents(trimmed)
       delete st.error
       delete st.errorCode

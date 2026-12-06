@@ -966,3 +966,58 @@ test('ds-remote-router: seedHostSessionStates 不对大量空闲会话广播冗�
   ])
   dispose()
 })
+
+test('ds-remote-router: session/follow 收到 snapshot 后重放运行中子代理与主会话状态（避免被 UiSession.reconcileStatus 提前清除）', async () => {
+  const received = []
+  const gateway = {
+    remoteEventClients: new Map([
+      ['tab-1', { id: 'tab-1', answers: true, signal: new AbortController().signal, queue: { push: (f) => received.push(f) } }],
+    ]),
+    openWireStream: async () => createPushStream(),
+  }
+  const remoteGateway = {
+    open: async (endpoint) => {
+      if (endpoint === 'session/follow') {
+        return (async function* () {
+          yield {
+            type: 'snapshot',
+            projections: {
+              asOfSeq: 10,
+              values: { subagentCatalog: [{ id: 'child-t05', mode: 'continuable' }] },
+            },
+          }
+        })()
+      }
+      return createPushStream()
+    },
+  }
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (hostId) => (hostId === 'imac' ? remoteGateway : undefined),
+  })
+  const dispose = router.install(gateway)
+  router.replaceHostSessions('imac', ['session-parent-1', 'child-t05'])
+  router.seedHostSessionStates('imac', [
+    { sessionId: 'session-parent-1', running: false },
+    { sessionId: 'child-t05', origin: 'subagent', parentSessionId: 'session-parent-1', running: true },
+  ])
+  assert.equal(router.bindSession('imac', 'session-parent-1'), undefined)
+
+  // 清空 bind/seed 阶段的早期帧，验证 session/follow 产出 snapshot 之后会再次补发子代理 running:true
+  received.length = 0
+  const stream = await gateway.openWireStream(
+    'session/follow',
+    { args: { request: { address: { kind: 'session', sessionId: 'session-parent-1' } } } },
+    undefined,
+    undefined,
+    new AbortController().signal,
+  )
+  for await (const _ of stream) { /* consume snapshot */ }
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.ok(
+    received.some((f) => f.type === 'emit' && f.event === 'api-session/status' && f.args[0] === 'child-t05' && f.args[1] === true),
+    'snapshot 产出后必须重放运行中子代理的 api-session/status(true)',
+  )
+  dispose()
+})

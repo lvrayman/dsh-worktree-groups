@@ -13,6 +13,9 @@ import { renderRemoteFolderIcon } from './remote-badge.js'
 import {
   applyRemoteLiveSessions,
   buildRemoteMenuItems,
+  collectRemoteRecentSessions,
+  remoteRecentSnapshotsEqual,
+  type DsRemoteRecentSnapshot,
   createPinnedRemoteHostsStorage,
   createRemoteUiStorage,
   remoteSessionProjection,
@@ -168,7 +171,7 @@ function basenameOf(path: string): string {
 
 // ── 通用悬浮行组件（与 sidebar.tsx 的 HoverContainerRow / SessionRowView 同构）──
 
-type MenuAnchor = { x: number; y: number; trigger: HTMLElement }
+type MenuAnchor = { x: number; y: number; trigger?: HTMLElement }
 type OpenRowMenu = (anchor: MenuAnchor) => void
 type RowMenuTarget = RemoteMenuTarget & { nodeKey?: string; workspaceTitle?: string; sessionTarget?: RemoteSessionTarget }
 
@@ -804,17 +807,37 @@ function projectHasRunning(proj: ProjectNode): boolean {
   return proj.worktrees.some((wt) => wt.sessions.some((s) => remoteSessionRunning(s)))
 }
 
+export interface DsRemoteRecentActions {
+  openSession(target: RemoteSessionTarget): void
+  openSessionMenu(
+    target: {
+      hostId: string
+      backend: string
+      sessionId: string
+      title: string
+      pinned?: boolean
+      sessionTarget: RemoteSessionTarget
+    },
+    anchor: { x: number; y: number; trigger?: HTMLElement },
+  ): void
+}
+
+export type { DsRemoteRecentSnapshot }
+
 export interface DsRemoteSectionsProps {
   readonly t?: Translate
   readonly onRemoteMenuOpen?: () => void
   readonly closeMenuSignal?: number
   readonly searchQuery: string
   readonly activeSessionId?: string
+  readonly activeSessionIsLocal?: boolean
   readonly liveSessionsById?: Readonly<Record<string, Record<string, unknown>>>
   readonly sessionStatus?: LiveRemoteSessionStatusMap
   readonly liveProjectionsBySession?: LiveRemoteProjectionsBySession
   readonly onOpenNativeRemoteSession: (target: RemoteSessionTarget) => void
   readonly onOpenRemoteSession: (target: RemoteSessionTarget) => void
+  readonly onRecentSessionsChange?: (snapshot: DsRemoteRecentSnapshot) => void
+  readonly recentActionsRef?: { current: DsRemoteRecentActions | null }
 }
 
 export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
@@ -822,11 +845,14 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   const {
     searchQuery,
     activeSessionId,
+    activeSessionIsLocal,
     liveSessionsById,
     sessionStatus,
     liveProjectionsBySession,
     onOpenNativeRemoteSession,
     onOpenRemoteSession,
+    onRecentSessionsChange,
+    recentActionsRef,
   } = props
 
   const [fullRemoteMode, setFullRemoteMode] = useState<boolean>(() => isDocumentFullRemote())
@@ -1019,7 +1045,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   }
 
   const closeMenu = () => {
-    menu?.anchor.trigger.focus()
+    menu?.anchor.trigger?.focus?.()
     setMenu(null)
   }
 
@@ -1357,9 +1383,11 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   }, [activeSessionId, connectHost, fullRemoteMode])
 
   // 3. 当前激活的远端会话若仍为空白、无标题或运行中，按 4s 轻量轮询静默刷新，同步完成后自动停止。
-  const activeRemoteHostId = lastNativeTarget.current && sameSessionId(lastNativeTarget.current.sessionId, activeSessionId)
-    ? lastNativeTarget.current.hostId
-    : findRemoteHostForSession(runtimeByHost, activeSessionId)
+  const activeRemoteHostId = activeSessionIsLocal === true
+    ? undefined
+    : lastNativeTarget.current && sameSessionId(lastNativeTarget.current.sessionId, activeSessionId)
+      ? lastNativeTarget.current.hostId
+      : findRemoteHostForSession(runtimeByHost, activeSessionId)
   const activeRemoteNeedsSync = useMemo(
     () =>
       activeRemoteHostId !== undefined &&
@@ -1880,6 +1908,87 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     kind: rename.kind === 'session' ? 'session' : 'workspace', value: rename.title,
   } : null, [rename])
   const pinnedIdSet = useMemo(() => new Set(pinnedHosts.map((h) => h.hostId)), [pinnedHosts])
+
+  const recentSnapshot = useMemo<DsRemoteRecentSnapshot>(() => {
+    if (fullRemoteMode) {
+      return { sessions: [], hasInlineActiveSession: false }
+    }
+    const wsMap: Record<string, readonly RemoteSessionItem[] | undefined> = {}
+    for (const [k, st] of Object.entries(wsSessions)) {
+      wsMap[k] = st.sessions
+    }
+    const hostsInput = pinnedHosts.map((host) => {
+      const rt = runtimeByHost[host.hostId] ?? disconnectedRuntime
+      return {
+        hostId: host.hostId,
+        hostName: host.name,
+        includeNonHarness: host.includeNonHarness,
+        phase: rt.phase,
+        treeMode: rt.treeMode,
+        projects: rt.projects,
+        ungrouped: rt.ungrouped,
+        workspaces: rt.workspaces,
+        workspaceByPath: rt.workspaceByPath,
+        archivedSessionIds: rt.archivedSessionIds,
+        pinnedSessionIds: rt.pinnedSessionIds,
+      }
+    })
+    const sessions = collectRemoteRecentSessions({
+      hosts: hostsInput,
+      wsSessions: wsMap,
+      activeRemoteHostId,
+      activeSessionId,
+      activeInlineSession: activeSession,
+      fullRemoteMode,
+      fallbackNewSessionTitle: t('dsRemote.newSession'),
+    })
+    return {
+      sessions,
+      ...(activeRemoteHostId !== undefined ? { activeRemoteHostId } : {}),
+      hasInlineActiveSession: activeSession !== null,
+    }
+  }, [
+    fullRemoteMode,
+    pinnedHosts,
+    runtimeByHost,
+    wsSessions,
+    activeRemoteHostId,
+    activeSessionId,
+    activeSession,
+    t,
+  ])
+
+  const lastPublishedRecentRef = useRef<DsRemoteRecentSnapshot | undefined>(undefined)
+  useEffect(() => {
+    if (typeof onRecentSessionsChange !== 'function') return
+    if (
+      lastPublishedRecentRef.current !== undefined &&
+      remoteRecentSnapshotsEqual(lastPublishedRecentRef.current, recentSnapshot)
+    ) {
+      return
+    }
+    lastPublishedRecentRef.current = recentSnapshot
+    onRecentSessionsChange(recentSnapshot)
+  }, [onRecentSessionsChange, recentSnapshot])
+
+  if (recentActionsRef !== undefined) {
+    recentActionsRef.current = {
+      openSession: (target) => {
+        void openTargetSession(target)
+      },
+      openSessionMenu: (target, anchor) => {
+        openRowMenu({
+          kind: 'session',
+          hostId: target.hostId,
+          backend: target.backend,
+          sessionId: target.sessionId,
+          title: target.title,
+          ...(target.pinned === true ? { pinned: true } : {}),
+          sessionTarget: target.sessionTarget,
+        })(anchor)
+      },
+    }
+  }
 
   if (fullRemoteMode) return null
 

@@ -79,3 +79,23 @@
 - **发布前验证**：`npm run typecheck`、`npm run build`、`npm test`（843 项：839 通过、4 跳过、0 失败）、`npm pack --dry-run`（96 个文件，423.1 kB 压缩 / 1.8 MB 解包）及 `git diff --check` 均退出码 **0**。
 - **提交、标签与推送**：已完成。发布提交 `997f9055ac0957af8cd8418560dc28d64269debb` 与标签 `v0.3.5` 均已推送至 `origin`，`git ls-remote --tags origin v0.3.5` 核验一致。
 - **npm 发布状态**：受阻于 npm 认证未就绪（`npm whoami` 返回 `E401 Unauthorized`，`npm publish` 返回 `E404 Not Found` / 无发布权限）。当前 npm 线上版本仍为 `0.3.4`，需由用户在终端完成 `npm login` 后执行 `npm publish`。
+
+## 8. 补充修复：会话进行中再连接远程 DSH（含 Tier 2 子代理实机复现）
+
+### 实机数据核实（`GET /dsh-worktree-groups/ds-remote/hosts`）
+
+- 核实 `Remote-iMac`（`treeMode: tier2`）实时快照：
+  - 选中父会话 `session-10bf5a28-2b5b-4219-9f03-baf2429968cd`（`为 security 适配 iosSimulatorArm64`）自身 `running: false`（主轮次已于 16:02 结束，与截图底栏 `用量 166K tok 16:02` 一致）；
+  - 其子代理 `e1b0c6c6-20f8-4707-976a-5e03c4f2547f`（`任务 ID：T-05 子代理名称：t05-d`，`origin: 'subagent'`）为 `running: true`。
+- **同时发现 3 个导致「会话进行中再连接远程 DSH」丢失运行态的根因**：
+  1. **未打开子代理默认 `running: false` 覆写远端运行态**（`src/ds-remote-model.ts`）：宿主 `ClientSessions.projectList()` 为 `subagentCatalog` 中尚未打开的子代理生成 `{ origin: 'subagent', running: false, retainedBy: {} }`（无 `runningAuthoritative` 字段），导致 `applyRemoteLiveSessions` 把 Tier 2 树里原本 `running: true` 的子代理行覆写为 `false`，同时抹掉侧栏蓝点、`1` 角标与目录高亮。
+  2. **`connectHost` 的 `publishTree` 未从已有树快照种子化 `cachedRunning`**（`src/ds-remote-bridge.ts`）：连接前已在运行的主会话/子代理没有进入路由器缓存，首次 `bindSession` 返回 `running: undefined`；且 `ensureRouterInstalled()` 位于 `publishTree` 之后，首次连接无法立刻推送运行态。
+  3. **`UiSession.reconcileStatus()` 竞态清除早期子代理状态**（`src/ds-remote-router.ts`）：早期种子 `api-session/status(child, true)` 在 `session/follow` 返回 `snapshot`（把 `subagentCatalog` 写入 `list.byId`）之前到达时，会被宿主 `UiSession.reconcileStatus()` 清理掉，导致顶栏子代理列表与侧栏都失去 `running: true`。
+
+### 修复与验证证据（Red → Green）
+
+- `src/ds-remote-model.ts`：新增 `isAuthoritativeLiveByIdRunning`，对未打开（`retainedBy` 为空）且非 `runningAuthoritative: true` 的 `subagent` 默认 `running: false` 条目不再视为权威空闲态。
+- `src/ds-remote-bridge.ts`：在 `connectOrRefreshHost` 中将 `ensureRouterInstalled()` 提前到 `publishTree` 之前，并在 `publishTree` 内直接用已拉取的 `sessionRows(st)`（零额外 RPC）调用 `router.seedHostSessionStates` 种子化主会话与子代理运行态。
+- `src/ds-remote-router.ts`：在 `wrappedOpen('session/follow')` 包装返回流，于产出首个 `snapshot` 帧并提取 `subagentCatalog` 之后补发该会话及其运行中后代子代理的 `api-session/status(id, true)`。
+- **Red**：新增 3 组定向测试（`test/ds-remote-model.test.mjs`、`test/ds-remote-router.test.mjs`、`test/ds-remote-bridge.test.mjs`），运行均按预期失败（3 fail）。
+- **Green 与全量回归**：`npm run typecheck && npm test && git diff --check` → exit 0；**846 tests，842 pass，0 fail，4 skipped**。

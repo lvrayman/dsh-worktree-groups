@@ -27,7 +27,7 @@ import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import { Component, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { jsx as jsxRaw, jsxs as jsxsRaw } from 'react/jsx-runtime'
-import { renderRemoteGlobeBadge } from './remote-badge.js'
+import { renderRemoteGlobeBadge, renderRemoteSessionIcon } from './remote-badge.js'
 
 import { createSeatT, createT, dsRemoteTranslate, zh, type Translate } from './locales.js'
 import { iconSize, resolveIcon, type IconName } from './icons.js'
@@ -81,7 +81,7 @@ import {
   remoteStatusMapsEqual,
 } from './remote-status.js'
 import type { RemoteRepoCapabilities, WorkspaceRemoteStatus, WorkspaceRemoteView } from './types.js'
-import { DsRemoteSections } from './ds-remote-section.js'
+import { DsRemoteSections, type DsRemoteRecentActions, type DsRemoteRecentSnapshot } from './ds-remote-section.js'
 import { sharedRemoteViewStore, type RemoteSessionTarget } from './ds-remote-model.js'
 
 /** primitives 无可用类型声明（esbuild external），按契约 §2.5 收窄。 */
@@ -1305,7 +1305,7 @@ function HoverContainerRow(props: {
 /** 会话行的事件处理器（每次父渲染重建；经 {@link SessionHandlersRef} 间接调用）。 */
 interface SessionRowHandlers {
   onOpen(): void
-  onMenu(target: { x: number; y: number; title: string; sessionId: string }): void
+  onMenu(target: { x: number; y: number; title: string; sessionId: string; trigger?: HTMLElement }): void
   /** D10：拖拽接线。`undefined` = 该行不可拖也不接受落点。 */
   drag?: DragHandlers
 }
@@ -1375,12 +1375,19 @@ function SessionRowViewInner(props: SessionRowProps): ReactNode {
         completed: row.completed,
       }),
     }),
+    row.remoteOrigin !== undefined ? renderRemoteSessionIcon() : null,
     jsx('span', {
       key: 'label',
       style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13, lineHeight: '18px' },
       children: row.label,
     }),
   ]
+
+  const rowTitle = row.remoteOrigin === undefined
+    ? row.label
+    : row.remoteOrigin.kind === 'ssh'
+      ? `${row.label} — ${row.remoteOrigin.hostLabel}${row.remoteOrigin.workspaceTitle ? ` / ${row.remoteOrigin.workspaceTitle}` : ''}`
+      : `${row.label} — ${row.remoteOrigin.hostName}${row.remoteOrigin.workspaceTitle ? ` / ${row.remoteOrigin.workspaceTitle}` : ''}`
 
   if (row.subagentCount > 0) {
     children.push(jsx('span', {
@@ -1405,7 +1412,7 @@ function SessionRowViewInner(props: SessionRowProps): ReactNode {
     'aria-current': row.isCurrent ? 'true' : undefined,
     ...(row.isCurrent ? { 'data-selected': 'true' } : {}),
     'data-session-id': row.sessionId,
-    title: row.label,
+    title: rowTitle,
     style: {
       ...rowStyle(row.isCurrent, hovered, indentOf(row.depth)),
       position: 'relative',
@@ -1427,6 +1434,7 @@ function SessionRowViewInner(props: SessionRowProps): ReactNode {
         y: Math.round(rect?.bottom ?? rawY),
         title: row.label,
         sessionId: row.sessionId,
+        trigger: event.currentTarget ?? undefined,
       })
     },
     onKeyDown: (event: Any) => {
@@ -1441,6 +1449,7 @@ function SessionRowViewInner(props: SessionRowProps): ReactNode {
         y: Math.round(rect?.bottom ?? 0),
         title: row.label,
         sessionId: row.sessionId,
+        trigger: event.currentTarget ?? undefined,
       })
     },
     draggable: drag !== undefined && drag.draggable,
@@ -1460,7 +1469,7 @@ function SessionRowViewInner(props: SessionRowProps): ReactNode {
  * memo 化的会话行（2026-11-14）：只在可见内容变化时重绘，比较器见 `src/row-memo.ts`。
  * 高频会话快照下，一次父渲染通常只有少数行真正变化。
  */
-const SessionRowView = memo(SessionRowViewInner, sessionRowPropsEqual)
+export const SessionRowView = memo(SessionRowViewInner, sessionRowPropsEqual)
 
 /**
  * 侧栏底部「最近」分区标题行（2026-10-21 WSR5/WSR6，参考 ChatGPT App）。
@@ -1886,6 +1895,10 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   const [drag, setDrag] = useState<DragState | null>(null)
   /** 会话行处理器的稳定容器（2026-11-14 行 memo 化；见 `SessionRowProps` 的 ⚠️）。 */
   const sessionHandlersRef = useRef<Map<string, SessionRowHandlers>>(new Map())
+  /** 已连接远程主机分区（`ds-harness-remote`）上报给「最近」分区的会话快照与操作桥。 */
+  const [remoteRecent, setRemoteRecent] = useState<DsRemoteRecentSnapshot>({ sessions: [], hasInlineActiveSession: false })
+  const remoteRecentActionsRef = useRef<DsRemoteRecentActions | null>(null)
+  const lastOpenedOriginRef = useRef<{ kind: 'local' | 'remote'; sessionId: string } | null>(null)
   /** 当前落点（行 key + 上下半）；`null` = 不画插入线。 */
   const [dropTarget, setDropTarget] = useState<DropTarget | null>(null)
 
@@ -2377,6 +2390,31 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
     return [...keys]
   }, [archivedMap, tree])
 
+  const activeSessionIsLocal = useMemo(() => {
+    const bare = (id: string | undefined): string => (typeof id === 'string' ? id.replace(/^session-/, '') : '')
+    const cur = bare(currentSessionId)
+    if (cur === '' || remoteRecent.hasInlineActiveSession) return false
+    if (lastOpenedOriginRef.current !== null && bare(lastOpenedOriginRef.current.sessionId) === cur) {
+      return lastOpenedOriginRef.current.kind === 'local'
+    }
+    for (const proj of projectsWithRemoteStatus) {
+      for (const s of proj.flatSessions) if (bare(s.sessionId) === cur) return true
+      for (const s of proj.history) if (bare(s.sessionId) === cur) return true
+      for (const wt of proj.worktrees) {
+        for (const s of wt.sessions) if (bare(s.sessionId) === cur) return true
+      }
+    }
+    for (const s of tree?.ungrouped ?? []) {
+      if (bare(s.sessionId) === cur) return true
+    }
+    return false
+  }, [currentSessionId, remoteRecent.hasInlineActiveSession, projectsWithRemoteStatus, tree])
+
+  const localCurrentSessionId =
+    remoteRecent.activeRemoteHostId !== undefined || remoteRecent.hasInlineActiveSession
+      ? undefined
+      : currentSessionId
+
   const treeInput = useMemo<SidebarModelInput>(() => ({
     projects: projectsWithRemoteStatus,
     ungrouped: tree?.ungrouped ?? [],
@@ -2391,8 +2429,9 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
     topZone,
     includeRecent: true,
     archivedProjectKeys,
-    ...(currentSessionId === undefined ? {} : { currentSessionId }),
-  }), [projectsWithRemoteStatus, tree, liveArchivedSessionIds, collapsedKeys, expandLevels, query, t, manualOrder, topZone, archivedProjectKeys, currentSessionId])
+    remoteRecentSessions: remoteRecent.sessions,
+    ...(localCurrentSessionId === undefined ? {} : { currentSessionId: localCurrentSessionId }),
+  }), [projectsWithRemoteStatus, tree, liveArchivedSessionIds, collapsedKeys, expandLevels, query, t, manualOrder, topZone, archivedProjectKeys, remoteRecent.sessions, localCurrentSessionId])
 
   const view = useMemo<TreeView>(
     () => buildTreeView(tree, treeInput),
@@ -2727,6 +2766,43 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   }
 
   // ── 行渲染 ──────────────────────────────────────────────────────────
+  const dsRemoteSharedProps = {
+    t: remoteT,
+    searchQuery: query,
+    activeSessionId: currentSessionId,
+    activeSessionIsLocal,
+    liveSessionsById: sessionsSnapshot?.byId as Readonly<Record<string, Record<string, unknown>>> | undefined,
+    sessionStatus: sessionStatus instanceof Map ? sessionStatus : undefined,
+    liveProjectionsBySession: (sessionsSnapshot as { projectionsBySession?: Readonly<Record<string, { readonly values?: Readonly<Record<string, unknown>> } | undefined>> } | undefined)?.projectionsBySession,
+    onRecentSessionsChange: setRemoteRecent,
+    recentActionsRef: remoteRecentActionsRef,
+    onOpenNativeRemoteSession: (target: RemoteSessionTarget) => {
+      lastOpenedOriginRef.current = { kind: 'remote', sessionId: target.sessionId }
+      sharedRemoteViewStore.setActive(null)
+      try { bridge?.closeRemotePanel?.() } catch { /* 忽略面板切换异常 */ }
+      setOptimisticSessionId(target.sessionId)
+      if (typeof bridge?.openNativeRemoteSession === 'function') {
+        bridge.openNativeRemoteSession(target.sessionId, {
+          hostId: target.hostId,
+          workspaceId: target.workspaceId,
+          workspaceTitle: target.workspaceTitle,
+          blank: target.blank === true,
+          title: target.sessionTitle,
+          updatedAt: target.updatedAt,
+          running: target.running,
+          cwd: target.workspacePath,
+        })
+      } else {
+        actions.openSession(target.sessionId)
+      }
+    },
+    onOpenRemoteSession: (target: RemoteSessionTarget) => {
+      lastOpenedOriginRef.current = { kind: 'remote', sessionId: target.sessionId }
+      sharedRemoteViewStore.setActive(target)
+      bridge?.openRemotePanel?.()
+    },
+  }
+
   const rowNodes: ReactNode[] = []
   // 2026-11-14 行 memo 化：本次渲染的会话行处理器表；渲染结束前整体替换到稳定容器里。
   const sessionHandlers = new Map<string, SessionRowHandlers>()
@@ -2761,29 +2837,77 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
         !isSessionDragLocked(row, topZone),
       )
       const rowDrag = row.parentKind === 'recent' ? undefined : sessionDrag
-      sessionHandlers.set(row.key, {
-        onOpen: () => {
-          sharedRemoteViewStore.setActive(null)
-          setOptimisticSessionId(row.sessionId)
-          actions.openSession(row.sessionId)
-        },
-        onMenu: (target: { x: number; y: number; title: string; sessionId: string }) => {
-          // 2026-11-24 AC1：优先交给 DSH 原生会话上下文菜单（置顶/重命名/派生/复制ID/归档及插件扩展）；
-          // 宿主缺少 `contextMenus` 服务时才降级到本插件自绘 `MenuLayer`。
-          closeRemoteMenu()
-          if (actions.openSessionContextMenu({
-            sessionId: target.sessionId,
-            displayTitle: target.title,
-            x: target.x,
-            y: target.y,
-          })) {
-            setMenuTarget(null)
-            return
+      const dsOrigin = row.remoteOrigin?.kind === 'ds-remote' ? row.remoteOrigin : undefined
+      sessionHandlers.set(row.key, dsOrigin !== undefined
+        ? {
+            onOpen: () => {
+              lastOpenedOriginRef.current = { kind: 'remote', sessionId: row.sessionId }
+              remoteRecentActionsRef.current?.openSession({
+                hostId: dsOrigin.hostId,
+                hostName: dsOrigin.hostName,
+                backend: dsOrigin.backend,
+                workspaceId: dsOrigin.workspaceId,
+                workspaceTitle: dsOrigin.workspaceTitle,
+                workspacePath: dsOrigin.workspacePath,
+                sessionId: row.sessionId,
+                sessionTitle: row.label,
+                blank: row.blank === true,
+                updatedAt: row.updatedAt,
+                running: row.running,
+              })
+            },
+            onMenu: (target: { x: number; y: number; title: string; sessionId: string; trigger?: HTMLElement }) => {
+              setMenuTarget(null)
+              actions.closeContextMenu()
+              remoteRecentActionsRef.current?.openSessionMenu(
+                {
+                  hostId: dsOrigin.hostId,
+                  backend: dsOrigin.backend,
+                  sessionId: row.sessionId,
+                  title: target.title,
+                  ...(dsOrigin.pinned === true ? { pinned: true } : {}),
+                  sessionTarget: {
+                    hostId: dsOrigin.hostId,
+                    hostName: dsOrigin.hostName,
+                    backend: dsOrigin.backend,
+                    workspaceId: dsOrigin.workspaceId,
+                    workspaceTitle: dsOrigin.workspaceTitle,
+                    workspacePath: dsOrigin.workspacePath,
+                    sessionId: row.sessionId,
+                    sessionTitle: target.title,
+                    blank: row.blank === true,
+                    updatedAt: row.updatedAt,
+                    running: row.running,
+                  },
+                },
+                { x: target.x, y: target.y, ...(target.trigger ? { trigger: target.trigger } : {}) },
+              )
+            },
           }
-          openMenu({ kind: 'session', x: target.x, y: target.y, title: target.title, sessionId: target.sessionId })
-        },
-        ...(rowDrag === undefined ? {} : { drag: rowDrag }),
-      })
+        : {
+            onOpen: () => {
+              lastOpenedOriginRef.current = { kind: 'local', sessionId: row.sessionId }
+              sharedRemoteViewStore.setActive(null)
+              setOptimisticSessionId(row.sessionId)
+              actions.openSession(row.sessionId)
+            },
+            onMenu: (target: { x: number; y: number; title: string; sessionId: string }) => {
+              // 2026-11-24 AC1：优先交给 DSH 原生会话上下文菜单（置顶/重命名/派生/复制ID/归档及插件扩展）；
+              // 宿主缺少 `contextMenus` 服务时才降级到本插件自绘 `MenuLayer`。
+              closeRemoteMenu()
+              if (actions.openSessionContextMenu({
+                sessionId: target.sessionId,
+                displayTitle: target.title,
+                x: target.x,
+                y: target.y,
+              })) {
+                setMenuTarget(null)
+                return
+              }
+              openMenu({ kind: 'session', x: target.x, y: target.y, title: target.title, sessionId: target.sessionId })
+            },
+            ...(rowDrag === undefined ? {} : { drag: rowDrag }),
+          })
       rowNodes.push(jsx(SessionRowView, {
         key: row.key,
         row,
@@ -2823,37 +2947,9 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
     if (row.kind === 'recent') {
       rowNodes.push(jsx(DsRemoteSections, {
         key: 'ds-remote-sections',
-        t: remoteT,
         onRemoteMenuOpen,
         closeMenuSignal: remoteMenuSignal,
-        searchQuery: query,
-        activeSessionId: currentSessionId,
-        liveSessionsById: sessionsSnapshot?.byId as Readonly<Record<string, Record<string, unknown>>> | undefined,
-        sessionStatus: sessionStatus instanceof Map ? sessionStatus : undefined,
-        liveProjectionsBySession: (sessionsSnapshot as { projectionsBySession?: Readonly<Record<string, { readonly values?: Readonly<Record<string, unknown>> } | undefined>> } | undefined)?.projectionsBySession,
-        onOpenNativeRemoteSession: (target: RemoteSessionTarget) => {
-          sharedRemoteViewStore.setActive(null)
-          try { bridge?.closeRemotePanel?.() } catch { /* 忽略面板切换异常 */ }
-          setOptimisticSessionId(target.sessionId)
-          if (typeof bridge?.openNativeRemoteSession === 'function') {
-            bridge.openNativeRemoteSession(target.sessionId, {
-              hostId: target.hostId,
-              workspaceId: target.workspaceId,
-              workspaceTitle: target.workspaceTitle,
-              blank: target.blank === true,
-              title: target.sessionTitle,
-              updatedAt: target.updatedAt,
-              running: target.running,
-              cwd: target.workspacePath,
-            })
-          } else {
-            actions.openSession(target.sessionId)
-          }
-        },
-        onOpenRemoteSession: (target: RemoteSessionTarget) => {
-          sharedRemoteViewStore.setActive(target)
-          bridge?.openRemotePanel?.()
-        },
+        ...dsRemoteSharedProps,
       }))
       rowNodes.push(jsx(RecentSectionHeaderView, {
         key: row.key,
@@ -3037,37 +3133,9 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   if (!view.rows.some((r) => r.kind === 'recent')) {
     rowNodes.push(jsx(DsRemoteSections, {
       key: 'ds-remote-sections',
-      t: remoteT,
       onRemoteMenuOpen,
       closeMenuSignal: remoteMenuSignal,
-      searchQuery: query,
-      activeSessionId: currentSessionId,
-      liveSessionsById: sessionsSnapshot?.byId as Readonly<Record<string, Record<string, unknown>>> | undefined,
-      sessionStatus: sessionStatus instanceof Map ? sessionStatus : undefined,
-      liveProjectionsBySession: (sessionsSnapshot as { projectionsBySession?: Readonly<Record<string, { readonly values?: Readonly<Record<string, unknown>> } | undefined>> } | undefined)?.projectionsBySession,
-      onOpenNativeRemoteSession: (target: RemoteSessionTarget) => {
-        sharedRemoteViewStore.setActive(null)
-        try { bridge?.closeRemotePanel?.() } catch { /* 忽略面板切换异常 */ }
-        setOptimisticSessionId(target.sessionId)
-        if (typeof bridge?.openNativeRemoteSession === 'function') {
-          bridge.openNativeRemoteSession(target.sessionId, {
-            hostId: target.hostId,
-            workspaceId: target.workspaceId,
-            workspaceTitle: target.workspaceTitle,
-            blank: target.blank === true,
-            title: target.sessionTitle,
-            updatedAt: target.updatedAt,
-            running: target.running,
-            cwd: target.workspacePath,
-          })
-        } else {
-          actions.openSession(target.sessionId)
-        }
-      },
-      onOpenRemoteSession: (target: RemoteSessionTarget) => {
-        sharedRemoteViewStore.setActive(target)
-        bridge?.openRemotePanel?.()
-      },
+      ...dsRemoteSharedProps,
     }))
   }
   sessionHandlersRef.current = sessionHandlers

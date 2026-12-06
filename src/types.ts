@@ -166,3 +166,24 @@ export interface ArchivedProjectRow {
   archivedAt: number
 }
 
+/** 已连接远程主机分区（`ds-harness-remote`）供「最近」分区汇总的顶层会话条目。 */
+export interface RecentRemoteSessionInput {
+  readonly hostId: string
+  readonly hostName: string
+  readonly backend: string
+  readonly workspaceId: string
+  readonly workspaceTitle: string
+  readonly workspacePath: string
+  readonly sessionId: string
+  readonly title: string
+  readonly updatedAt?: number
+  readonly lastActivityAt?: number
+  readonly running: boolean
+  readonly completed: boolean
+  readonly blank: boolean
+  readonly pendingInteraction?: string
+  readonly subagentCount: number
+  readonly isCurrent: boolean
+  readonly pinned?: boolean
+}
+

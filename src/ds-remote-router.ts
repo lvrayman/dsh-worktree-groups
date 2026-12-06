@@ -975,12 +975,47 @@ export function createSessionScopedTypertRouter(
                   const { sessionId: followSid } = extractRoutingIds(payload)
                   if (followSid !== undefined) {
                     const bare = bareSessionId(followSid)
+                    const replayFollowStatuses = (includeSelf: boolean): void => {
+                      if (options.isFullRemoteMode()) return
+                      const hostCache = cachedRunning.get(hostId)
+                      if (hostCache === undefined) return
+                      if (includeSelf && hostCache.get(bare)?.running === true) {
+                        deliverFrameToLocalClients({
+                          type: 'emit',
+                          event: 'api-session/status',
+                          args: [followSid, true],
+                        })
+                      }
+                      const childrenByParent = hostChildrenByParent.get(hostId)
+                      if (childrenByParent === undefined) return
+                      const queue = [bare]
+                      const visited = new Set<string>(queue)
+                      while (queue.length > 0) {
+                        const cur = queue.shift()!
+                        const kids = childrenByParent.get(cur)
+                        if (kids === undefined) continue
+                        for (const childBare of kids) {
+                          if (visited.has(childBare)) continue
+                          visited.add(childBare)
+                          queue.push(childBare)
+                          const childCached = hostCache.get(childBare)
+                          if (childCached?.running === true) {
+                            deliverFrameToLocalClients({
+                              type: 'emit',
+                              event: 'api-session/status',
+                              args: [childCached.rawId, true],
+                            })
+                          }
+                        }
+                      }
+                    }
                     const cached = cachedRunning.get(hostId)?.get(bare)
+                    let replayedSelfImmediately = false
                     if (cached?.running === true) {
+                      replayedSelfImmediately = true
                       queueMicrotask(() => {
                         if (options.isFullRemoteMode()) return
-                        const latest = cachedRunning.get(hostId)?.get(bare)
-                        if (latest?.running === true) {
+                        if (cachedRunning.get(hostId)?.get(bare)?.running === true) {
                           deliverFrameToLocalClients({
                             type: 'emit',
                             event: 'api-session/status',
@@ -989,6 +1024,29 @@ export function createSessionScopedTypertRouter(
                         }
                       })
                     }
+                    return (async function* () {
+                      let snapshotSeen = false
+                      for await (const frame of opened) {
+                        if (!snapshotSeen && isPlainObject(frame) && frame['type'] === 'snapshot') {
+                          snapshotSeen = true
+                          const proj = isPlainObject(frame['projections']) ? frame['projections'] : undefined
+                          const vals = isPlainObject(proj?.['values']) ? proj['values'] : undefined
+                          if (vals !== undefined) {
+                            for (const childId of extractSubagentCatalogIds(vals['subagentCatalog'])) {
+                              registerHostSubagent(hostId, childId, followSid)
+                            }
+                          }
+                          yield frame
+                          // 在浏览器消费 snapshot 并把 subagentCatalog 写入 list.byId 后再补发状态，
+                          // 防止早期种子状态被 UiSession.reconcileStatus 提前清除。
+                          setTimeout(() => {
+                            replayFollowStatuses(!replayedSelfImmediately)
+                          }, 0)
+                          continue
+                        }
+                        yield frame
+                      }
+                    })()
                   }
                 }
                 return opened

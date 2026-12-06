@@ -6751,3 +6751,186 @@ test('2026-12-01/P1 buildRows: 项目行透传 remote；本地项目与未分组
   assert.deepEqual(remoteRow.remote, remote, '远程项目行必须透传 remote')
 })
 
+test('2026-12-06/AC1-AC5 buildRows/buildRecentRows: 合并本地 + SSH 远程 + ds-harness-remote 远程会话、按时间混排、防 ID 碰撞、仅 Recent 带 remoteOrigin', () => {
+  const sshRemote = {
+    providerId: 'dsh-ssh-remote',
+    hostId: 'ssh:Mingjin.mac',
+    hostLabel: 'Mingjin.mac',
+    status: 'connected',
+  }
+  const rows = buildRows(
+    input({
+      includeRecent: true,
+      projects: [
+        {
+          key: 'ws:local-1',
+          isGit: false,
+          title: 'LocalApp',
+          worktrees: [],
+          history: [],
+          flatSessions: [
+            session('shared-id', { title: '本地同名会话', updatedAt: 200, lastActivityAt: 200 }),
+            session('local-old', { title: '本地较旧', updatedAt: 50, lastActivityAt: 50 }),
+          ],
+        },
+        {
+          key: 'ws:ssh-1',
+          isGit: false,
+          title: 'SshRepo',
+          worktrees: [],
+          history: [],
+          flatSessions: [
+            session('ssh-s1', { title: 'SSH 会话', updatedAt: 300, lastActivityAt: 300 }),
+          ],
+          remote: sshRemote,
+        },
+      ],
+      remoteRecentSessions: [
+        {
+          hostId: 'mbp',
+          hostName: 'MBP m3pro',
+          backend: 'harness',
+          workspaceId: 'ws-a',
+          workspaceTitle: 'RemoteRepo',
+          workspacePath: '/remote/repo',
+          sessionId: 'shared-id',
+          title: '远端同名会话（置顶但时间较旧）',
+          updatedAt: 100,
+          lastActivityAt: 100,
+          running: false,
+          completed: false,
+          blank: false,
+          subagentCount: 0,
+          isCurrent: true,
+          pinned: true,
+        },
+        {
+          hostId: 'linux',
+          hostName: 'Linux Box',
+          backend: 'harness',
+          workspaceId: 'ws-b',
+          workspaceTitle: 'SrvRepo',
+          workspacePath: '/srv/repo',
+          sessionId: 'r-newest',
+          title: '远端最新活动',
+          updatedAt: 150,
+          lastActivityAt: 400,
+          running: true,
+          completed: false,
+          blank: false,
+          subagentCount: 2,
+          isCurrent: false,
+        },
+        {
+          hostId: 'linux',
+          hostName: 'Linux Box',
+          backend: 'acp',
+          workspaceId: 'ws-acp',
+          workspaceTitle: 'AcpRepo',
+          workspacePath: '/srv/acp',
+          sessionId: 'r-notime',
+          title: '无时间戳远端会话',
+          running: false,
+          completed: false,
+          blank: false,
+          subagentCount: 0,
+          isCurrent: false,
+        },
+      ],
+    }),
+  )
+
+  // 工作区树中的 SSH 会话行不得带 remoteOrigin
+  const treeSshRow = rows.find((r) => r.kind === 'session' && r.parentKind !== 'recent' && r.sessionId === 'ssh-s1')
+  assert.ok(treeSshRow)
+  assert.equal('remoteOrigin' in treeSshRow, false, '工作区树内的会话行不得带 remoteOrigin')
+
+  const recentHeader = rows.find((r) => r.kind === 'recent')
+  assert.ok(recentHeader)
+  assert.equal(recentHeader.sessionCount, 6)
+
+  const recentSessions = rows.filter((r) => r.kind === 'session' && r.parentKind === 'recent')
+  // 默认显示 5 条 + 1 条 more 行（第 6 条无时间戳的 r-notime 被截断）
+  assert.equal(recentSessions.length, 5)
+  assert.deepEqual(
+    recentSessions.map((r) => r.label),
+    ['远端最新活动', 'SSH 会话', '本地同名会话', '远端同名会话（置顶但时间较旧）', '本地较旧'],
+  )
+
+  // 确认本地与远端同 sessionId 均保留且 key 隔离
+  const localShared = recentSessions.find((r) => r.label === '本地同名会话')
+  const remoteShared = recentSessions.find((r) => r.label === '远端同名会话（置顶但时间较旧）')
+  assert.ok(localShared && remoteShared)
+  assert.notEqual(localShared.key, remoteShared.key)
+  assert.equal('remoteOrigin' in localShared, false)
+  assert.deepEqual(remoteShared.remoteOrigin, {
+    kind: 'ds-remote',
+    hostId: 'mbp',
+    hostName: 'MBP m3pro',
+    backend: 'harness',
+    workspaceId: 'ws-a',
+    workspaceTitle: 'RemoteRepo',
+    workspacePath: '/remote/repo',
+    pinned: true,
+  })
+  assert.equal(remoteShared.isCurrent, true)
+
+  const sshRecent = recentSessions.find((r) => r.sessionId === 'ssh-s1')
+  assert.deepEqual(sshRecent?.remoteOrigin, {
+    kind: 'ssh',
+    hostLabel: 'Mingjin.mac',
+    workspaceTitle: 'SshRepo',
+  })
+
+  const moreRow = rows.find((r) => r.kind === 'more' && r.parentKind === 'recent')
+  assert.ok(moreRow)
+  assert.equal(moreRow.hiddenCount, 1)
+
+  // 展开更多后，无时间戳的远端会话排在最后
+  const expanded = buildRecentRows(
+    input({
+      expandLevels: { [`r:${RECENT_KEY}`]: 1 },
+      projects: [],
+      remoteRecentSessions: [
+        {
+          hostId: 'linux',
+          hostName: 'Linux Box',
+          backend: 'acp',
+          workspaceId: 'ws-acp',
+          workspaceTitle: 'AcpRepo',
+          workspacePath: '/srv/acp',
+          sessionId: 'r-notime',
+          title: '无时间戳远端会话',
+          running: false,
+          completed: false,
+          blank: false,
+          subagentCount: 0,
+          isCurrent: false,
+        },
+        {
+          hostId: 'mbp',
+          hostName: 'MBP m3pro',
+          backend: 'harness',
+          workspaceId: 'ws-a',
+          workspaceTitle: 'RemoteRepo',
+          workspacePath: '/remote/repo',
+          sessionId: 'r-timed',
+          title: '有时间戳远端会话',
+          updatedAt: 10,
+          running: false,
+          completed: false,
+          blank: false,
+          subagentCount: 0,
+          isCurrent: false,
+        },
+      ],
+    }),
+  )
+  // 本地无会话但有远端会话时，Recent 分区照常显示
+  assert.equal(expanded[0]?.kind, 'recent')
+  assert.deepEqual(
+    expanded.filter((r) => r.kind === 'session').map((r) => r.sessionId),
+    ['r-timed', 'r-notime'],
+  )
+})
+

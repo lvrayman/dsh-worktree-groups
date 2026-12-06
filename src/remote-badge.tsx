@@ -45,3 +45,35 @@ export function renderRemoteFolderIcon(folderIcon: ReactNode): ReactNode {
     children: [folderIcon, renderRemoteGlobeBadge()],
   })
 }
+
+/** 「最近」分区远程会话行内 12×12 线性地球图标（无白底遮罩、继承颜色线框，`aria-hidden="true"`）。 */
+export function renderRemoteSessionIcon(): ReactNode {
+  return jsx('span', {
+    'data-remote-session-icon': 'true',
+    'aria-hidden': 'true',
+    style: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      width: 12,
+      height: 12,
+      flex: 'none',
+      color: 'var(--dsw-alias-label-tertiary, var(--dsw-alias-label-dimmed))',
+      pointerEvents: 'none',
+    },
+    children: jsx('svg', {
+      width: 12,
+      height: 12,
+      viewBox: '0 0 12 12',
+      fill: 'none',
+      'aria-hidden': 'true',
+      children: jsxs('g', {
+        children: [
+          jsx('circle', { cx: 6, cy: 6, r: 4.5, fill: 'none', stroke: 'currentColor', strokeWidth: 0.9 }, 'outer'),
+          jsx('ellipse', { cx: 6, cy: 6, rx: 2.1, ry: 4.5, fill: 'none', stroke: 'currentColor', strokeWidth: 0.9 }, 'meridian'),
+          jsx('line', { x1: 1.6, y1: 6, x2: 10.4, y2: 6, stroke: 'currentColor', strokeWidth: 0.9 }, 'equator'),
+        ],
+      }),
+    }),
+  }, 'remote-session-icon')
+}

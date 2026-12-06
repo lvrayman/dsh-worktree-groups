@@ -1,4 +1,4 @@
-import type { WorkspaceRemoteView } from './types.js'
+import type { RecentRemoteSessionInput, WorkspaceRemoteView } from './types.js'
 
 /**
  * 侧栏树推导（客户端纯逻辑）。
@@ -167,6 +167,24 @@ export interface ProjectNodeLike {
   remote?: WorkspaceRemoteView
 }
 
+/** 「最近」分区中远程会话的来源标识（仅 `parentKind === 'recent'` 附带）。 */
+export type SessionRemoteOrigin =
+  | {
+      readonly kind: 'ssh'
+      readonly hostLabel: string
+      readonly workspaceTitle: string
+    }
+  | {
+      readonly kind: 'ds-remote'
+      readonly hostId: string
+      readonly hostName: string
+      readonly backend: string
+      readonly workspaceId: string
+      readonly workspaceTitle: string
+      readonly workspacePath: string
+      readonly pinned?: boolean
+    }
+
 /**
  * 冻结的渲染行类型（与 `docs/INTERFACES.md` §2.2 逐字对齐）。
  * 组件只负责把行画出来，不做任何推导。
@@ -285,6 +303,11 @@ export type RenderRow =
       /** 所属父节点 key（用于「移出 history」等动作定位；最近分区为 `r:${RECENT_KEY}`）。 */
       parentKey: string
       parentKind: 'worktree' | 'history' | 'project' | 'recent'
+      /**
+       * 仅在 `parentKind === 'recent'` 且为远程会话时存在：
+       * 标识 SSH 远程工作区或已连接 `ds-harness-remote` 远程主机分区的会话来源。
+       */
+      remoteOrigin?: SessionRemoteOrigin
     }
   | {
       kind: 'more'
@@ -1286,6 +1309,8 @@ export interface SidebarModelInput {
    * 及其下属会话 —— 即使宿主进程尚未重启，前端点击「归档工作空间」也能立即从侧栏消失。
    */
   archivedProjectKeys?: readonly string[]
+  /** 已连接远程主机分区（`ds-harness-remote`）汇总到「最近」分区的可见顶层会话。 */
+  remoteRecentSessions?: readonly RecentRemoteSessionInput[]
   /** 会话标题解析（宿主 title 投影缺失时兜底）。 */
   titleOf: (s: SessionRowLike) => string
   t: Translate
@@ -2083,13 +2108,13 @@ function toSessionRow(
  * 显示前 {@link visibleSessionLimit} 条（blank 不计名额，同 {@link truncateSessions}），
  * 层级 > 0 或仍有剩余时产出一条 more 行。旧式 `expandedAllKeys[key] === true` 视为无限层级。
  */
-function truncateByLevel(
-  heads: SessionRowLike[],
+function truncateByLevel<T extends { sessionId: string; blank?: boolean }>(
+  heads: T[],
   key: string,
   context: EmitContext,
   parentKind: 'worktree' | 'history' | 'project' | 'recent' = 'project',
   depth = 1,
-): { selected: SessionRowLike[]; hiddenCount: number; more?: RenderRow } {
+): { selected: T[]; hiddenCount: number; more?: RenderRow } {
   if (heads.length <= COLLAPSED_SESSION_LIMIT) return { selected: heads, hiddenCount: 0 }
   const legacyAll = context.expandedAllKeys?.[key] === true
   const level = expandLevelOf(context.expandLevels, key)
@@ -2806,41 +2831,105 @@ export function buildRecentRows(input: SidebarModelInput): RenderRow[] {
   return emitRecentSection(input, context)
 }
 
+type RecentCandidate =
+  | {
+      readonly kind: 'local'
+      readonly dedupeKey: string
+      readonly sessionId: string
+      readonly blank: boolean
+      readonly activityAt: number
+      readonly session: SessionRowLike
+      readonly sshOrigin?: Extract<SessionRemoteOrigin, { kind: 'ssh' }>
+    }
+  | {
+      readonly kind: 'ds-remote'
+      readonly dedupeKey: string
+      readonly sessionId: string
+      readonly blank: boolean
+      readonly activityAt: number
+      readonly remote: RecentRemoteSessionInput
+    }
+
+function remoteCandidateActivityAt(remote: RecentRemoteSessionInput): number {
+  const u = typeof remote.updatedAt === 'number' && Number.isFinite(remote.updatedAt) ? remote.updatedAt : -Infinity
+  const a = typeof remote.lastActivityAt === 'number' && Number.isFinite(remote.lastActivityAt) ? remote.lastActivityAt : -Infinity
+  return Math.max(u, a)
+}
+
+function compareRecentCandidate(a: RecentCandidate, b: RecentCandidate): number {
+  if (b.activityAt !== a.activityAt) return b.activityAt > a.activityAt ? 1 : -1
+  if (a.sessionId !== b.sessionId) return a.sessionId < b.sessionId ? -1 : 1
+  if (a.dedupeKey === b.dedupeKey) return 0
+  return a.dedupeKey < b.dedupeKey ? -1 : 1
+}
+
 function emitRecentSection(input: SidebarModelInput, context: EmitContext): RenderRow[] {
-  const specs: ContainerSpec[] = []
+  const specs: Array<{ spec: ContainerSpec; sshOrigin?: Extract<SessionRemoteOrigin, { kind: 'ssh' }> }> = []
   for (const project of activeProjectsOf(input)) {
+    const sshOrigin: Extract<SessionRemoteOrigin, { kind: 'ssh' }> | undefined =
+      project.remote !== undefined
+        ? { kind: 'ssh', hostLabel: project.remote.hostLabel, workspaceTitle: project.title }
+        : undefined
     const containers = containersOfProject(project, context)
-    for (const entry of containers.worktrees) specs.push(entry.spec)
-    if (containers.flat !== undefined) specs.push(containers.flat)
-    if (containers.history !== undefined) specs.push(containers.history)
+    for (const entry of containers.worktrees) specs.push({ spec: entry.spec, sshOrigin })
+    if (containers.flat !== undefined) specs.push({ spec: containers.flat, sshOrigin })
+    if (containers.history !== undefined) specs.push({ spec: containers.history, sshOrigin })
   }
   if (hasVisibleMembers(input.ungrouped, context)) {
-    specs.push(ungroupedContainer(input))
+    specs.push({ spec: ungroupedContainer(input) })
   }
 
-  const byKey = new Map<string, SessionRowLike>()
-  for (const spec of specs) {
+  const byKey = new Map<string, RecentCandidate>()
+  for (const { spec, sshOrigin } of specs) {
     for (const session of visibleMembers(spec, context)) {
-      const key = normalizeSessionId(session.sessionId)
-      if (key === '') continue
-      const prior = byKey.get(key)
-      if (prior === undefined || byRecentActivity(session, prior) < 0) {
-        byKey.set(key, session)
+      const normalized = normalizeSessionId(session.sessionId)
+      if (normalized === '') continue
+      const dedupeKey = `local:${normalized}`
+      const candidate: RecentCandidate = {
+        kind: 'local',
+        dedupeKey,
+        sessionId: session.sessionId,
+        blank: isBlank(session),
+        activityAt: recentActivityOf(session),
+        session,
+        ...(sshOrigin !== undefined ? { sshOrigin } : {}),
       }
+      const prior = byKey.get(dedupeKey)
+      if (prior === undefined || compareRecentCandidate(candidate, prior) < 0) {
+        byKey.set(dedupeKey, candidate)
+      }
+    }
+  }
+
+  for (const remote of input.remoteRecentSessions ?? []) {
+    const normalized = normalizeSessionId(remote.sessionId)
+    if (normalized === '') continue
+    const dedupeKey = `dsr:${remote.hostId}:${remote.backend}:${normalized}`
+    const candidate: RecentCandidate = {
+      kind: 'ds-remote',
+      dedupeKey,
+      sessionId: remote.sessionId,
+      blank: remote.blank === true,
+      activityAt: remoteCandidateActivityAt(remote),
+      remote,
+    }
+    const prior = byKey.get(dedupeKey)
+    if (prior === undefined || compareRecentCandidate(candidate, prior) < 0) {
+      byKey.set(dedupeKey, candidate)
     }
   }
 
   if (byKey.size === 0) return []
 
   // 2026-11-14 PX4：取消 100 条上限，改为与工作区容器一致的渐进式展开。
-  const ordered = [...byKey.values()].sort(byRecentActivity)
+  const ordered = [...byKey.values()].sort(compareRecentCandidate)
   const recentKey = `r:${RECENT_KEY}`
   const collapsed = isCollapsed(context.collapsedKeys, recentKey)
   const recentSpec: ContainerSpec = {
     key: recentKey,
     kind: 'recent',
     depth: 1,
-    sessions: ordered,
+    sessions: [],
   }
 
   const rows: RenderRow[] = [
@@ -2856,16 +2945,50 @@ function emitRecentSection(input: SidebarModelInput, context: EmitContext): Rend
 
   if (!collapsed) {
     const truncation = truncateByLevel(ordered, recentKey, context, 'recent', recentSpec.depth)
-    for (const session of truncation.selected) {
-      rows.push(
-        toSessionRow(
-          session,
+    for (const item of truncation.selected) {
+      if (item.kind === 'local') {
+        const baseRow = toSessionRow(
+          item.session,
           recentSpec.depth,
-          subagentCountOf(context.subagentRunningCounts, session.sessionId),
+          subagentCountOf(context.subagentRunningCounts, item.session.sessionId),
           recentSpec,
           context,
-        ),
-      )
+        )
+        rows.push(
+          item.sshOrigin !== undefined && baseRow.kind === 'session'
+            ? { ...baseRow, remoteOrigin: item.sshOrigin }
+            : baseRow,
+        )
+      } else {
+        const r = item.remote
+        const remoteOrigin: Extract<SessionRemoteOrigin, { kind: 'ds-remote' }> = {
+          kind: 'ds-remote',
+          hostId: r.hostId,
+          hostName: r.hostName,
+          backend: r.backend,
+          workspaceId: r.workspaceId,
+          workspaceTitle: r.workspaceTitle,
+          workspacePath: r.workspacePath,
+          ...(r.pinned === true ? { pinned: true } : {}),
+        }
+        rows.push({
+          kind: 'session',
+          key: `rs:dsr:${r.hostId}:${r.backend}:${r.sessionId}`,
+          sessionId: r.sessionId,
+          label: r.title,
+          depth: recentSpec.depth,
+          updatedAt: typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? r.updatedAt : 0,
+          running: r.running,
+          completed: r.completed,
+          blank: r.blank,
+          ...(r.pendingInteraction !== undefined ? { pendingInteraction: r.pendingInteraction } : {}),
+          subagentCount: r.subagentCount,
+          isCurrent: r.isCurrent,
+          parentKey: recentKey,
+          parentKind: 'recent',
+          remoteOrigin,
+        })
+      }
     }
     if (truncation.more !== undefined) rows.push(truncation.more)
   }

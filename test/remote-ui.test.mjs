@@ -46,9 +46,12 @@ async function loadSidebarModule() {
   const code = result.outputFiles[0].text
   const stubIcon = (name) => (props) => React.createElement('svg', { 'data-icon': name, width: props?.size ?? 14 })
   const primitivesStub = new Proxy(
-    {},
     {
-      get(_target, prop) {
+      StateDot: (props) => React.createElement('span', { 'data-state-dot': props?.state ?? 'idle' }),
+    },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop]
         if (typeof prop === 'string' && prop.startsWith('Icon')) return stubIcon(prop)
         return (props) => React.createElement('div', null, props?.children ?? null)
       },
@@ -471,4 +474,155 @@ test('2026-12-04/BUG1 client › parseTreeResponse 保留 remoteCapabilities 并
     /const\s+(\w+)\s*=\s*parseTreeResponse\(body\)[\s\S]{0,120}setTree\(\1\)|setTree\(\s*parseTreeResponse\(/,
     'sidebar.tsx reload() 中 setTree 必须经由 parseTreeResponse 写入 state',
   )
+})
+
+async function loadRemoteBadgeModule() {
+  const result = await build({
+    entryPoints: [path.join(ROOT, 'src/remote-badge.tsx')],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    target: 'es2023',
+    external: ['react', 'react/jsx-runtime'],
+  })
+  const mod = { exports: {} }
+  const req = (id) => (id === 'react' ? React : jsxRuntime)
+  new Function('require', 'module', 'exports', result.outputFiles[0].text)(req, mod, mod.exports)
+  return mod.exports
+}
+
+test('2026-12-06/AC4 renderRemoteSessionIcon: 12×12 无白底线性地球图标，复用同源矢量与 currentColor 描边', async () => {
+  const { renderRemoteSessionIcon } = await loadRemoteBadgeModule()
+  const html = renderToStaticMarkup(renderRemoteSessionIcon())
+  assert.match(html, /data-remote-session-icon="true"/, '必须带 data-remote-session-icon 标记')
+  assert.match(html, /aria-hidden="true"/, '装饰性图标必须 aria-hidden="true"')
+  assert.match(html, /<svg[^>]*width="12"[^>]*height="12"[^>]*viewBox="0 0 12 12"/, '必须为 12×12 viewBox')
+  assert.doesNotMatch(html, /fill="#fff"/i, '行内地球图标不得带实心白底遮罩')
+  assert.match(html, /<circle[^>]*r="4.5"[^>]*fill="none"[^>]*stroke="currentColor"/, '外圆应无填充且 currentColor 描边')
+  assert.match(html, /<ellipse[^>]*rx="2.1"[^>]*ry="4.5"[^>]*stroke="currentColor"/, '经线应 currentColor 描边')
+  assert.match(html, /<line[^>]*x1="1.6"[^>]*y1="6"[^>]*x2="10.4"[^>]*y2="6"[^>]*stroke="currentColor"/, '纬线应 currentColor 描边')
+})
+
+test('2026-12-06/AC4-AC5 SessionRowView: 仅最近分区远程会话在状态点与标题间显示行内地球图标与来源 tooltip', async () => {
+  const { SessionRowView } = await loadSidebarModule()
+  assert.ok(SessionRowView, 'sidebar.tsx 应导出 SessionRowView 供测试')
+
+  const handlers = { current: new Map() }
+  const makeSessionRow = (overrides = {}) => ({
+    kind: 'session',
+    key: 'rs:s1',
+    sessionId: 's1',
+    label: '对话标题',
+    depth: 1,
+    updatedAt: 100,
+    running: false,
+    completed: false,
+    blank: false,
+    subagentCount: 0,
+    isCurrent: false,
+    parentKey: 'r:__recent__',
+    parentKind: 'recent',
+    ...overrides,
+  })
+
+  const dsRemoteHtml = renderToStaticMarkup(
+    React.createElement(SessionRowView, {
+      row: makeSessionRow({
+        key: 'rs:dsr:mbp:harness:s1',
+        label: '远端对话',
+        remoteOrigin: {
+          kind: 'ds-remote',
+          hostId: 'mbp',
+          hostName: 'MBP m3pro',
+          backend: 'harness',
+          workspaceId: 'ws-1',
+          workspaceTitle: 'AnyWork',
+          workspacePath: '/remote/AnyWork',
+        },
+      }),
+      t,
+      rowKey: 'rs:dsr:mbp:harness:s1',
+      handlers,
+    }),
+  )
+  assert.match(dsRemoteHtml, /data-remote-session-icon="true"/, 'ds-remote 最近会话必须带行内地球图标')
+  assert.match(dsRemoteHtml, /title="远端对话 — MBP m3pro \/ AnyWork"/, 'ds-remote 最近会话 tooltip 必须包含主机名与工作区名')
+  const dotIdx = dsRemoteHtml.indexOf('data-state-dot=')
+  const iconIdx = dsRemoteHtml.indexOf('data-remote-session-icon="true"')
+  const labelIdx = dsRemoteHtml.indexOf('远端对话</span>')
+  assert.ok(dotIdx > 0 && iconIdx > dotIdx && labelIdx > iconIdx, '地球图标必须位于状态点之后、标题之前')
+
+  // 无 workspaceTitle（例如远程 ungrouped）时不拼接多余斜杠
+  const dsRemoteUgHtml = renderToStaticMarkup(
+    React.createElement(SessionRowView, {
+      row: makeSessionRow({
+        key: 'rs:dsr:mbp:harness:s2',
+        label: '未分组远端',
+        remoteOrigin: {
+          kind: 'ds-remote',
+          hostId: 'mbp',
+          hostName: 'MBP m3pro',
+          backend: 'harness',
+          workspaceId: '',
+          workspaceTitle: '',
+          workspacePath: '',
+        },
+      }),
+      t,
+      rowKey: 'rs:dsr:mbp:harness:s2',
+      handlers,
+    }),
+  )
+  assert.match(dsRemoteUgHtml, /title="未分组远端 — MBP m3pro"/, '无工作区名时 tooltip 仅显示主机名')
+
+  // SSH 远程工作区会话在最近分区同样带地球图标与来源 tooltip
+  const sshRecentHtml = renderToStaticMarkup(
+    React.createElement(SessionRowView, {
+      row: makeSessionRow({
+        label: 'SSH 对话',
+        remoteOrigin: {
+          kind: 'ssh',
+          hostLabel: 'Mingjin.mac',
+          workspaceTitle: 'ESIotKit',
+        },
+      }),
+      t,
+      rowKey: 'rs:s1',
+      handlers,
+    }),
+  )
+  assert.match(sshRecentHtml, /data-remote-session-icon="true"/, 'SSH 最近会话必须带行内地球图标')
+  assert.match(sshRecentHtml, /title="SSH 对话 — Mingjin\.mac \/ ESIotKit"/, 'SSH 最近会话 tooltip 必须包含主机名与工作区名')
+
+  // 本地最近会话无地球图标，tooltip 保持原标题
+  const localRecentHtml = renderToStaticMarkup(
+    React.createElement(SessionRowView, {
+      row: makeSessionRow({ label: '本地对话' }),
+      t,
+      rowKey: 'rs:s1',
+      handlers,
+    }),
+  )
+  assert.doesNotMatch(localRecentHtml, /data-remote-session-icon="true"/, '本地最近会话不得显示地球图标')
+  assert.match(localRecentHtml, /title="本地对话"/, '本地最近会话 tooltip 保持原标题')
+
+  // 工作区树内会话行（非 recent）无地球图标
+  const treeSessionHtml = renderToStaticMarkup(
+    React.createElement(SessionRowView, {
+      row: makeSessionRow({ key: 's:s1', label: '树内会话', parentKey: 'w:/repo', parentKind: 'worktree' }),
+      t,
+      rowKey: 's:s1',
+      handlers,
+    }),
+  )
+  assert.doesNotMatch(treeSessionHtml, /data-remote-session-icon="true"/, '工作区树内会话不得显示地球图标')
+})
+
+test('2026-12-06/wiring sidebar.tsx 将远程最近快照接入 treeInput 并委托 ds-remote 最近行的点击与右键菜单', () => {
+  const source = readFileSync(SIDEBAR_PATH, 'utf8')
+  assert.match(source, /remoteRecentSessions:\s*remoteRecent\.sessions/, 'treeInput 必须接入 remoteRecent.sessions')
+  assert.match(source, /onRecentSessionsChange:\s*setRemoteRecent/, 'DsRemoteSections 必须通过 onRecentSessionsChange 上报快照')
+  assert.match(source, /recentActionsRef:\s*remoteRecentActionsRef/, 'DsRemoteSections 必须绑定 remoteRecentActionsRef')
+  assert.match(source, /remoteRecentActionsRef\.current\?\.openSession\(/, 'ds-remote 最近行点击必须委托给 remoteRecentActionsRef.openSession')
+  assert.match(source, /remoteRecentActionsRef\.current\?\.openSessionMenu\(/, 'ds-remote 最近行右键必须委托给 remoteRecentActionsRef.openSessionMenu')
 })

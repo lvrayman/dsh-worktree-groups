@@ -37,7 +37,7 @@ A fallback container at the end of the Workspace tree that holds visible top-lev
 _Avoid_: Stray sessions, Loose sessions
 
 **Recent Section (最近)**:
-A dedicated section at the bottom of the left sidebar (separated from the Workspace tree by visual spacing) that lists all visible top-level conversations (5 by default, progressively expandable like other session containers) across all Workspaces, History Buckets, and Ungrouped, ordered strictly by last update time descending (`lastActivityAt`: any host `session/event` activity — user/assistant messages, tool runs, subagent/task activity — falling back to `updatedAt` when no activity has been observed in this host process).
+A dedicated section at the bottom of the left sidebar (separated from the Workspace tree by visual spacing) that lists all visible top-level conversations (5 by default, progressively expandable like other session containers) across all local/SSH Workspaces, History Buckets, Ungrouped, and connected Remote Host Sections, ordered strictly by last update time descending (`lastActivityAt`: any host `session/event` activity — user/assistant messages, tool runs, subagent/task activity — falling back to `updatedAt`), ignoring pins and manual ordering.
 _Avoid_: History, Activity log, Last prompt
 
 **Progressive Expand (渐进式展开)**:
@@ -51,6 +51,10 @@ _Avoid_: Remote space, Remote workspace (when referring to the machine)
 **Remote Host Section (远程主机分区)**:
 A manually pinned, collapsible section in the left sidebar (`Remote-<HostName>`) that connects to and displays a single Remote Host's Workspaces and conversations without switching the local DSH instance.
 _Avoid_: Remote panel, Remote group
+
+**Remote Session (远程会话)**:
+A top-level conversation whose Workspace resides on a remote machine—either inside a Remote Host Section (`ds-harness-remote`) or inside an SSH-backed remote Workspace (`dsh-ssh-remote`).
+_Avoid_: Remote chat, Network session
 
 **Remote Session View (远端会话视图)**:
 An inline main-area conversation view for reading and interacting with a Remote Host's conversation while keeping the rest of DSH in local mode, with an escape hatch to switch into full `ds-harness-remote` mode when needed.

@@ -39,7 +39,20 @@ export function shallowEqualRecord(a: object, b: object): boolean {
   if (keys.length !== Object.keys(right).length) return false
   for (const key of keys) {
     if (!Object.prototype.hasOwnProperty.call(right, key)) return false
-    if (!Object.is(left[key], right[key])) return false
+    const lv = left[key]
+    const rv = right[key]
+    if (Object.is(lv, rv)) continue
+    if (
+      key === 'remoteOrigin' &&
+      lv !== null &&
+      rv !== null &&
+      typeof lv === 'object' &&
+      typeof rv === 'object'
+    ) {
+      if (!shallowEqualRecord(lv, rv)) return false
+      continue
+    }
+    return false
   }
   return true
 }

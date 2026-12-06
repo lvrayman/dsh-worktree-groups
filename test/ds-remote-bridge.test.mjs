@@ -927,3 +927,56 @@ test('ds-remote-bridge: bindSession 不阻塞等待远端 session/state，且同
 
   await manager.disconnectHost('host-fast')
 })
+
+test('ds-remote-bridge: connectHost 后立即从树快照种子化运行态，进行中会话首次 bindSession 即可同步返回 running:true', async () => {
+  const localGateway = {
+    remoteEventClients: new Map(),
+    dispatchRpc: async () => ({ ok: true, value: 'local' }),
+    openWireStream: async () => (async function* () {})(),
+  }
+  const liveGateway = {
+    dispatch: async () => ({ ok: true, value: {} }),
+    open: async () => (async function* () {})(),
+  }
+  const remoteClient = {
+    status: () => ({ mode: 'local' }),
+    devices: async () => [{ deviceId: 'host-imac', name: 'iMac', online: true }],
+    connection: {
+      connect: async () => ({
+        features: { remoteGateway: true, pluginRoute: false },
+        client: { rpc: async () => ({ status: 404 }), onClose: () => () => undefined },
+      }),
+    },
+    remoteTypertGateway: () => liveGateway,
+  }
+  const manager = createDsRemoteHostManager(
+    { get: (name) => (name === 'dshRemoteClient' ? remoteClient : name === 'typertGateway' ? localGateway : undefined) },
+    {
+      buildGatewayTree: async () => ({
+        projects: [{
+          key: '/repo/.git', title: 'ESIotKit', isGit: true, mainPath: '/repo', history: [], flatSessions: [],
+          worktrees: [{
+            path: '/repo/wt', branch: 'feature/one-anker', isMain: false, exists: true, workspaceId: 'ws-1', title: 'ESIotKit',
+            sessions: [
+              { sessionId: 'sess-root-run', title: '正在生成的主会话', running: true, blank: false, updatedAt: 200, lastActivityAt: 200 },
+              { sessionId: 'sess-parent', title: '父会话', running: false, blank: false, updatedAt: 100, lastActivityAt: 200 },
+              { sessionId: 'child-run', title: 'T-05', running: true, blank: false, updatedAt: 200, lastActivityAt: 200, origin: 'subagent', parentSessionId: 'sess-parent' },
+            ],
+          }],
+        }],
+        ungrouped: [],
+        workspaceByPath: { '/repo/wt': 'ws-1' },
+        archivedSessionIds: [],
+      }),
+    },
+  )
+
+  assert.equal((await manager.connectHost('host-imac')).ok, true)
+  // 无需等待任何额外 RPC，首次 bindSession 就应直接返回 running:true
+  const boundRoot = await manager.bindSession({ hostId: 'host-imac', sessionId: 'sess-root-run' })
+  assert.equal(boundRoot.ok, true)
+  assert.equal(boundRoot.running, true)
+  assert.equal(manager.router.getCachedSessionRunning('host-imac', 'child-run'), true)
+
+  await manager.disconnectHost('host-imac')
+})

@@ -1398,3 +1398,210 @@ test('ds-remote-model: applyRemoteLiveSessions 在大量远端与无关本地会
   assert.equal(res.projects, projects, '无相关变更时必须保留原引用')
   assert.ok(elapsed < 50, `applyRemoteLiveSessions 耗时应远低于 50ms，实测 ${elapsed.toFixed(2)}ms`)
 })
+
+test('ds-remote-model: Tier2 中未打开子代理的默认 liveById(running:false) 不得覆盖树中运行中的子代理', () => {
+  const projects = [{
+    key: '/repo/.git',
+    isGit: true,
+    title: 'ESIotKit',
+    mainPath: '/repo',
+    worktrees: [{
+      path: '/repo/wt',
+      branch: 'feature/one-anker',
+      isMain: false,
+      exists: true,
+      title: 'ESIotKit',
+      sessions: [
+        { sessionId: 'child-t05', title: 'T-05', updatedAt: 200, lastActivityAt: 200, running: true, blank: false, origin: 'subagent', parentSessionId: 'session-parent-1' },
+        { sessionId: 'session-parent-1', title: '为 security 适配 iosSimulatorArm64', updatedAt: 100, lastActivityAt: 200, running: false, blank: false },
+      ],
+    }],
+    history: [],
+    flatSessions: [],
+  }]
+
+  // 宿主 ClientSessions.projectList() 为 subagentCatalog 中未打开的子代理生成的默认条目：running: false 且无 runningAuthoritative
+  const liveById = {
+    'session-parent-1': { id: 'session-parent-1', hostId: 'imac', running: false, runningAuthoritative: true, blank: false, updatedAt: 100 },
+    'child-t05': { id: 'child-t05', origin: 'subagent', parentId: 'session-parent-1', running: false, blank: false, retainedBy: {} },
+  }
+  const liveStatus = new Map([['session-parent-1', { running: false }]])
+  const liveProjections = {
+    'session-parent-1': { values: { subagentCatalog: [{ id: 'child-t05', mode: 'continuable' }] } },
+  }
+
+  const patched = applyRemoteLiveSessions(projects, [], liveById, liveStatus, liveProjections)
+  const childAfter = patched.projects[0].worktrees[0].sessions.find((s) => s.sessionId === 'child-t05')
+  assert.equal(childAfter?.running, true, '未打开子代理的默认 running:false 不得覆写远端运行态')
+
+  const filtered = filterRemoteProjects(patched.projects, '')
+  const parentVisible = filtered[0].worktrees[0].sessions.find((s) => s.sessionId === 'session-parent-1')
+  assert.equal(parentVisible?.runningSubagents, 1)
+  assert.equal(remoteSessionRunning(parentVisible), true)
+})
+
+test('2026-12-06/AC1-AC3 collectRemoteRecentSessions: 连接态收录、断开/完整Remote排除、过滤归档/子代理/非当前空白、按 includeNonHarness 门控已加载非 Harness', async () => {
+  const { collectRemoteRecentSessions, remoteRecentSnapshotsEqual } = await import('../lib/ds-remote-model.js')
+
+  const hosts = [
+    {
+      hostId: 'mbp',
+      hostName: 'MBP m3pro',
+      includeNonHarness: false,
+      phase: 'connected',
+      treeMode: 'tier1',
+      workspaces: [
+        { backend: 'harness', workspaceId: 'ws-main', title: 'RepoA', path: '/remote/repo-a' },
+        { backend: 'acp', workspaceId: 'acp-1', title: 'ACP App', path: '/remote/acp' },
+      ],
+      workspaceByPath: { '/remote/repo-a': 'ws-main' },
+      archivedSessionIds: ['session-arch-1'],
+      pinnedSessionIds: ['s-pin'],
+      projects: [
+        {
+          key: 'git:/remote/repo-a',
+          isGit: true,
+          title: 'RepoA',
+          mainPath: '/remote/repo-a',
+          worktrees: [
+            {
+              path: '/remote/repo-a',
+              branch: 'main',
+              isMain: true,
+              exists: true,
+              workspaceId: 'ws-main',
+              title: 'main',
+              sessions: [
+                { sessionId: 's-pin', title: '置顶会话', updatedAt: 100, lastActivityAt: 120, running: false, blank: false },
+                { sessionId: 's-parent', title: '父会话', updatedAt: 200, lastActivityAt: 350, running: false, blank: false },
+                { sessionId: 's-sub', title: '子代理', updatedAt: 350, lastActivityAt: 350, running: true, blank: false, origin: 'subagent', parentSessionId: 's-parent' },
+                { sessionId: 'arch-1', title: '已归档会话', updatedAt: 999, lastActivityAt: 999, running: false, blank: false },
+                { sessionId: 's-blank-hidden', title: '', updatedAt: 500, lastActivityAt: 500, running: false, blank: true },
+                { sessionId: 's-blank-active', title: '', updatedAt: 400, lastActivityAt: 400, running: false, blank: true },
+              ],
+            },
+          ],
+          history: [
+            { sessionId: 's-hist', title: '历史分支会话', updatedAt: 150, lastActivityAt: 150, running: false, blank: false },
+          ],
+          flatSessions: [],
+        },
+      ],
+      ungrouped: [
+        { sessionId: 's-ug', title: '未分组远程会话', updatedAt: 180, lastActivityAt: 180, running: false, blank: false },
+      ],
+    },
+    {
+      hostId: 'linux',
+      hostName: 'Linux Box',
+      includeNonHarness: true,
+      phase: 'connected',
+      treeMode: 'flat',
+      workspaces: [
+        { backend: 'harness', workspaceId: 'h-1', title: 'FlatHarness', path: '/srv/h' },
+        { backend: 'acp', workspaceId: 'a-1', title: 'FlatACP', path: '/srv/a' },
+        { backend: 'codex', workspaceId: 'c-unloaded', title: 'UnloadedCodex', path: '/srv/c' },
+      ],
+    },
+    {
+      hostId: 'offline-host',
+      hostName: 'Offline',
+      includeNonHarness: true,
+      phase: 'disconnected',
+      treeMode: 'tier1',
+      workspaces: [],
+      projects: [
+        {
+          key: 'ws:off',
+          isGit: false,
+          title: 'OffProj',
+          mainPath: '/off',
+          worktrees: [],
+          history: [],
+          flatSessions: [{ sessionId: 's-off', title: '离线会话', updatedAt: 9999, lastActivityAt: 9999, running: false, blank: false }],
+        },
+      ],
+      ungrouped: [],
+    },
+  ]
+
+  const wsSessions = {
+    'mbp|acp:acp-1': [{ sessionId: 'acp-hidden', title: '不应显示', updatedAt: 800 }],
+    'linux|harness:h-1': [{ sessionId: 's-flat-h', title: 'Flat Harness', updatedAt: 260, running: true }],
+    'linux|acp:a-1': [{ sessionId: 's-flat-a', title: 'Flat ACP', updatedAt: 270 }],
+  }
+
+  const collected = collectRemoteRecentSessions({
+    hosts,
+    wsSessions,
+    activeRemoteHostId: 'mbp',
+    activeSessionId: 's-blank-active',
+    activeInlineSession: {
+      hostId: 'linux',
+      hostName: 'Linux Box',
+      backend: 'acp',
+      workspaceId: 'a-1',
+      workspaceTitle: 'FlatACP',
+      workspacePath: '/srv/a',
+      sessionId: 's-flat-a',
+      sessionTitle: 'Flat ACP',
+    },
+    fullRemoteMode: false,
+    fallbackNewSessionTitle: '新会话',
+  })
+
+  const ids = collected.map((item) => `${item.hostId}:${item.backend}:${item.sessionId}`).sort()
+  assert.deepEqual(ids, [
+    'linux:acp:s-flat-a',
+    'linux:harness:s-flat-h',
+    'mbp:harness:s-blank-active',
+    'mbp:harness:s-hist',
+    'mbp:harness:s-parent',
+    'mbp:harness:s-pin',
+    'mbp:harness:s-ug',
+  ])
+
+  const parent = collected.find((x) => x.sessionId === 's-parent')
+  assert.equal(parent?.running, true, '有运行中子代理的远程父会话在 Recent 中应呈运行态')
+  assert.equal(parent?.subagentCount, 1)
+  assert.equal(parent?.lastActivityAt, 350)
+  assert.equal(parent?.hostName, 'MBP m3pro')
+  assert.equal(parent?.workspaceTitle, 'RepoA')
+
+  const pinned = collected.find((x) => x.sessionId === 's-pin')
+  assert.equal(pinned?.pinned, true)
+
+  const blankActive = collected.find((x) => x.sessionId === 's-blank-active')
+  assert.equal(blankActive?.isCurrent, true)
+  assert.equal(blankActive?.title, '新会话')
+
+  const inlineActive = collected.find((x) => x.sessionId === 's-flat-a')
+  assert.equal(inlineActive?.isCurrent, true)
+
+  // fullRemoteMode 时不再重复输出远程会话
+  const inFullRemote = collectRemoteRecentSessions({
+    hosts,
+    wsSessions,
+    activeRemoteHostId: 'mbp',
+    activeSessionId: 's-blank-active',
+    fullRemoteMode: true,
+    fallbackNewSessionTitle: '新会话',
+  })
+  assert.deepEqual(inFullRemote, [])
+
+  // remoteRecentSnapshotsEqual 对等值快照返回 true、任一字段变化返回 false
+  assert.equal(
+    remoteRecentSnapshotsEqual(
+      { sessions: collected, activeRemoteHostId: 'mbp', hasInlineActiveSession: true },
+      { sessions: collected.map((x) => ({ ...x })), activeRemoteHostId: 'mbp', hasInlineActiveSession: true },
+    ),
+    true,
+  )
+  assert.equal(
+    remoteRecentSnapshotsEqual(
+      { sessions: collected, activeRemoteHostId: 'mbp', hasInlineActiveSession: true },
+      { sessions: collected.map((x, idx) => (idx === 0 ? { ...x, running: !x.running } : { ...x })), activeRemoteHostId: 'mbp', hasInlineActiveSession: true },
+    ),
+    false,
+  )
+})
