@@ -53,4 +53,11 @@
 ## 5. 结果与后续
 
 - 所有自动化单元测试、类型检查、客户端构建与格式检查均通过，未触碰工作区内无关未提交改动。
-- **未执行项**：未在真实 DSH 桌面端进行连接真实远端主机的实机目视截图验收；由于客户端 bundle（`dist/`）已通过 `npm run build` 重新构建，刷新 DSH 页面（若在运行）即可验证实际显示效果。
+- **未执行项**：未在真实 DSH 桌面端进行连接真实远端主机的实机目视截图验收；由于客户端 bundle（`lib/client.js`）已通过 `npm run build` 重新构建，刷新 DSH 页面（若在运行）即可验证实际显示效果。
+
+## 6. v0.3.6 发布记录
+
+- **版本**：`package.json` 与 `package-lock.json`（根字段及 `packages[""]`）版本统一更新至 `0.3.6`。
+- **发布前验证**：`npm run typecheck`、`npm test`（含 `npm run build`，**853 项：849 通过、4 跳过、0 失败**）、`git diff --check` 及 `npm pack --dry-run`（96 个文件，434.5 kB 压缩 / 1.9 MB 解包）均退出码 **0**。
+- **提交、标签与推送**：已完成。发布提交 `dd6758c7a8d76bfeb4bfa31f290fcee9db72aa06`（包含「远程会话纳入最近分区并展示网络图标」与「会话进行中再连接远程 DSH 补充修复」）及标签 `v0.3.6` 均已推送至 `origin`，`git ls-remote --tags origin v0.3.6` 核验一致。
+- **npm 发布状态**：受阻于 npm 账户启用了发布二次验证（`npm whoami` 已认证为 `raymanlvvvvvv`，但 `npm publish` 返回 `EOTP: This operation requires a one-time password`）。当前 npm 线上版本仍为 `0.3.5`，需由用户在本地终端执行 `npm publish`（通过浏览器完成授权或附加 `--otp=<验证码>`）完成发布。
