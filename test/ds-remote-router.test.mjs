@@ -697,3 +697,272 @@ test('native fork binds string and object results through invoke and dispatch', 
     }
   }
 })
+
+test('ds-remote-router: 桥接远端 $events emit（api-session/status 等），且不向本机透传 api-session/added', async () => {
+  const received = []
+  const gateway = {
+    remoteEventClients: new Map([
+      ['pre-tab', { id: 'pre-tab', answers: true, signal: new AbortController().signal, queue: { push: (f) => received.push(f) } }],
+    ]),
+    dispatchRpc: async () => ({ ok: true, value: undefined }),
+    openWireStream: async () => createPushStream(),
+  }
+  const remoteEvents = createPushStream()
+  const remoteControl = createPushStream()
+  const remoteGateway = {
+    open: async (endpoint) => (endpoint === '$events' ? remoteEvents : endpoint === 'session/control' ? remoteControl : createPushStream()),
+  }
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (hostId) => (hostId === 'mbp' ? remoteGateway : undefined),
+    isLocalSessionId: (sid) => sid === 'local-collide',
+  })
+  const dispose = router.install(gateway)
+  router.replaceHostSessions('mbp', ['session-open', 'session-unopened', 'session-local-collide'])
+  assert.equal(router.bindSession('mbp', 'session-open'), undefined)
+  router.attachHostEvents('mbp')
+
+  remoteEvents.push({ type: 'ready', clientId: 'rc-1', host: {} })
+  // 1. 已绑定远端会话的 status / activity / error 必须实时送达本机
+  remoteEvents.push({ type: 'emit', event: 'api-session/status', args: ['session-open', true] })
+  remoteEvents.push({ type: 'emit', event: 'api-session/activity', args: ['session-open', 1700000000] })
+  remoteEvents.push({ type: 'emit', event: 'api-session/error', args: ['session-open', 'boom'] })
+  // 2. 未打开但无本机冲突的远端会话 status 也应实时送达本机（驱动侧栏运行点）
+  remoteEvents.push({ type: 'emit', event: 'api-session/status', args: ['session-unopened', true] })
+  // 3. 与本机碰撞且未绑定的会话 status 不得透传
+  remoteEvents.push({ type: 'emit', event: 'api-session/status', args: ['session-local-collide', true] })
+  // 4. api-session/added 不得直接透传（防止污染本机侧栏），但若为子代理需嗅探归属并在 running:true 时补发 status
+  remoteEvents.push({
+    type: 'emit',
+    event: 'api-session/added',
+    args: [{ sessionId: 'session-root-other', running: true }],
+  })
+  remoteEvents.push({
+    type: 'emit',
+    event: 'api-session/added',
+    args: [{ sessionId: 'session-sub-1', origin: 'subagent', parentSessionId: 'session-open', running: true }],
+  })
+  remoteEvents.push({ type: 'emit', event: 'api-session/status', args: ['session-sub-1', false] })
+
+  await new Promise((r) => setTimeout(r, 25))
+  remoteEvents.close()
+  remoteControl.close()
+  dispose()
+
+  assert.equal(received.some((f) => f.event === 'api-session/added'), false)
+  assert.deepEqual(received, [
+    { type: 'emit', event: 'api-session/status', args: ['session-open', true] },
+    { type: 'emit', event: 'api-session/activity', args: ['session-open', 1700000000] },
+    { type: 'emit', event: 'api-session/error', args: ['session-open', 'boom'] },
+    { type: 'emit', event: 'api-session/status', args: ['session-unopened', true] },
+    { type: 'emit', event: 'api-session/status', args: ['session-sub-1', true] },
+    { type: 'emit', event: 'api-session/status', args: ['session-sub-1', false] },
+  ])
+})
+
+test('ds-remote-router: 子代理自动发现、路由 subagents/interruptByUser 与 prompt、并在 session/follow 时重放运行态', async () => {
+  const receivedEvents = []
+  const broadcastedControls = []
+  const remoteDispatches = []
+  const localDispatches = []
+
+  const gateway = {
+    remoteEventClients: new Map([
+      ['tab-1', { id: 'tab-1', answers: true, signal: new AbortController().signal, queue: { push: (f) => receivedEvents.push(f) } }],
+    ]),
+    dispatchRpc: async (endpoint, payload) => {
+      localDispatches.push({ endpoint, payload })
+      return { ok: true, value: 'local' }
+    },
+    openWireStream: async () => createPushStream(),
+  }
+
+  const remoteEvents = createPushStream()
+  const remoteControl = createPushStream()
+  const remoteGateway = {
+    dispatch: async (endpoint, payload) => {
+      remoteDispatches.push({ endpoint, payload })
+      return { ok: true, value: { accepted: true, endpoint } }
+    },
+    open: async (endpoint) => {
+      if (endpoint === '$events') return remoteEvents
+      if (endpoint === 'session/control') return remoteControl
+      return (async function* () { yield { type: 'snapshot' } })()
+    },
+  }
+
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (hostId) => (hostId === 'mbp' ? remoteGateway : undefined),
+    broadcastControlFrame: (frame) => {
+      broadcastedControls.push(frame)
+      return true
+    },
+  })
+  const dispose = router.install(gateway)
+  assert.equal(router.bindSession('mbp', 'session-parent'), undefined)
+  router.attachHostEvents('mbp')
+
+  // 1. session/control baseline 中的 subagentCatalog 应自动注册并绑定既有子代理（且不广播 baseline 本身）
+  remoteControl.push({
+    type: 'baseline',
+    value: {
+      projections: {
+        'session-parent': { asOfSeq: 5, values: { subagentCatalog: [{ id: 'session-child-base', mode: 'continuable' }] } },
+      },
+    },
+  })
+  // 2. session/control projection 增量中的 subagentCatalog 应绑定新子代理，并通过 broadcastControlFrame 投递
+  remoteControl.push({
+    type: 'projection',
+    sessionId: 'session-parent',
+    seq: 6,
+    changes: [{ key: 'subagentCatalog', val: [{ id: 'session-child-base', mode: 'continuable' }, { id: 'session-child-live', mode: 'continuable' }] }],
+  })
+  // 3. 子代理自身的 projection 也应放行投递
+  remoteControl.push({
+    type: 'projection',
+    sessionId: 'session-child-live',
+    seq: 1,
+    changes: [{ key: 'title', val: 'Worker' }],
+  })
+  // 4. $events 推送子代理 running=true
+  remoteEvents.push({ type: 'ready', clientId: 'rc-sub', host: {} })
+  remoteEvents.push({ type: 'emit', event: 'api-session/status', args: ['session-child-live', true] })
+
+  await new Promise((r) => setTimeout(r, 25))
+
+  // subagents/interruptByUser 与 subagents/prompt 必须路由至远端（不落入本机）
+  const stopRes = await gateway.dispatchRpc('subagents/interruptByUser', {
+    args: { childSessionId: 'session-child-live' },
+  })
+  assert.equal(stopRes.ok, true)
+  assert.equal(stopRes.value.endpoint, 'subagents/interruptByUser')
+
+  const promptRes = await gateway.dispatchRpc('subagents/prompt', {
+    args: { request: { requestId: 'r1', childSessionId: 'session-child-base', delivery: 'steer', content: [] } },
+  })
+  assert.equal(promptRes.ok, true)
+  assert.equal(promptRes.value.endpoint, 'subagents/prompt')
+  assert.equal(localDispatches.length, 0)
+
+  // 5. 尚未在 catalog 中出现的新子代理通过 session/follow 的 address.parentSessionId 也可自动绑定到远端
+  const eventsBeforeFollow = receivedEvents.length
+  const followStream = await gateway.openWireStream(
+    'session/follow',
+    { args: { request: { address: { kind: 'subagent', parentSessionId: 'session-parent', childSessionId: 'session-child-live', mode: 'continuable' } } } },
+    undefined,
+    undefined,
+    new AbortController().signal,
+  )
+  for await (const _ of followStream) { /* drain */ }
+  await new Promise((r) => setTimeout(r, 15))
+
+  // session/follow 打开已知运行中的子代理时，应重放 api-session/status(child, true) 修正 SessionManager.get 的初始 false
+  const replayed = receivedEvents.slice(eventsBeforeFollow)
+  assert.deepEqual(replayed, [{ type: 'emit', event: 'api-session/status', args: ['session-child-live', true] }])
+
+  // 通过 address.parentSessionId 打开的全新子代理也可随后路由 subagents/interruptByUser
+  const followNew = await gateway.openWireStream(
+    'session/follow',
+    { args: { request: { address: { kind: 'subagent', parentSessionId: 'session-parent', childSessionId: 'session-child-fresh', mode: 'continuable' } } } },
+    undefined,
+    undefined,
+    new AbortController().signal,
+  )
+  for await (const _ of followNew) { /* drain */ }
+  const stopFresh = await gateway.dispatchRpc('subagents/interruptByUser', { args: { childSessionId: 'session-child-fresh' } })
+  assert.equal(stopFresh.ok, true)
+  assert.equal(stopFresh.value.endpoint, 'subagents/interruptByUser')
+  assert.equal(localDispatches.length, 0)
+
+  assert.equal(broadcastedControls.length, 2)
+  assert.equal(broadcastedControls[0].sessionId, 'session-parent')
+  assert.equal(broadcastedControls[1].sessionId, 'session-child-live')
+
+  remoteEvents.close()
+  remoteControl.close()
+  dispose()
+})
+
+test('ds-remote-router: seedHostSessionStates 绑定已有子代理并推送初始运行态，且不覆盖更新的实时事件', async () => {
+  const received = []
+  const gateway = {
+    remoteEventClients: new Map([
+      ['tab-1', { id: 'tab-1', answers: true, signal: new AbortController().signal, queue: { push: (f) => received.push(f) } }],
+    ]),
+    dispatchRpc: async () => ({ ok: true, value: 'local' }),
+  }
+  const remoteEvents = createPushStream()
+  const remoteGateway = {
+    dispatch: async (endpoint) => ({ ok: true, value: endpoint }),
+    open: async (endpoint) => (endpoint === '$events' ? remoteEvents : createPushStream()),
+  }
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (hostId) => (hostId === 'mbp' ? remoteGateway : undefined),
+  })
+  const dispose = router.install(gateway)
+  router.replaceHostSessions('mbp', ['session-p'])
+  assert.equal(router.bindSession('mbp', 'session-p'), undefined)
+  router.attachHostEvents('mbp')
+
+  // 实时事件先到了 p -> false
+  remoteEvents.push({ type: 'ready', clientId: 'rc-seed', host: {} })
+  remoteEvents.push({ type: 'emit', event: 'api-session/status', args: ['session-p', false] })
+  await new Promise((r) => setTimeout(r, 20))
+  const countAfterLive = received.length
+
+  // 较晚返回的 session/list 快照里 p 还是 true（过时），child 是 true（新发现）
+  router.seedHostSessionStates('mbp', [
+    { sessionId: 'session-p', running: true },
+    { sessionId: 'session-c', origin: 'subagent', parentSessionId: 'session-p', running: true },
+  ])
+
+  const seededFrames = received.slice(countAfterLive)
+  assert.deepEqual(seededFrames, [
+    { type: 'emit', event: 'api-session/status', args: ['session-c', true] },
+  ])
+  // session-c 已被自动绑定到 mbp
+  const res = await gateway.dispatchRpc('subagents/interruptByUser', { args: { childSessionId: 'session-c' } })
+  assert.equal(res.value, 'subagents/interruptByUser')
+
+  remoteEvents.close()
+  dispose()
+})
+
+test('ds-remote-router: seedHostSessionStates 不对大量空闲会话广播冗余 status 帧，仅推送 running:true 及 true->false 跳变', async () => {
+  const received = []
+  const gateway = {
+    remoteEventClients: new Map([
+      ['tab-1', { id: 'tab-1', answers: true, signal: new AbortController().signal, queue: { push: (f) => received.push(f) } }],
+    ]),
+  }
+  const remoteGateway = { open: async () => createPushStream() }
+  const router = createSessionScopedTypertRouter({
+    isFullRemoteMode: () => false,
+    resolveHostGateway: (hostId) => (hostId === 'mbp' ? remoteGateway : undefined),
+  })
+  const dispose = router.install(gateway)
+  const ids = Array.from({ length: 200 }, (_, i) => `session-idle-${i}`)
+  ids.push('session-busy-1')
+  router.replaceHostSessions('mbp', ids)
+
+  const seeds = ids.map((sessionId) => ({ sessionId, running: sessionId === 'session-busy-1' }))
+  router.seedHostSessionStates('mbp', seeds)
+
+  // 200 个空闲会话不得产生任何广播帧，仅 1 个 running:true 会话推送 1 帧
+  assert.deepEqual(received, [
+    { type: 'emit', event: 'api-session/status', args: ['session-busy-1', true] },
+  ])
+  assert.equal(router.getCachedSessionRunning('mbp', 'session-busy-1'), true)
+  assert.equal(router.getCachedSessionRunning('mbp', 'session-idle-0'), false)
+
+  // 后续 seed 若 session-busy-1 变为 false，则仅针对该 true->false 跳变推送 1 帧
+  router.seedHostSessionStates('mbp', [{ sessionId: 'session-busy-1', running: false }, { sessionId: 'session-idle-0', running: false }])
+  assert.deepEqual(received, [
+    { type: 'emit', event: 'api-session/status', args: ['session-busy-1', true] },
+    { type: 'emit', event: 'api-session/status', args: ['session-busy-1', false] },
+  ])
+  dispose()
+})

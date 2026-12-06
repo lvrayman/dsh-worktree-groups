@@ -387,21 +387,165 @@ export function resolveRemoteSessionDisplayTitle(session: {
   return session.sessionId
 }
 
+export interface LiveRemoteSessionStatusEntry {
+  readonly running?: boolean
+  readonly pendingInteraction?: unknown
+  readonly completionUnread?: boolean
+}
+
+export type LiveRemoteSessionStatusMap = ReadonlyMap<string, LiveRemoteSessionStatusEntry>
+
+export type LiveRemoteProjectionsBySession = Readonly<
+  Record<string, { readonly values?: Readonly<Record<string, unknown>> } | undefined>
+>
+
 function lookupLiveRemoteEntry(
-  liveById: Readonly<Record<string, Record<string, unknown>>>,
+  liveById: Readonly<Record<string, Record<string, unknown>>> | undefined,
   sessionId: string,
 ): Record<string, unknown> | undefined {
+  if (liveById === undefined) return undefined
   const direct = liveById[sessionId]
   if (direct !== undefined) return direct
   const bare = bareRemoteSessionId(sessionId)
   return liveById[bare] ?? liveById[`session-${bare}`]
 }
 
+function lookupLiveRemoteStatus(
+  liveStatus: LiveRemoteSessionStatusMap | undefined,
+  sessionId: string,
+): LiveRemoteSessionStatusEntry | undefined {
+  if (liveStatus === undefined || typeof liveStatus.get !== 'function') return undefined
+  const direct = liveStatus.get(sessionId)
+  if (direct !== undefined) return direct
+  const bare = bareRemoteSessionId(sessionId)
+  return liveStatus.get(bare) ?? liveStatus.get(`session-${bare}`)
+}
+
+function lookupLiveProjections(
+  liveProjections: LiveRemoteProjectionsBySession | undefined,
+  sessionId: string,
+): Readonly<Record<string, unknown>> | undefined {
+  if (liveProjections === undefined) return undefined
+  const direct = liveProjections[sessionId]?.values
+  if (direct !== undefined) return direct
+  const bare = bareRemoteSessionId(sessionId)
+  return liveProjections[bare]?.values ?? liveProjections[`session-${bare}`]?.values
+}
+
+function normalizeLivePendingKind(raw: unknown): string | undefined {
+  if (typeof raw === 'string' && raw.trim() !== '') return raw.trim()
+  if (raw !== null && typeof raw === 'object') {
+    const kind = (raw as Record<string, unknown>)['kind']
+    if (kind === 'approval' || kind === 'plan-review' || kind === 'question') return kind
+  }
+  return undefined
+}
+
+function buildLiveSubagentIndex(
+  liveById: Readonly<Record<string, Record<string, unknown>>> | undefined,
+): Map<string, string[]> | undefined {
+  if (liveById === undefined) return undefined
+  let index: Map<string, string[]> | undefined
+  for (const [cid, row] of Object.entries(liveById)) {
+    if (row === null || typeof row !== 'object' || row['origin'] !== 'subagent') continue
+    const pid =
+      typeof row['parentId'] === 'string'
+        ? row['parentId']
+        : typeof row['parentSessionId'] === 'string'
+          ? row['parentSessionId']
+          : ''
+    const pBare = bareRemoteSessionId(pid)
+    if (pBare === '') continue
+    index ??= new Map()
+    let list = index.get(pBare)
+    if (list === undefined) {
+      list = []
+      index.set(pBare, list)
+    }
+    list.push(cid)
+  }
+  return index
+}
+
+function countLiveRunningSubagents(
+  parentSessionId: string,
+  rootBare: string,
+  liveById: Readonly<Record<string, Record<string, unknown>>> | undefined,
+  liveStatus: LiveRemoteSessionStatusMap | undefined,
+  liveProjections: LiveRemoteProjectionsBySession | undefined,
+  subagentIndex: ReadonlyMap<string, readonly string[]> | undefined,
+): number | undefined {
+  const rootVals = lookupLiveProjections(liveProjections, parentSessionId)
+  const rootCatalog = rootVals?.['subagentCatalog']
+  const rootIndexed = subagentIndex?.get(rootBare)
+  // 快速跳过：绝大多数会话既没有 subagentCatalog 也没有实时子代理条目，避免分配 Set/Array
+  if (!Array.isArray(rootCatalog) && rootIndexed === undefined) return undefined
+
+  const visited = new Set<string>([rootBare])
+  const queue: string[] = [parentSessionId]
+  let hasCatalog = false
+  const descendants: string[] = []
+
+  while (queue.length > 0) {
+    const curId = queue.shift()!
+    const curBare = curId === parentSessionId ? rootBare : bareRemoteSessionId(curId)
+    const vals = curId === parentSessionId ? rootVals : lookupLiveProjections(liveProjections, curId)
+    const catalog = vals?.['subagentCatalog']
+    if (Array.isArray(catalog)) {
+      hasCatalog = true
+      for (const item of catalog) {
+        if (item === null || typeof item !== 'object') continue
+        const rec = item as Record<string, unknown>
+        if (rec['mode'] === 'external') continue
+        const cid = typeof rec['id'] === 'string' ? rec['id'].trim() : ''
+        const cbare = bareRemoteSessionId(cid)
+        if (cbare === '' || visited.has(cbare)) continue
+        visited.add(cbare)
+        descendants.push(cid)
+        queue.push(cid)
+      }
+    }
+    const kids = subagentIndex?.get(curBare)
+    if (kids !== undefined) {
+      hasCatalog = true
+      for (const cid of kids) {
+        const cbare = bareRemoteSessionId(cid)
+        if (cbare === '' || visited.has(cbare)) continue
+        visited.add(cbare)
+        descendants.push(cid)
+        queue.push(cid)
+      }
+    }
+  }
+
+  if (!hasCatalog) return undefined
+  if (descendants.length === 0) return 0
+
+  let runningCount = 0
+  let hasExplicitLiveStatus = false
+  for (const cid of descendants) {
+    const st = lookupLiveRemoteStatus(liveStatus, cid)
+    if (typeof st?.running === 'boolean') {
+      hasExplicitLiveStatus = true
+      if (st.running) runningCount += 1
+      continue
+    }
+    const entry = lookupLiveRemoteEntry(liveById, cid)
+    if (entry !== undefined && entry['runningAuthoritative'] !== false && typeof entry['running'] === 'boolean') {
+      if (entry['running']) runningCount += 1
+    }
+  }
+  if (runningCount > 0) return runningCount
+  return hasExplicitLiveStatus ? 0 : undefined
+}
+
 function patchRemoteSessionRowWithLive(
   row: SessionRow,
-  entry: Record<string, unknown>,
+  entry: Record<string, unknown> | undefined,
+  statusEntry: LiveRemoteSessionStatusEntry | undefined,
+  liveSubagentCount: number | undefined,
 ): SessionRow {
-  const rawTitle = typeof entry['title'] === 'string' ? entry['title'].trim() : ''
+  const rawTitle = entry !== undefined && typeof entry['title'] === 'string' ? entry['title'].trim() : ''
   const isPlaceholder = rawTitle === DEFAULT_NEW_REMOTE_SESSION_TITLE
   const hasExistingRealTitle =
     typeof row.title === 'string' && row.title.trim() !== '' && row.title.trim() !== DEFAULT_NEW_REMOTE_SESSION_TITLE
@@ -414,14 +558,38 @@ function patchRemoteSessionRowWithLive(
   const nextBlank =
     row.blank === false
       ? false
-      : typeof entry['blank'] === 'boolean'
+      : entry !== undefined && typeof entry['blank'] === 'boolean'
         ? entry['blank']
         : row.blank
 
-  const nextRunning = entry['runningAuthoritative'] !== false && typeof entry['running'] === 'boolean' ? entry['running'] : row.running
+  const nextRunningSubagents =
+    liveSubagentCount !== undefined
+      ? liveSubagentCount > 0
+        ? liveSubagentCount
+        : undefined
+      : row.runningSubagents
+
+  const statusRunning = typeof statusEntry?.running === 'boolean' ? statusEntry.running : undefined
+  const byIdRunning =
+    entry !== undefined && entry['runningAuthoritative'] !== false && typeof entry['running'] === 'boolean'
+      ? entry['running']
+      : undefined
+  const ownRunning = statusRunning ?? byIdRunning ?? row.running
+  const nextRunning = ownRunning === true || (typeof nextRunningSubagents === 'number' && nextRunningSubagents > 0)
+
+  const nextPendingInteraction =
+    statusEntry !== undefined ? normalizeLivePendingKind(statusEntry.pendingInteraction) : row.pendingInteraction
+  const nextCompleted =
+    nextRunning
+      ? false
+      : typeof statusEntry?.completionUnread === 'boolean'
+        ? statusEntry.completionUnread
+        : row.completed
 
   const liveUpdated =
-    typeof entry['updatedAt'] === 'number' && Number.isFinite(entry['updatedAt']) ? entry['updatedAt'] : undefined
+    entry !== undefined && typeof entry['updatedAt'] === 'number' && Number.isFinite(entry['updatedAt'])
+      ? entry['updatedAt']
+      : undefined
   const nextUpdatedAt = liveUpdated === undefined ? row.updatedAt : (pickTrustedUpdatedAt(row.updatedAt, liveUpdated) ?? row.updatedAt)
   const nextLastActivityAt = liveUpdated === undefined ? row.lastActivityAt : (pickTrustedUpdatedAt(row.lastActivityAt, nextUpdatedAt) ?? row.lastActivityAt)
 
@@ -429,13 +597,16 @@ function patchRemoteSessionRowWithLive(
     nextTitle === row.title &&
     nextBlank === row.blank &&
     nextRunning === row.running &&
+    nextRunningSubagents === row.runningSubagents &&
+    nextPendingInteraction === row.pendingInteraction &&
+    nextCompleted === row.completed &&
     Object.is(nextUpdatedAt, row.updatedAt) &&
     Object.is(nextLastActivityAt, row.lastActivityAt)
   ) {
     return row
   }
 
-  return {
+  const next: SessionRow = {
     ...row,
     ...(nextTitle !== undefined ? { title: nextTitle } : {}),
     ...(nextBlank !== undefined ? { blank: nextBlank } : {}),
@@ -443,18 +614,34 @@ function patchRemoteSessionRowWithLive(
     updatedAt: nextUpdatedAt,
     ...(nextLastActivityAt !== undefined ? { lastActivityAt: nextLastActivityAt } : {}),
   }
+  if (nextRunningSubagents !== undefined) next.runningSubagents = nextRunningSubagents
+  else delete next.runningSubagents
+  if (nextPendingInteraction !== undefined) next.pendingInteraction = nextPendingInteraction
+  else delete next.pendingInteraction
+  if (nextCompleted !== undefined) next.completed = nextCompleted
+  else delete next.completed
+  return next
 }
 
 function patchRemoteSessionList(
   list: readonly SessionRow[],
-  liveById: Readonly<Record<string, Record<string, unknown>>>,
+  liveById: Readonly<Record<string, Record<string, unknown>>> | undefined,
+  liveStatus: LiveRemoteSessionStatusMap | undefined,
+  liveProjections: LiveRemoteProjectionsBySession | undefined,
+  subagentIndex: ReadonlyMap<string, readonly string[]> | undefined,
 ): SessionRow[] {
   let out: SessionRow[] | undefined
   for (let i = 0; i < list.length; i += 1) {
     const row = list[i]!
-    const entry = lookupLiveRemoteEntry(liveById, row.sessionId)
-    if (entry === undefined) continue
-    const patched = patchRemoteSessionRowWithLive(row, entry)
+    const bare = bareRemoteSessionId(row.sessionId)
+    const entry = liveById === undefined ? undefined : (liveById[row.sessionId] ?? liveById[bare] ?? liveById[`session-${bare}`])
+    const statusEntry = liveStatus === undefined ? undefined : (liveStatus.get(row.sessionId) ?? liveStatus.get(bare) ?? liveStatus.get(`session-${bare}`))
+    const liveSubCount =
+      liveProjections === undefined && subagentIndex === undefined
+        ? undefined
+        : countLiveRunningSubagents(row.sessionId, bare, liveById, liveStatus, liveProjections, subagentIndex)
+    if (entry === undefined && statusEntry === undefined && liveSubCount === undefined) continue
+    const patched = patchRemoteSessionRowWithLive(row, entry, statusEntry, liveSubCount)
     if (patched === row) continue
     out ??= list.slice()
     out[i] = patched
@@ -463,32 +650,39 @@ function patchRemoteSessionList(
 }
 
 /**
- * 将宿主 `sessionsSnapshot.byId` 中的实时状态（`title` / `blank` / `running` / `updatedAt`）
+ * 将宿主 `sessionsSnapshot.byId`、`useSessionStatus` 与 `projectionsBySession` 中的实时状态
+ * （`title` / `blank` / `running` / `runningSubagents` / `pendingInteraction` / `completed` / `updatedAt`）
  * 叠加到远端主机树上。无任何字段变化时返回原引用，避免多余重渲染。
  */
 export function applyRemoteLiveSessions(
   projects: readonly ProjectNode[],
   ungrouped: readonly SessionRow[],
   liveById?: Readonly<Record<string, Record<string, unknown>>>,
+  liveStatus?: LiveRemoteSessionStatusMap,
+  liveProjections?: LiveRemoteProjectionsBySession,
 ): { projects: ProjectNode[]; ungrouped: SessionRow[] } {
-  if (liveById === undefined || liveById === null) {
+  const hasById = liveById !== undefined && liveById !== null && Object.keys(liveById).length > 0
+  const hasStatus = liveStatus !== undefined && liveStatus !== null && liveStatus.size > 0
+  const hasProjections = liveProjections !== undefined && liveProjections !== null && Object.keys(liveProjections).length > 0
+  if (!hasById && !hasStatus && !hasProjections) {
     return { projects: projects as ProjectNode[], ungrouped: ungrouped as SessionRow[] }
   }
-  const keys = Object.keys(liveById)
-  if (keys.length === 0) {
-    return { projects: projects as ProjectNode[], ungrouped: ungrouped as SessionRow[] }
-  }
+
+  const byIdInput = hasById ? liveById : undefined
+  const statusInput = hasStatus ? liveStatus : undefined
+  const projectionsInput = hasProjections ? liveProjections : undefined
+  const subagentIndex = buildLiveSubagentIndex(byIdInput)
 
   let nextProjects: ProjectNode[] | undefined
   for (let pIdx = 0; pIdx < projects.length; pIdx += 1) {
     const proj = projects[pIdx]!
-    const nextHistory = patchRemoteSessionList(proj.history ?? [], liveById)
-    const nextFlat = patchRemoteSessionList(proj.flatSessions ?? [], liveById)
+    const nextHistory = patchRemoteSessionList(proj.history ?? [], byIdInput, statusInput, projectionsInput, subagentIndex)
+    const nextFlat = patchRemoteSessionList(proj.flatSessions ?? [], byIdInput, statusInput, projectionsInput, subagentIndex)
     let nextWorktrees: WorktreeNode[] | undefined
     const wts = proj.worktrees ?? []
     for (let wIdx = 0; wIdx < wts.length; wIdx += 1) {
       const wt = wts[wIdx]!
-      const nextSessions = patchRemoteSessionList(wt.sessions ?? [], liveById)
+      const nextSessions = patchRemoteSessionList(wt.sessions ?? [], byIdInput, statusInput, projectionsInput, subagentIndex)
       if (nextSessions !== (wt.sessions ?? [])) {
         nextWorktrees ??= wts.slice()
         nextWorktrees[wIdx] = { ...wt, sessions: nextSessions }
@@ -505,7 +699,7 @@ export function applyRemoteLiveSessions(
     }
   }
 
-  const nextUngrouped = patchRemoteSessionList(ungrouped, liveById)
+  const nextUngrouped = patchRemoteSessionList(ungrouped, byIdInput, statusInput, projectionsInput, subagentIndex)
   return {
     projects: nextProjects ?? (projects as ProjectNode[]),
     ungrouped: nextUngrouped,
@@ -576,19 +770,27 @@ export function remoteSessionNeedsSync(
   const row = findSessionInHostState(hostState, sessionId)
   if (row === undefined) return false
   if (row.blank === true) return true
-  if (row.running === true) return true
+  if (remoteSessionRunning(row)) return true
   const title = typeof row.title === 'string' ? row.title.trim() : ''
   if (title === '' || title === DEFAULT_NEW_REMOTE_SESSION_TITLE) return true
   return false
 }
 
-export function remoteSessionRunning(session: RemoteSessionItem): boolean {
+function remoteSessionOwnRunning(session: RemoteSessionItem): boolean {
   return session.running === true || (session.running === undefined && session.status === 'running')
+}
+
+export function remoteSessionRunning(session: RemoteSessionItem): boolean {
+  return (
+    remoteSessionOwnRunning(session) ||
+    (typeof session.runningSubagents === 'number' && session.runningSubagents > 0)
+  )
 }
 
 export function sortRemoteSessions<T extends RemoteSessionItem>(sessions: readonly T[]): T[] {
   const time = (s: T) => typeof s.updatedAt === 'number' && Number.isFinite(s.updatedAt) ? s.updatedAt : -Infinity
   return [...sessions].sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true)
+    || Number(remoteSessionOwnRunning(b)) - Number(remoteSessionOwnRunning(a))
     || Number(remoteSessionRunning(b)) - Number(remoteSessionRunning(a))
     || time(b) - time(a))
 }
@@ -1109,6 +1311,7 @@ export interface ClientSessionsServiceLike {
   manager?: {
     get?: (sessionId: string) => {
       handleBlank?: (blank: boolean) => void
+      handleRunning?: (running: boolean) => void
       getSnapshot?: () => { running?: boolean; blank?: boolean }
     }
     projectionValues?: (sessionId: string) => Record<string, unknown> | undefined
@@ -1532,11 +1735,15 @@ export function createRemoteSessionProjector(): RemoteSessionProjector {
       }
 
       const mgr = sessionSvc.manager
+      const hasLiveScope = sessionSvc.scopes instanceof Map && sessionSvc.scopes.has(sessionId)
       if (typeof mgr?.get === 'function') {
         try {
           const inst = mgr.get(sessionId)
           if (typeof inst?.handleBlank === 'function') {
             inst.handleBlank(targetBlank)
+          }
+          if (!hasLiveScope && typeof options?.running === 'boolean' && typeof inst?.handleRunning === 'function') {
+            inst.handleRunning(options.running)
           }
         } catch {
           // 降级继续

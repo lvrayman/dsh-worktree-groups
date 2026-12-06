@@ -164,6 +164,7 @@
 | 2026-12-05 | [远程工作区文件夹网络角标](worklog/2026-12-05-remote-workspace-folder-network-icon.md) |
 | 2026-12-05 | [固定远程分区菜单与交互对齐](worklog/2026-12-05-remote-context-menu-and-ux-parity.md) |
 | 2026-12-05 | [远程会话点击不自动上浮](worklog/2026-12-05-remote-session-click-no-auto-top.md) |
+| 2026-12-06 | [修复远程会话及子代理工作态识别（停止按钮与侧栏运行图标）](worklog/2026-12-06-remote-running-status-and-subagent-fix.md) |
 
 ## 架构决策记录（ADR）
 

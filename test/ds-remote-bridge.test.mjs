@@ -719,3 +719,211 @@ test('bridge safely handles non-object contexts and a throwing or self-referenti
   selfRoot.root = selfRoot
   assert.equal((await createDsRemoteHostManager(selfRoot).listHosts()).code, 'REMOTE_PLUGIN_UNAVAILABLE')
 })
+
+test('ds-remote-bridge: bindSession 返回远端 session/state 的权威 running 并通过 session/list 种子化子代理状态', async () => {
+  const pushedFrames = []
+  const broadcastedControls = []
+  const localGateway = {
+    remoteEventClients: new Map([
+      ['tab-1', { id: 'tab-1', answers: true, signal: new AbortController().signal, queue: { push: (f) => pushedFrames.push(f) } }],
+    ]),
+    dispatchRpc: async () => ({ ok: true, value: 'local' }),
+    openWireStream: async () => (async function* () {})(),
+  }
+
+  let controlPush
+  const remoteControlStream = {
+    [Symbol.asyncIterator]() {
+      const q = []
+      let wake
+      controlPush = (v) => { q.push(v); wake?.(); wake = undefined }
+      return {
+        async next() {
+          while (q.length === 0) await new Promise((r) => { wake = r })
+          return { value: q.shift(), done: false }
+        },
+      }
+    },
+  }
+
+  const liveGateway = {
+    dispatch: async (endpoint, payload) => {
+      if (endpoint === 'session/state') {
+        return { ok: true, value: { cursor: 10, active: true, running: true, queue: [], pendingInput: [] } }
+      }
+      if (endpoint === 'session/list') {
+        return {
+          ok: true,
+          value: {
+            items: [
+              { sessionId: 'sess-p1', running: true, blank: false },
+              { sessionId: 'sess-sub-1', origin: 'subagent', parentSessionId: 'sess-p1', running: true, blank: false },
+            ],
+          },
+        }
+      }
+      return { ok: true, value: { endpoint, payload } }
+    },
+    open: async (endpoint) => (endpoint === 'session/control' ? remoteControlStream : (async function* () {})()),
+  }
+
+  const remoteClient = {
+    status: () => ({ mode: 'local' }),
+    devices: async () => [{ deviceId: 'host-mac', name: 'Mac', online: true }],
+    connection: {
+      connect: async () => ({
+        features: { remoteGateway: true, pluginRoute: true },
+        client: {
+          rpc: async () => ({
+            status: 200,
+            json: {
+              ok: true,
+              projects: [{
+                key: 'p1', title: 'Repo', isGit: false, worktrees: [], history: [],
+                flatSessions: [{ sessionId: 'sess-p1', title: 'Task', running: false, blank: false, updatedAt: 100 }],
+              }],
+              ungrouped: [],
+              workspaceByPath: { '/repo': 'ws-1' },
+              archivedSessionIds: [],
+            },
+          }),
+          onClose: () => () => undefined,
+        },
+      }),
+    },
+    remoteTypertGateway: () => liveGateway,
+  }
+
+  const ctx = {
+    get: (name) => {
+      if (name === 'dshRemoteClient') return remoteClient
+      if (name === 'typertGateway') return localGateway
+      if (name === 'sessionController') {
+        return { controlState: { streams: new Set([{}]), broadcast: (f) => broadcastedControls.push(f) } }
+      }
+      if (name === 'sessions') return { get: (id) => (id === 'local-only' ? {} : undefined) }
+      return undefined
+    },
+  }
+
+  const manager = createDsRemoteHostManager(ctx)
+  assert.equal((await manager.connectHost('host-mac')).ok, true)
+  const bound = await manager.bindSession({ hostId: 'host-mac', sessionId: 'sess-p1' })
+  assert.equal(bound.ok, true)
+  assert.equal(bound.nativeRouting, true)
+
+  await new Promise((r) => setTimeout(r, 25))
+  assert.ok(pushedFrames.some((f) => f.type === 'emit' && f.event === 'api-session/status' && f.args[0] === 'sess-p1' && f.args[1] === true))
+  assert.ok(pushedFrames.some((f) => f.type === 'emit' && f.event === 'api-session/status' && f.args[0] === 'sess-sub-1' && f.args[1] === true))
+  const boundCached = await manager.bindSession({ hostId: 'host-mac', sessionId: 'sess-p1' })
+  assert.equal(boundCached.running, true)
+
+  // 子代理停止指令应路由至远端网关
+  const stopSub = await localGateway.dispatchRpc('subagents/interruptByUser', { args: { childSessionId: 'sess-sub-1' } })
+  assert.equal(stopSub.ok, true)
+  assert.equal(stopSub.value.endpoint, 'subagents/interruptByUser')
+
+  // 预打开的 session/control 应经由 sessionController.controlState.broadcast 收到远端增量
+  controlPush?.({ type: 'projection', sessionId: 'sess-p1', seq: 2, changes: [{ key: 'title', val: 'Renamed' }] })
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(broadcastedControls.length, 1)
+  assert.equal(broadcastedControls[0].sessionId, 'sess-p1')
+
+  await manager.disconnectHost('host-mac')
+})
+
+test('ds-remote-bridge: bindSession 不阻塞等待远端 session/state，且同一连接只做一次 session/list 种子化', async () => {
+  const pushedFrames = []
+  let listCalls = 0
+  let releaseState
+  const statePending = new Promise((resolve) => { releaseState = resolve })
+  const localGateway = {
+    remoteEventClients: new Map([
+      ['tab-1', { id: 'tab-1', answers: true, signal: new AbortController().signal, queue: { push: (f) => pushedFrames.push(f) } }],
+    ]),
+    dispatchRpc: async () => ({ ok: true, value: 'local' }),
+    openWireStream: async () => (async function* () {})(),
+  }
+  const liveGateway = {
+    dispatch: async (endpoint) => {
+      if (endpoint === 'session/state') {
+        await statePending
+        return { ok: true, value: { cursor: 1, active: true, running: true, queue: [], pendingInput: [] } }
+      }
+      if (endpoint === 'session/list') {
+        listCalls += 1
+        return {
+          ok: true,
+          value: {
+            items: [
+              ...Array.from({ length: 100 }, (_, i) => ({ sessionId: `sess-idle-${i}`, running: false, blank: false })),
+              { sessionId: 'sess-p1', running: true, blank: false },
+              { sessionId: 'sess-p2', running: false, blank: false },
+            ],
+          },
+        }
+      }
+      return { ok: true, value: { endpoint } }
+    },
+    open: async () => (async function* () {})(),
+  }
+  const remoteClient = {
+    status: () => ({ mode: 'local' }),
+    devices: async () => [{ deviceId: 'host-fast', name: 'Fast', online: true }],
+    connection: {
+      connect: async () => ({
+        features: { remoteGateway: true, pluginRoute: true },
+        client: {
+          rpc: async () => ({
+            status: 200,
+            json: {
+              ok: true,
+              projects: [{
+                key: 'p1', title: 'Repo', isGit: false, worktrees: [], history: [],
+                flatSessions: [
+                  { sessionId: 'sess-p1', title: 'Task 1', running: false, blank: false, updatedAt: 100 },
+                  { sessionId: 'sess-p2', title: 'Task 2', running: false, blank: false, updatedAt: 90 },
+                ],
+              }],
+              ungrouped: [],
+              workspaceByPath: { '/repo': 'ws-1' },
+              archivedSessionIds: [],
+            },
+          }),
+          onClose: () => () => undefined,
+        },
+      }),
+    },
+    remoteTypertGateway: () => liveGateway,
+  }
+  const manager = createDsRemoteHostManager({
+    get: (name) => (name === 'dshRemoteClient' ? remoteClient : name === 'typertGateway' ? localGateway : undefined),
+  })
+  assert.equal((await manager.connectHost('host-fast')).ok, true)
+
+  // session/state 仍挂起时，bindSession 必须立即返回（不阻塞切换会话！）
+  const bound1 = await Promise.race([
+    manager.bindSession({ hostId: 'host-fast', sessionId: 'sess-p1' }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('bindSession blocked on session/state')), 80)),
+  ])
+  assert.equal(bound1.ok, true)
+  assert.equal(bound1.nativeRouting, true)
+
+  // 再次切换其他远端会话不得重复拉取 session/list
+  const bound2 = await manager.bindSession({ hostId: 'host-fast', sessionId: 'sess-p2' })
+  assert.equal(bound2.ok, true)
+
+  releaseState()
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(listCalls, 1, '同一持久连接只应执行一次 session/list 种子化')
+  // 空闲会话不得产生事件风暴
+  const idleEmits = pushedFrames.filter((f) => f.event === 'api-session/status' && String(f.args?.[0]).startsWith('sess-idle-'))
+  assert.equal(idleEmits.length, 0)
+  // 正在运行的会话必须收到 running:true 通知
+  assert.ok(pushedFrames.some((f) => f.event === 'api-session/status' && f.args[0] === 'sess-p1' && f.args[1] === true))
+  // 再次绑定已缓存的运行中会话可直接同步带出 running:true
+  const bound1Again = await manager.bindSession({ hostId: 'host-fast', sessionId: 'sess-p1' })
+  assert.equal(bound1Again.running, true)
+
+  await manager.disconnectHost('host-fast')
+})

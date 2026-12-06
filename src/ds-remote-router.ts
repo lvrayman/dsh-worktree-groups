@@ -81,6 +81,7 @@ function bareSessionId(id: string): string {
 export function extractRoutingIds(payload: unknown): {
   sessionId: string | undefined
   workspaceId: string | undefined
+  parentSessionId?: string
 } {
   if (!isPlainObject(payload)) return { sessionId: undefined, workspaceId: undefined }
   const args = isPlainObject(payload['args']) ? payload['args'] : payload
@@ -99,6 +100,7 @@ export function extractRoutingIds(payload: unknown): {
 
   const sessionId =
     nonEmptyString(req['sessionId']) ??
+    nonEmptyString(req['childSessionId']) ??
     nonEmptyString(req['agentId']) ??
     nonEmptyString(req['agent']) ??
     nonEmptyString(address?.['sessionId']) ??
@@ -106,15 +108,30 @@ export function extractRoutingIds(payload: unknown): {
     nonEmptyString(fileScope?.['sessionId']) ??
     nonEmptyString(agent?.['sessionId']) ??
     nonEmptyString(args['sessionId']) ??
+    nonEmptyString(args['childSessionId']) ??
     nonEmptyString(args['agentId']) ??
     nonEmptyString(args['agent'])
+
+  const parentSessionId =
+    nonEmptyString(address?.['parentSessionId']) ??
+    nonEmptyString(req['parentSessionId']) ??
+    nonEmptyString(args['parentSessionId'])
 
   const workspaceId =
     nonEmptyString(req['workspaceId']) ??
     nonEmptyString(fileScope?.['workspaceId']) ??
     nonEmptyString(args['workspaceId'])
 
-  return { sessionId, workspaceId }
+  return parentSessionId !== undefined
+    ? { sessionId, workspaceId, parentSessionId }
+    : { sessionId, workspaceId }
+}
+
+export interface RemoteHostSessionStateSeed {
+  readonly sessionId: string
+  readonly origin?: string
+  readonly parentSessionId?: string
+  readonly running?: boolean
 }
 
 export interface SessionScopedTypertRouterOptions {
@@ -122,6 +139,13 @@ export interface SessionScopedTypertRouterOptions {
   readonly isFullRemoteMode: () => boolean
   /** 按 `hostId` 取当前存活的远端持久化 `RemoteTypertGateway`。 */
   readonly resolveHostGateway: (hostId: string) => RemoteLiveGatewayLike | undefined
+  /** 检查一个裸会话 ID 是否属于本机（用于防止未绑定远端状态事件碰撞本机会话）。 */
+  readonly isLocalSessionId?: (bareSessionId: string) => boolean
+  /**
+   * 优先通过宿主 `sessionController.controlState.broadcast` 投递远端 `session/control` 增量帧，
+   * 使 `router.install` 之前已打开的标签页也能收到投影增量；返回 `true` 表示已投递。
+   */
+  readonly broadcastControlFrame?: (frame: unknown) => boolean
 }
 
 export interface SessionScopedTypertRouter {
@@ -133,6 +157,9 @@ export interface SessionScopedTypertRouter {
   hasHostSession(hostId: string, sessionId: string): boolean
   confirmHostSession(hostId: string, sessionId: string): void
   bindWorkspace(hostId: string, workspaceId: string): void
+  seedHostSessionStates(hostId: string, items: readonly RemoteHostSessionStateSeed[]): void
+  publishBoundSessionStatus(hostId: string, sessionId: string, running: boolean): void
+  getCachedSessionRunning(hostId: string, sessionId: string): boolean | undefined
   attachHostEvents(hostId: string): void
   unbindHost(hostId: string): void
   resolveHostForPayload(endpoint: string, payload: unknown): string | undefined
@@ -176,6 +203,9 @@ export function createSessionScopedTypertRouter(
   const activeControlSinks = new Set<LocalEventSink>()
   const hostEventBridges = new Map<string, { gw: RemoteLiveGatewayLike; ac: AbortController }>()
   const remoteEventRoutes = new Map<string, RemoteEventRoute>()
+  const hostChildrenByParent = new Map<string, Map<string, Set<string>>>()
+  const liveStatusObserved = new Map<string, Set<string>>()
+  const cachedRunning = new Map<string, Map<string, { rawId: string; running: boolean }>>()
 
   const deliverFrameToLocalClients = (frame: unknown, excludeClientId?: string): number => {
     let delivered = 0
@@ -345,6 +375,7 @@ export function createSessionScopedTypertRouter(
       return conflictError
     }
     ownership.boundHostId = h
+    bindKnownDescendants(h, id)
     if (workspaceId !== undefined) bindWorkspace(h, workspaceId)
     return undefined
   }
@@ -356,11 +387,225 @@ export function createSessionScopedTypertRouter(
     workspaceToHost.set(w, h)
   }
 
+  const ownsHostSession = (hostId: string, sessionId: unknown, gateway: RemoteLiveGatewayLike): boolean => {
+    const id = nonEmptyString(sessionId)
+    if (id === undefined || options.resolveHostGateway(hostId) !== gateway) return false
+    const ownership = sessions.get(bareSessionId(id))
+    return ownership !== undefined && ownership.hosts.has(hostId) && !hasOwnershipConflict(ownership)
+  }
+
   const ownsBoundSession = (hostId: string, sessionId: unknown, gateway: RemoteLiveGatewayLike): boolean => {
     const id = nonEmptyString(sessionId)
     if (id === undefined || options.resolveHostGateway(hostId) !== gateway) return false
     const ownership = sessions.get(bareSessionId(id))
     return ownership?.boundHostId === hostId && !hasOwnershipConflict(ownership) && ownership.hosts.has(hostId)
+  }
+
+  const bindKnownDescendants = (hostId: string, bareParentId: string): void => {
+    const childrenByParent = hostChildrenByParent.get(hostId)
+    if (childrenByParent === undefined) return
+    const queue = [bareParentId]
+    const visited = new Set<string>(queue)
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      const kids = childrenByParent.get(cur)
+      if (kids === undefined) continue
+      for (const childBareId of kids) {
+        if (visited.has(childBareId)) continue
+        visited.add(childBareId)
+        const childOwnership = sessions.get(childBareId)
+        if (childOwnership !== undefined && !hasOwnershipConflict(childOwnership) && childOwnership.hosts.has(hostId)) {
+          if (childOwnership.boundHostId === undefined) {
+            childOwnership.boundHostId = hostId
+          }
+        }
+        queue.push(childBareId)
+      }
+    }
+  }
+
+  const registerHostSubagent = (hostId: string, rawChildId: string, rawParentId: string): boolean => {
+    const h = hostId.trim()
+    const childBare = bareSessionId(rawChildId.trim())
+    const parentBare = bareSessionId(rawParentId.trim())
+    if (h === '' || childBare === '' || parentBare === '' || childBare === parentBare) return false
+    if (options.resolveHostGateway(h) === undefined) return false
+    const parentOwnership = sessions.get(parentBare)
+    if (parentOwnership === undefined || !parentOwnership.hosts.has(h) || hasOwnershipConflict(parentOwnership)) {
+      return false
+    }
+    const childOwnership = ownershipOf(childBare)
+    childOwnership.hosts.add(h)
+    childOwnership.confirmedHosts.add(h)
+    let childrenByParent = hostChildrenByParent.get(h)
+    if (childrenByParent === undefined) {
+      childrenByParent = new Map()
+      hostChildrenByParent.set(h, childrenByParent)
+    }
+    let kids = childrenByParent.get(parentBare)
+    if (kids === undefined) {
+      kids = new Set()
+      childrenByParent.set(parentBare, kids)
+    }
+    kids.add(childBare)
+    if (
+      parentOwnership.boundHostId === h &&
+      !hasOwnershipConflict(childOwnership) &&
+      (childOwnership.boundHostId === undefined || childOwnership.boundHostId === h)
+    ) {
+      childOwnership.boundHostId = h
+      bindKnownDescendants(h, childBare)
+    }
+    return true
+  }
+
+  const extractSubagentCatalogIds = (val: unknown): string[] => {
+    if (!Array.isArray(val)) return []
+    const ids: string[] = []
+    for (const item of val) {
+      if (!isPlainObject(item) || item['mode'] === 'external') continue
+      const id = nonEmptyString(item['id'])
+      if (id !== undefined) ids.push(id)
+    }
+    return ids
+  }
+
+  const ingestControlBaseline = (hostId: string, frame: Record<string, unknown>): void => {
+    const value = isPlainObject(frame['value']) ? frame['value'] : undefined
+    const projections = isPlainObject(value?.['projections']) ? value['projections'] : undefined
+    if (projections === undefined) return
+    const pairs: Array<{ parentId: string; childId: string }> = []
+    for (const [parentId, block] of Object.entries(projections)) {
+      if (!isPlainObject(block) || !isPlainObject(block['values'])) continue
+      for (const childId of extractSubagentCatalogIds(block['values']['subagentCatalog'])) {
+        pairs.push({ parentId, childId })
+      }
+    }
+    let progressed = true
+    while (progressed) {
+      progressed = false
+      for (const { parentId, childId } of pairs) {
+        const childOwnership = sessions.get(bareSessionId(childId))
+        const alreadyKnown = childOwnership?.hosts.has(hostId) === true
+        const alreadyBound = childOwnership?.boundHostId === hostId
+        if (registerHostSubagent(hostId, childId, parentId)) {
+          const updated = sessions.get(bareSessionId(childId))
+          if ((!alreadyKnown && updated?.hosts.has(hostId)) || (!alreadyBound && updated?.boundHostId === hostId)) {
+            progressed = true
+          }
+        }
+      }
+    }
+  }
+
+  const ingestControlProjection = (hostId: string, sessionId: unknown, changes: readonly unknown[]): void => {
+    const parentId = nonEmptyString(sessionId)
+    if (parentId === undefined) return
+    for (const change of changes) {
+      if (!isPlainObject(change) || change['key'] !== 'subagentCatalog') continue
+      for (const childId of extractSubagentCatalogIds(change['val'])) {
+        registerHostSubagent(hostId, childId, parentId)
+      }
+    }
+  }
+
+  const deliverControlFrame = (frame: unknown): void => {
+    if (typeof options.broadcastControlFrame === 'function') {
+      try {
+        if (options.broadcastControlFrame(frame)) return
+      } catch {
+        // 回落至本地多路复用控制流
+      }
+    }
+    for (const sink of activeControlSinks) {
+      sink.push(frame)
+    }
+  }
+
+  const canForwardStatusForHost = (hostId: string, sessionId: string, gateway: RemoteLiveGatewayLike): boolean => {
+    if (ownsBoundSession(hostId, sessionId, gateway)) return true
+    if (!ownsHostSession(hostId, sessionId, gateway)) return false
+    const bare = bareSessionId(sessionId)
+    const ownership = sessions.get(bare)
+    if (ownership?.boundHostId !== undefined && ownership.boundHostId !== hostId) return false
+    if (options.isLocalSessionId?.(bare) === true) return false
+    return true
+  }
+
+  const recordAndEmitStatus = (
+    hostId: string,
+    rawSessionId: string,
+    running: boolean,
+    source: 'live' | 'seed',
+    gateway: RemoteLiveGatewayLike,
+  ): void => {
+    const sessionId = rawSessionId.trim()
+    const bare = bareSessionId(sessionId)
+    if (bare === '') return
+    if (source === 'seed' && liveStatusObserved.get(hostId)?.has(bare)) return
+    if (source === 'live') {
+      let set = liveStatusObserved.get(hostId)
+      if (set === undefined) {
+        set = new Set()
+        liveStatusObserved.set(hostId, set)
+      }
+      set.add(bare)
+    }
+    let cache = cachedRunning.get(hostId)
+    if (cache === undefined) {
+      cache = new Map()
+      cachedRunning.set(hostId, cache)
+    }
+    const prevRunning = cache.get(bare)?.running
+    cache.set(bare, { rawId: sessionId, running })
+    // 种子快照仅推送正在运行或 true -> false 跳变，禁止对成百上千条空闲会话产生事件风暴
+    if (source === 'seed' && !running && prevRunning !== true) return
+    if (!options.isFullRemoteMode() && canForwardStatusForHost(hostId, sessionId, gateway)) {
+      deliverFrameToLocalClients({ type: 'emit', event: 'api-session/status', args: [sessionId, running] })
+    }
+  }
+
+  const seedHostSessionStates = (hostId: string, items: readonly RemoteHostSessionStateSeed[]): void => {
+    const h = hostId.trim()
+    if (h === '') return
+    const gateway = options.resolveHostGateway(h)
+    if (gateway === undefined) return
+    let progressed = true
+    while (progressed) {
+      progressed = false
+      for (const item of items) {
+        if (item.origin !== 'subagent' || item.parentSessionId === undefined) continue
+        const childBare = bareSessionId(item.sessionId.trim())
+        const prev = sessions.get(childBare)
+        const wasKnown = prev?.hosts.has(h) === true
+        const wasBound = prev?.boundHostId === h
+        if (registerHostSubagent(h, item.sessionId, item.parentSessionId)) {
+          const cur = sessions.get(childBare)
+          if ((!wasKnown && cur?.hosts.has(h)) || (!wasBound && cur?.boundHostId === h)) {
+            progressed = true
+          }
+        }
+      }
+    }
+    for (const item of items) {
+      if (typeof item.running !== 'boolean') continue
+      recordAndEmitStatus(h, item.sessionId, item.running, 'seed', gateway)
+    }
+  }
+
+  const publishBoundSessionStatus = (hostId: string, sessionId: string, running: boolean): void => {
+    const h = hostId.trim()
+    if (h === '') return
+    const gateway = options.resolveHostGateway(h)
+    if (gateway === undefined) return
+    recordAndEmitStatus(h, sessionId, running, 'seed', gateway)
+  }
+
+  const getCachedSessionRunning = (hostId: string, sessionId: string): boolean | undefined => {
+    const h = hostId.trim()
+    const bare = bareSessionId(sessionId.trim())
+    if (h === '' || bare === '') return undefined
+    return cachedRunning.get(h)?.get(bare)?.running
   }
 
   const attachHostEvents = (hostId: string): void => {
@@ -388,6 +633,47 @@ export function createSessionScopedTypertRouter(
           if (fType === 'ready') {
             if (typeof frame['clientId'] === 'string' && frame['clientId'] !== '') {
               remoteClientId = frame['clientId']
+            }
+            continue
+          }
+          if (fType === 'emit') {
+            if (options.isFullRemoteMode()) continue
+            const evName = nonEmptyString(frame['event'])
+            const evArgs = Array.isArray(frame['args']) ? frame['args'] : undefined
+            if (evName === undefined || evArgs === undefined) continue
+            if (evName === 'api-session/added') {
+              const summary = isPlainObject(evArgs[0]) ? evArgs[0] : undefined
+              const childId = nonEmptyString(summary?.['sessionId'])
+              const parentId = nonEmptyString(summary?.['parentSessionId'])
+              if (summary?.['origin'] === 'subagent' && childId !== undefined && parentId !== undefined) {
+                if (registerHostSubagent(h, childId, parentId) && summary['running'] === true) {
+                  recordAndEmitStatus(h, childId, true, 'live', remoteGw)
+                }
+              }
+              continue
+            }
+            if (evName === 'api-session/status') {
+              const sid = nonEmptyString(evArgs[0])
+              if (sid !== undefined && typeof evArgs[1] === 'boolean') {
+                recordAndEmitStatus(h, sid, evArgs[1], 'live', remoteGw)
+              }
+              continue
+            }
+            if (evName === 'api-session/activity') {
+              const sid = nonEmptyString(evArgs[0])
+              if (sid !== undefined && ownsBoundSession(h, sid, remoteGw)) {
+                deliverFrameToLocalClients({ type: 'emit', event: evName, args: evArgs })
+              }
+              continue
+            }
+            if (evName === 'api-session/error' || evName === 'api-session/removed') {
+              const sid = nonEmptyString(evArgs[0])
+              if (sid !== undefined && ownsBoundSession(h, sid, remoteGw)) {
+                if (evName === 'api-session/removed') {
+                  cachedRunning.get(h)?.set(bareSessionId(sid), { rawId: sid, running: false })
+                }
+                deliverFrameToLocalClients({ type: 'emit', event: evName, args: evArgs })
+              }
             }
             continue
           }
@@ -433,7 +719,7 @@ export function createSessionScopedTypertRouter(
       }
     })()
 
-    // 同步桥接远端 session/control 投影增量帧（modelSelection / title / permissionPreset 等），过滤远端 baseline
+    // 同步桥接远端 session/control 投影增量帧（modelSelection / title / permissionPreset / subagentCatalog 等），过滤远端 baseline
     void (async () => {
       try {
         const controlStream = await remoteGw.open!('session/control', { args: {} }, ac.signal)
@@ -441,11 +727,14 @@ export function createSessionScopedTypertRouter(
           if (ac.signal.aborted) break
           if (options.isFullRemoteMode()) continue
           if (!isPlainObject(frame)) continue
-          if (frame['type'] === 'baseline') continue
-          if (!Array.isArray(frame['changes']) || !ownsBoundSession(h, frame['sessionId'], remoteGw)) continue
-          for (const sink of activeControlSinks) {
-            sink.push(frame)
+          if (frame['type'] === 'baseline') {
+            ingestControlBaseline(h, frame)
+            continue
           }
+          if (!Array.isArray(frame['changes'])) continue
+          ingestControlProjection(h, frame['sessionId'], frame['changes'])
+          if (!ownsBoundSession(h, frame['sessionId'], remoteGw)) continue
+          deliverControlFrame(frame)
         }
       } catch {
         // 远端断连或不支持 session/control 时静默退出
@@ -461,6 +750,9 @@ export function createSessionScopedTypertRouter(
     }
     cancelHostPendingEvents(hostId)
     treeSessions.delete(hostId)
+    hostChildrenByParent.delete(hostId)
+    liveStatusObserved.delete(hostId)
+    cachedRunning.delete(hostId)
     for (const [id, ownership] of sessions) {
       ownership.hosts.delete(hostId)
       ownership.confirmedHosts.delete(hostId)
@@ -481,9 +773,19 @@ export function createSessionScopedTypertRouter(
   const resolveHostForPayload = (endpoint: string, payload: unknown): string | undefined => {
     if (options.isFullRemoteMode()) return undefined
     if (isGlobalLocalEndpoint(endpoint)) return undefined
-    const { sessionId, workspaceId } = extractRoutingIds(payload)
+    const { sessionId, parentSessionId, workspaceId } = extractRoutingIds(payload)
     if (sessionId !== undefined) {
-      const ownership = sessions.get(bareSessionId(sessionId))
+      let ownership = sessions.get(bareSessionId(sessionId))
+      if (ownership?.boundHostId === undefined && parentSessionId !== undefined) {
+        const parentOwnership = sessions.get(bareSessionId(parentSessionId))
+        if (parentOwnership?.boundHostId !== undefined) {
+          const parentHostId = parentOwnership.boundHostId
+          const parentError = boundSessionError(parentHostId, parentOwnership)
+          if (parentError !== undefined) throw new Error(parentError)
+          registerHostSubagent(parentHostId, sessionId, parentSessionId)
+          ownership = sessions.get(bareSessionId(sessionId))
+        }
+      }
       if (ownership?.boundHostId === undefined) return undefined
       const hostId = ownership.boundHostId
       const bindingError = boundSessionError(hostId, ownership)
@@ -668,7 +970,28 @@ export function createSessionScopedTypertRouter(
                 const rawSignal = is5Arg ? arg4 : arg2
                 const signal = rawSignal instanceof AbortSignal ? rawSignal : new AbortController().signal
                 const uplink = is5Arg ? arg2 : undefined
-                return remoteGw.open(ep, payload, signal, uplink)
+                const opened = await remoteGw.open(ep, payload, signal, uplink)
+                if (ep === 'session/follow') {
+                  const { sessionId: followSid } = extractRoutingIds(payload)
+                  if (followSid !== undefined) {
+                    const bare = bareSessionId(followSid)
+                    const cached = cachedRunning.get(hostId)?.get(bare)
+                    if (cached?.running === true) {
+                      queueMicrotask(() => {
+                        if (options.isFullRemoteMode()) return
+                        const latest = cachedRunning.get(hostId)?.get(bare)
+                        if (latest?.running === true) {
+                          deliverFrameToLocalClients({
+                            type: 'emit',
+                            event: 'api-session/status',
+                            args: [followSid, true],
+                          })
+                        }
+                      })
+                    }
+                  }
+                }
+                return opened
               }
               throw new Error('远端网关不支持该流')
             }
@@ -699,6 +1022,9 @@ export function createSessionScopedTypertRouter(
     hasHostSession: (hostId, sessionId) => sessions.get(bareSessionId(sessionId))?.hosts.has(hostId) === true,
     confirmHostSession,
     bindWorkspace,
+    seedHostSessionStates,
+    publishBoundSessionStatus,
+    getCachedSessionRunning,
     attachHostEvents,
     unbindHost,
     resolveHostForPayload,

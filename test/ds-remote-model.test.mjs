@@ -17,6 +17,7 @@ import {
   parseRemoteSessionRecords,
   pinRemoteHost,
   remoteSessionNeedsSync,
+  remoteSessionRunning,
   resolveRemoteSessionDisplayTitle,
   savePinnedRemoteHosts,
   togglePinnedHostCollapsed,
@@ -1252,4 +1253,148 @@ test('only subagents are hidden or counted in an ancestor capsule', () => {
   assert.deepEqual(project.flatSessions.map(({ sessionId, runningSubagents }) => [sessionId, runningSubagents]), [
     ['parent', 2], ['fork', 1], ['legacy', undefined],
   ])
+})
+
+test('ds-remote-model: remoteSessionRunning 与 remoteSessionNeedsSync 将运行中的子代理视为工作中', () => {
+  assert.equal(remoteSessionRunning({ sessionId: 's1', running: false, runningSubagents: 1 }), true)
+  assert.equal(remoteSessionRunning({ sessionId: 's2', running: false, runningSubagents: 0 }), false)
+  assert.equal(remoteSessionRunning({ sessionId: 's3', running: false }), false)
+  assert.equal(remoteSessionRunning({ sessionId: 's4', running: true }), true)
+
+  const hostState = {
+    phase: 'connected',
+    projects: [],
+    ungrouped: [
+      { sessionId: 'session-sub-only', title: '有子代理在跑', blank: false, running: false, runningSubagents: 1, updatedAt: 100 },
+    ],
+  }
+  assert.equal(remoteSessionNeedsSync(hostState, 'session-sub-only'), true)
+})
+
+test('ds-remote-model: prepareForNativeOpen 首次打开运行中远端会话时调用 inst.handleRunning，但不覆盖已打开活作用域', () => {
+  const runningCalls = []
+  let instRunning = false
+  const scopes = new Map()
+  let state = { ids: [], byId: {} }
+  const inst = {
+    handleBlank() {},
+    handleRunning(v) {
+      runningCalls.push(v)
+      instRunning = v
+    },
+    getSnapshot: () => ({ running: instRunning, blank: false }),
+  }
+  const sessionSvc = {
+    scopes,
+    list: { getSnapshot: () => state, set: (next) => { state = next } },
+    manager: { get: () => inst },
+  }
+
+  const projector = createRemoteSessionProjector()
+  // 1. 首次打开（不在 scopes 中）且远端正在运行 → 立即同步 handleRunning(true)
+  projector.prepareForNativeOpen(sessionSvc, 'session-r-run', { hostId: 'mbp', running: true, blank: false })
+  assert.deepEqual(runningCalls, [true])
+  assert.equal(instRunning, true)
+
+  // 2. 已进入活作用域（scopes.has 为 true）→ 再次 prepareForNativeOpen 传入过期 false 不得覆盖活实例
+  scopes.set('session-r-run', { session: inst })
+  projector.prepareForNativeOpen(sessionSvc, 'session-r-run', { hostId: 'mbp', running: false, blank: false })
+  assert.deepEqual(runningCalls, [true])
+  assert.equal(instRunning, true)
+
+  projector.dispose()
+})
+
+test('ds-remote-model: applyRemoteLiveSessions 结合 liveStatus 与 liveProjectionsBySession 实时同步主会话与子代理运行态', () => {
+  const projects = [
+    {
+      key: '/repo/.git',
+      isGit: true,
+      title: 'Repo',
+      mainPath: '/repo',
+      worktrees: [
+        {
+          path: '/repo',
+          branch: 'feature/one-anker',
+          isMain: false,
+          exists: true,
+          title: 'feature/one-anker',
+          sessions: [
+            { sessionId: 'session-p1', title: '为 security 适配 iosSimulator', updatedAt: 100, running: false, runningSubagents: 1, blank: false },
+            { sessionId: 'session-p2', title: '未打开的远端会话', updatedAt: 90, running: false, blank: false },
+          ],
+        },
+      ],
+      history: [],
+      flatSessions: [],
+    },
+  ]
+
+  // 场景 1：父会话自身 running:false（已打开、runningAuthoritative:true），但仍有 1 个运行中子代理
+  // 侧栏父行不得被覆写为 running:false！
+  const liveById = {
+    'session-p1': { id: 'session-p1', running: false, runningAuthoritative: true, blank: false, updatedAt: 100 },
+  }
+  const liveStatus = new Map([
+    ['session-p1', { running: false, completionUnread: false }],
+    ['session-sub-1', { running: true }],
+    ['session-p2', { running: true }],
+  ])
+  const liveProjections = {
+    'session-p1': { values: { subagentCatalog: [{ id: 'session-sub-1', mode: 'continuable' }] } },
+  }
+
+  const patched = applyRemoteLiveSessions(projects, [], liveById, liveStatus, liveProjections)
+  const [p1, p2] = patched.projects[0].worktrees[0].sessions
+  assert.equal(p1.running, true, '父会话空闲但子代理仍在工作时，父行 running 必须保持 true')
+  assert.equal(p1.runningSubagents, 1)
+  assert.equal(p2.running, true, '未打开的远端会话也应通过 liveStatus 实时变更为 running:true')
+
+  // 场景 2：子代理结束工作（session-sub-1 -> false），父行随之恢复 idle 且清除 runningSubagents
+  const finishedStatus = new Map([
+    ['session-p1', { running: false, completionUnread: true }],
+    ['session-sub-1', { running: false }],
+    ['session-p2', { running: false, pendingInteraction: { kind: 'approval' } }],
+  ])
+  const afterDone = applyRemoteLiveSessions(patched.projects, [], liveById, finishedStatus, liveProjections)
+  const [p1Done, p2Done] = afterDone.projects[0].worktrees[0].sessions
+  assert.equal(p1Done.running, false)
+  assert.equal(p1Done.runningSubagents, undefined)
+  assert.equal(p1Done.completed, true)
+  assert.equal(p2Done.running, false)
+  assert.equal(p2Done.pendingInteraction, 'approval')
+})
+
+test('ds-remote-model: applyRemoteLiveSessions 在大量远端与无关本地会话下保持 O(N) 且原引用不变', () => {
+  const remoteSessions = Array.from({ length: 300 }, (_, i) => ({
+    sessionId: `remote-s-${i}`,
+    title: `Task ${i}`,
+    updatedAt: 1000 + i,
+    lastActivityAt: 1000 + i,
+    running: false,
+    blank: false,
+  }))
+  const projects = [{
+    key: '/repo/.git',
+    isGit: true,
+    title: 'Repo',
+    mainPath: '/repo',
+    worktrees: [{ path: '/repo', branch: 'main', isMain: true, exists: true, title: 'main', sessions: remoteSessions }],
+    history: [],
+    flatSessions: [],
+  }]
+  const localById = Object.fromEntries(
+    Array.from({ length: 400 }, (_, i) => [`local-${i}`, { id: `local-${i}`, running: false, blank: false, updatedAt: i }]),
+  )
+  const localStatus = new Map(Array.from({ length: 400 }, (_, i) => [`local-${i}`, { running: false }]))
+  const localProjections = Object.fromEntries(
+    Array.from({ length: 100 }, (_, i) => [`local-${i}`, { values: { title: `Local ${i}` } }]),
+  )
+
+  const t0 = performance.now()
+  const res = applyRemoteLiveSessions(projects, [], localById, localStatus, localProjections)
+  const elapsed = performance.now() - t0
+
+  assert.equal(res.projects, projects, '无相关变更时必须保留原引用')
+  assert.ok(elapsed < 50, `applyRemoteLiveSessions 耗时应远低于 50ms，实测 ${elapsed.toFixed(2)}ms`)
 })

@@ -2829,6 +2829,8 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
         searchQuery: query,
         activeSessionId: currentSessionId,
         liveSessionsById: sessionsSnapshot?.byId as Readonly<Record<string, Record<string, unknown>>> | undefined,
+        sessionStatus: sessionStatus instanceof Map ? sessionStatus : undefined,
+        liveProjectionsBySession: (sessionsSnapshot as { projectionsBySession?: Readonly<Record<string, { readonly values?: Readonly<Record<string, unknown>> } | undefined>> } | undefined)?.projectionsBySession,
         onOpenNativeRemoteSession: (target: RemoteSessionTarget) => {
           sharedRemoteViewStore.setActive(null)
           try { bridge?.closeRemotePanel?.() } catch { /* 忽略面板切换异常 */ }
@@ -3041,6 +3043,8 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
       searchQuery: query,
       activeSessionId: currentSessionId,
       liveSessionsById: sessionsSnapshot?.byId as Readonly<Record<string, Record<string, unknown>>> | undefined,
+      sessionStatus: sessionStatus instanceof Map ? sessionStatus : undefined,
+      liveProjectionsBySession: (sessionsSnapshot as { projectionsBySession?: Readonly<Record<string, { readonly values?: Readonly<Record<string, unknown>> } | undefined>> } | undefined)?.projectionsBySession,
       onOpenNativeRemoteSession: (target: RemoteSessionTarget) => {
         sharedRemoteViewStore.setActive(null)
         try { bridge?.closeRemotePanel?.() } catch { /* 忽略面板切换异常 */ }

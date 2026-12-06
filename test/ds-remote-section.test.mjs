@@ -1952,3 +1952,103 @@ test('a picker response superseded by a focus refresh keeps fresh hosts and clea
   assert.ok(nodes.some(node => JSON.stringify(node.props.children ?? null).includes('Fresh Host')), 'the stale picker response must not replace the newer hosts')
   assert.equal(nodes.some(node => JSON.stringify(node.props.children ?? null).includes('Stale Host')), false)
 })
+
+test('remote session with only running subagents shows ongoing dot and highlights worktree and project', async t => {
+  const wt = {
+    path: '/repo/wt-1',
+    branch: 'feature/one-anker',
+    isMain: false,
+    exists: true,
+    workspaceId: 'ws-wt-1',
+    title: 'ESIotKit',
+    sessions: [
+      { ...session, sessionId: 'sess-sub-only', title: '为 security 适配 iosSimulator', running: false, runningSubagents: 1, updatedAt: 1000 },
+    ],
+  }
+  const proj = {
+    ...gitProject,
+    key: '/repo/.git',
+    title: 'ESIotKit',
+    mainPath: '/repo',
+    worktrees: [wt],
+    flatSessions: [],
+    history: [],
+  }
+  const state = {
+    ...connected,
+    projects: [proj],
+    workspaces: [{ backend: 'harness', workspaceId: 'ws-wt-1', path: '/repo/wt-1', title: 'ESIotKit' }],
+    workspaceByPath: { '/repo/wt-1': 'ws-wt-1' },
+  }
+  let openedTarget
+  const props = {
+    onOpenNativeRemoteSession: target => { openedTarget = target },
+  }
+  const app = setup({
+    hostStates: { [hostId]: state },
+    props,
+    respond: route => route === '/session/bind' ? { ok: true, nativeRouting: true, running: false } : { ok: true },
+  })
+  t.after(() => app.dispose())
+
+  // 展开项目与 worktree
+  row(await app.settle(), proj.mainPath).props.onClick()
+  row(app.render(), wt.path).props.onClick()
+  const nodes = app.render()
+
+  // 会话左侧应显示 ongoing（而非 idle），右侧仍显示子代理数 1
+  const sessionRow = row(nodes, '为 security 适配 iosSimulator')
+  const stateDot = find(nodes, n => n.props?.title === 'a11y.runningTask')
+  assert.ok(stateDot, '仅子代理工作时会话左侧必须显示运行中状态点')
+  assert.ok(JSON.stringify(sessionRow).includes('a11y.subagents'))
+
+  // 所属项目与 worktree 图标应带运行中高亮样式（var(--dsw-alias-state-business-primary...)）
+  const projRow = row(nodes, proj.mainPath)
+  const wtRow = row(nodes, wt.path)
+  assert.ok(JSON.stringify(projRow).includes('--dsw-alias-state-business-primary'), '项目行图标应高亮')
+  assert.ok(JSON.stringify(wtRow).includes('--dsw-alias-state-business-primary'), 'worktree 行图标应高亮')
+
+  // 点击打开时，应采用 /session/bind 返回的权威 running: false（不把仅子代理工作误传给主会话停止按钮）
+  sessionRow.props.onClick()
+  await app.settle()
+  assert.equal(openedTarget?.running, false)
+})
+
+test('live sessionStatus and liveProjectionsBySession update remote running dot in real time and bind returns authoritative running', async t => {
+  const rows = [
+    { ...session, sessionId: 'sess-live-1', title: '实时工作会话', running: false, updatedAt: 1000 },
+  ]
+  const state = { ...connected, projects: [{ ...project, flatSessions: rows }] }
+  let openedTarget
+  const props = {
+    sessionStatus: new Map(),
+    liveProjectionsBySession: {},
+    onOpenNativeRemoteSession: target => { openedTarget = target },
+  }
+  const app = setup({
+    hostStates: { [hostId]: state },
+    props,
+    respond: route => route === '/session/bind' ? { ok: true, nativeRouting: true, running: true } : { ok: true },
+  })
+  t.after(() => app.dispose())
+
+  row(await app.settle(), workspace.path).props.onClick()
+  // 初始空闲，无运行中状态点
+  assert.equal(app.render().some(n => n.props?.title === 'a11y.runningTask'), false)
+
+  // 通过 live sessionStatus 推送子代理运行中 → 会话左侧立即亮起运行中图标并显示子代理数 1
+  props.liveProjectionsBySession = {
+    'sess-live-1': { values: { subagentCatalog: [{ id: 'sess-sub-9', mode: 'continuable' }] } },
+  }
+  props.sessionStatus = new Map([
+    ['sess-live-1', { running: false }],
+    ['sess-sub-9', { running: true }],
+  ])
+  const liveNodes = await app.settle()
+  assert.equal(liveNodes.some(n => n.props?.title === 'a11y.runningTask'), true, '子代理实时运行应立即点亮会话左侧运行图标')
+
+  // 点击打开时，/session/bind 返回 running: true → onOpenNativeRemoteSession 收到权威 running: true
+  row(liveNodes, '实时工作会话').props.onClick()
+  await app.settle()
+  assert.equal(openedTarget?.running, true)
+})

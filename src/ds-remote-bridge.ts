@@ -13,6 +13,7 @@ import {
   createSessionScopedTypertRouter,
   forkSessionId,
   type HostTypertGatewayMutable,
+  type RemoteHostSessionStateSeed,
   type RemoteLiveGatewayLike,
   type SessionScopedTypertRouter,
 } from './ds-remote-router.js'
@@ -208,6 +209,7 @@ interface InternalHostState {
   treeVersion?: number
   liveRemote?: DsRemoteToolRemoteHandle
   liveGateway?: RemoteLiveGatewayLike
+  seededCatalogGateway?: RemoteLiveGatewayLike
   unsubClose?: () => void
 }
 
@@ -428,6 +430,7 @@ export interface DsRemoteHostManager {
     nativeRouting: boolean
     routerReady?: boolean
     hasLiveGateway?: boolean
+    running?: boolean
     code?: DsRemoteErrorCode
     message?: string
   }>
@@ -689,6 +692,19 @@ function updateHostSessionRows(
   }))
 }
 
+async function invokePassiveGatewayRead(
+  gateway: RemoteLiveGatewayLike | undefined,
+  endpoint: string,
+  args: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<unknown> {
+  if (typeof gateway?.invoke === 'function') {
+    const [namespace, method] = endpoint.split('/')
+    return unwrapGatewayReply(await gateway.invoke({ namespace: namespace!, method: method!, args, signal }), false)
+  }
+  return invokeLiveGateway(gateway, endpoint, args, signal)
+}
+
 async function readSessionCatalog(gateway: RemoteLiveGatewayLike, signal: AbortSignal): Promise<unknown> {
   try {
     return await invokeLiveGateway(gateway, 'session/list', { _request: {} }, signal)
@@ -702,6 +718,57 @@ async function readSessionCatalog(gateway: RemoteLiveGatewayLike, signal: AbortS
     }
     return undefined
   }
+}
+
+async function readPassiveSessionCatalog(gateway: RemoteLiveGatewayLike, signal: AbortSignal): Promise<unknown> {
+  try {
+    return await invokePassiveGatewayRead(gateway, 'session/list', { _request: {} }, signal)
+  } catch {
+    if (!signal.aborted) {
+      try {
+        return await invokePassiveGatewayRead(gateway, 'session/list', { request: {} }, signal)
+      } catch {
+        // 旧网关可能不提供 session/list。
+      }
+    }
+    return undefined
+  }
+}
+
+async function readSessionOwnRunning(
+  gateway: RemoteLiveGatewayLike | undefined,
+  sessionId: string,
+  signal: AbortSignal,
+): Promise<boolean | undefined> {
+  if (gateway === undefined || signal.aborted) return undefined
+  try {
+    const raw = await invokePassiveGatewayRead(gateway, 'session/state', { request: { sessionId } }, signal)
+    const rec = asRecord(raw)
+    return typeof rec?.['running'] === 'boolean' ? rec['running'] : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function catalogToSessionStateSeeds(catalog: unknown): RemoteHostSessionStateSeed[] {
+  const seeds: RemoteHostSessionStateSeed[] = []
+  for (const row of sessionCatalogItems(catalog)) {
+    const sessionId = typeof row['sessionId'] === 'string' && row['sessionId'].trim() !== '' ? row['sessionId'].trim() : undefined
+    if (sessionId === undefined) continue
+    const origin = typeof row['origin'] === 'string' && row['origin'].trim() !== '' ? row['origin'].trim() : undefined
+    const parentSessionId =
+      typeof row['parentSessionId'] === 'string' && row['parentSessionId'].trim() !== ''
+        ? row['parentSessionId'].trim()
+        : undefined
+    const running = typeof row['running'] === 'boolean' ? row['running'] : undefined
+    seeds.push({
+      sessionId,
+      ...(origin !== undefined ? { origin } : {}),
+      ...(parentSessionId !== undefined ? { parentSessionId } : {}),
+      ...(running !== undefined ? { running } : {}),
+    })
+  }
+  return seeds
 }
 
 function hostWorkspacePaths(st: InternalHostState, workspaceId: string): Set<string> {
@@ -790,6 +857,31 @@ export function createDsRemoteHostManager(
   const states = new Map<string, InternalHostState>()
   let connectionGen = 0
 
+  const resolveHostService = (name: string): unknown => {
+    const readFrom = (targetCtx: unknown): unknown => {
+      if (targetCtx === null || typeof targetCtx !== 'object') return undefined
+      const rec = targetCtx as { get?: (key: string, strict?: boolean) => unknown } & Record<string, unknown>
+      try {
+        if (typeof rec.get === 'function') {
+          const direct = rec.get.call(targetCtx, name)
+          if (direct !== undefined) return direct
+          if (rec.get.length >= 2) {
+            const nonStrict = rec.get.call(targetCtx, name, false)
+            if (nonStrict !== undefined) return nonStrict
+          }
+        }
+      } catch {
+        // 忽略并尝试属性兜底
+      }
+      return rec[name]
+    }
+    const direct = readFrom(ctx)
+    if (direct !== undefined) return direct
+    const root = (ctx as unknown as { root?: unknown }).root
+    if (root !== undefined && root !== ctx) return readFrom(root)
+    return undefined
+  }
+
   const router: SessionScopedTypertRouter = createSessionScopedTypertRouter({
     isFullRemoteMode: () => readGlobalMode(getDsRemoteClient(ctx)).globalMode === 'remote',
     resolveHostGateway: (hostId) => {
@@ -798,7 +890,70 @@ export function createDsRemoteHostManager(
         ? st.liveGateway
         : undefined
     },
+    isLocalSessionId: (bareId) => {
+      const sessions = resolveHostService('sessions') as { get?: (id: string) => unknown } | undefined
+      if (typeof sessions?.get !== 'function') return false
+      try {
+        return sessions.get(bareId) !== undefined || sessions.get(`session-${bareId}`) !== undefined
+      } catch {
+        return false
+      }
+    },
+    broadcastControlFrame: (frame) => {
+      const ctrl = resolveHostService('sessionController') as
+        | { controlState?: { streams?: { size?: number }; broadcast?: (f: unknown) => void } }
+        | undefined
+      const cs = ctrl?.controlState
+      if (typeof cs?.broadcast !== 'function') return false
+      if (typeof cs.streams?.size === 'number' && cs.streams.size === 0) return false
+      try {
+        cs.broadcast(frame)
+        return true
+      } catch {
+        return false
+      }
+    },
   })
+
+  const seedHostCatalogStates = (
+    hostId: string,
+    st: InternalHostState,
+    gateway: RemoteLiveGatewayLike | undefined,
+    lifetimeSignal: AbortSignal | undefined,
+  ): void => {
+    if (gateway === undefined || lifetimeSignal === undefined || lifetimeSignal.aborted) return
+    if (st.seededCatalogGateway === gateway) return
+    st.seededCatalogGateway = gateway
+    const scoped = createScopedSignal(lifetimeSignal, 10_000)
+    void readPassiveSessionCatalog(gateway, scoped.signal)
+      .then((catalog) => {
+        if (scoped.signal.aborted || catalog === undefined) return
+        const seeds = catalogToSessionStateSeeds(catalog)
+        if (seeds.length > 0) router.seedHostSessionStates(hostId, seeds)
+      })
+      .catch(() => {
+        if (st.seededCatalogGateway === gateway) delete st.seededCatalogGateway
+      })
+      .finally(() => { scoped.cleanup() })
+  }
+
+  const refreshBoundSessionRunningAsync = (
+    hostId: string,
+    sessionId: string,
+    gateway: RemoteLiveGatewayLike,
+    lifetimeSignal: AbortSignal,
+  ): void => {
+    if (lifetimeSignal.aborted) return
+    const scoped = createScopedSignal(lifetimeSignal, 5_000)
+    void readSessionOwnRunning(gateway, sessionId, scoped.signal)
+      .then((running) => {
+        if (!scoped.signal.aborted && typeof running === 'boolean') {
+          router.publishBoundSessionStatus(hostId, sessionId, running)
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => { scoped.cleanup() })
+  }
 
   const resolveTypertGateway = (): HostTypertGatewayMutable | undefined => {
     const readFrom = (targetCtx: unknown): HostTypertGatewayMutable | undefined => {
@@ -901,6 +1056,7 @@ export function createDsRemoteHostManager(
     const remote = st.liveRemote
     delete st.liveRemote
     delete st.liveGateway
+    delete st.seededCatalogGateway
     router.unbindHost(hostId)
     if (typeof remote?.client?.close === 'function') {
       void remote.client.close().catch(() => undefined)
@@ -1420,8 +1576,22 @@ export function createDsRemoteHostManager(
         const bindingError = router.bindSession(hostId, sessionId, workspaceId)
         if (bindingError !== undefined) throw new Error(bindingError)
         const nativeRouting = canRouteNatively(gateway)
-        if (nativeRouting) router.attachHostEvents(hostId)
-        return { ok: true, nativeRouting, routerReady: installedGateway !== undefined, hasLiveGateway: true }
+        let running: boolean | undefined
+        if (nativeRouting) {
+          router.attachHostEvents(hostId)
+          running = router.getCachedSessionRunning(hostId, sessionId)
+          if (running === undefined && gateway !== undefined) {
+            refreshBoundSessionRunningAsync(hostId, sessionId, gateway, lifetime.signal)
+          }
+          seedHostCatalogStates(hostId, st, gateway, lifetime.signal)
+        }
+        return {
+          ok: true,
+          nativeRouting,
+          routerReady: installedGateway !== undefined,
+          hasLiveGateway: true,
+          ...(typeof running === 'boolean' ? { running } : {}),
+        }
       } catch (error) {
         const { code, message } = classifyRemoteError(error)
         return { ok: false, nativeRouting: false, code, message }
