@@ -72,3 +72,10 @@
 
 - **完成情况**：已完成工作态识别修复与切换性能回归修复，全部构建与 843 项单测通过。
 - **生效方式**：需重启本地 DSH（或重载 `dsh-worktree-groups` 插件）并刷新页面后生效。
+
+## 7. v0.3.5 发布记录
+
+- **版本**：`package.json` 与 `package-lock.json` 根版本更新至 `0.3.5`。
+- **发布前验证**：`npm run typecheck`、`npm run build`、`npm test`（843 项：839 通过、4 跳过、0 失败）、`npm pack --dry-run`（96 个文件，423.1 kB 压缩 / 1.8 MB 解包）及 `git diff --check` 均退出码 **0**。
+- **提交、标签与推送**：已完成。发布提交 `997f9055ac0957af8cd8418560dc28d64269debb` 与标签 `v0.3.5` 均已推送至 `origin`，`git ls-remote --tags origin v0.3.5` 核验一致。
+- **npm 发布状态**：受阻于 npm 认证未就绪（`npm whoami` 返回 `E401 Unauthorized`，`npm publish` 返回 `E404 Not Found` / 无发布权限）。当前 npm 线上版本仍为 `0.3.4`，需由用户在终端完成 `npm login` 后执行 `npm publish`。
