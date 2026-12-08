@@ -793,6 +793,15 @@ function fallbackWorkspaceIdForProject(proj: ProjectNode, workspaceByPath?: Reco
   return ''
 }
 
+function primaryWorkspaceIdForProject(proj: ProjectNode, workspaceByPath?: Record<string, string>): string | undefined {
+  if (proj.key.startsWith('ws:')) return proj.key.slice('ws:'.length)
+  if (proj.mainPath !== undefined && workspaceByPath?.[proj.mainPath]) return workspaceByPath[proj.mainPath]
+  const registered = proj.worktrees
+    .map(wt => ({ isMain: wt.isMain, id: wt.workspaceId ?? workspaceByPath?.[wt.path] }))
+    .filter((entry): entry is { isMain: boolean; id: string } => typeof entry.id === 'string' && entry.id !== '')
+  return registered.find(entry => entry.isMain)?.id ?? (registered.length === 1 ? registered[0]?.id : undefined)
+}
+
 function pathForProject(proj: ProjectNode & { repoPath?: string; path?: string }, rt: HostRuntimeState, workspaceId: string): string | undefined {
   const workspacePath = rt.workspaces.find(ws => ws.backend === 'harness' && ws.workspaceId === workspaceId)?.path
   const indexedPath = Object.keys(rt.workspaceByPath ?? {}).find(path => rt.workspaceByPath?.[path] === workspaceId)
@@ -873,7 +882,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   const actionInFlight = useRef(new Set<string>())
   const [removeWorktree, setRemoveWorktree] = useState<Extract<RemoteMenuTarget, { kind: 'worktree' }> | null>(null)
   const [createWorktree, setCreateWorktree] = useState<Extract<RemoteMenuTarget, { kind: 'project' }> | null>(null)
-  const [rename, setRename] = useState<Extract<RemoteMenuTarget, { kind: 'workspace' | 'worktree' | 'session' }> | null>(null)
+  const [rename, setRename] = useState<Extract<RemoteMenuTarget, { kind: 'project' | 'workspace' | 'worktree' | 'session' }> | null>(null)
   const [routeDiscovery, setRouteDiscovery] = useState<RouteDiscovery>({ kind: 'unknown' })
   const routeDiscoveryRef = useRef(routeDiscovery)
   const connectedActionsSeen = useRef(false)
@@ -1844,7 +1853,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         break
       case 'sessionCreate': void createSession(target); break
       case 'workspaceRename':
-        if (target.kind === 'worktree' || target.kind === 'workspace') setRename(target)
+        if ((target.kind === 'project' || target.kind === 'worktree' || target.kind === 'workspace') && target.workspaceId) setRename(target)
         break
       case 'sessionRename':
         if (target.kind === 'session') setRename(target)
@@ -2208,8 +2217,9 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
               const projFallbackWsId = fallbackWorkspaceIdForProject(proj, rt.workspaceByPath)
               const projectPath = pathForProject(proj, rt, proj.isGit ? '' : projFallbackWsId)
               const hasRunning = projectHasRunning(proj)
+              const projRenameWsId = primaryWorkspaceIdForProject(proj, rt.workspaceByPath)
               const target: RemoteMenuTarget = proj.isGit
-                ? { kind: 'project', hostId: host.hostId, projectKey: proj.key, path: projectPath, title: proj.title }
+                ? { kind: 'project', hostId: host.hostId, projectKey: proj.key, ...(projRenameWsId ? { workspaceId: projRenameWsId } : {}), path: projectPath, title: proj.title }
                 : { kind: 'workspace', hostId: host.hostId, backend: 'harness', projectKey: proj.key, workspaceId: projFallbackWsId, path: projectPath, title: proj.title }
 
               bodyRows.push(
@@ -2451,6 +2461,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
           setRename(null)
           const isSession = rename.kind === 'session'
           const id = isSession ? rename.sessionId : rename.workspaceId
+          if (!id) return
           await performAction(rename.hostId, 'rename:' + (isSession ? 'session:' : 'workspace:') + id, async () => {
             requireSuccess(await writeMutation(
               rename.hostId,
@@ -2461,6 +2472,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
                   ? sessionsInSnapshot(snapshot).some(session => sameSessionId(session.sessionId, id) && session.title === title)
                   : snapshot.workspaces.some(workspace => workspace.backend === 'harness' && workspace.workspaceId === id && workspace.title === title) ||
                     snapshot.projects?.some(project => (project.key === 'ws:' + id && project.title === title) ||
+                      (rename.kind === 'project' && project.key === rename.projectKey && project.title === title) ||
                       project.worktrees.some(worktree => (worktree.workspaceId ?? snapshot.workspaceByPath?.[worktree.path]) === id && worktree.title === title))
                 if (confirmed) return { ok: true }
               } },

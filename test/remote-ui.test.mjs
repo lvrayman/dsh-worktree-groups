@@ -626,3 +626,110 @@ test('2026-12-06/wiring sidebar.tsx 将远程最近快照接入 treeInput 并委
   assert.match(source, /remoteRecentActionsRef\.current\?\.openSession\(/, 'ds-remote 最近行点击必须委托给 remoteRecentActionsRef.openSession')
   assert.match(source, /remoteRecentActionsRef\.current\?\.openSessionMenu\(/, 'ds-remote 最近行右键必须委托给 remoteRecentActionsRef.openSessionMenu')
 })
+
+test('2026-12-08/AC1-AC2 client › Git 项目顶层行右键菜单按主工作区 / 唯一工作区口径显示「重命名工作区」', async () => {
+  const { buildTreeView, buildMenuItems } = await loadSidebarModule()
+
+  const tree = {
+    projects: [
+      {
+        // 主 worktree 已注册（即使不在数组首位也优先命中主 worktree）
+        key: '/local/Multi/.git',
+        isGit: true,
+        title: 'Multi',
+        mainPath: '/local/Multi',
+        worktrees: [
+          { path: '/local/Multi-feat', branch: 'feat', isMain: false, exists: true, workspaceId: 'ws-feat', title: 'feat', sessions: [] },
+          { path: '/local/Multi', branch: 'main', isMain: true, exists: true, workspaceId: 'ws-main', title: 'main', sessions: [] },
+        ],
+        history: [],
+        flatSessions: [],
+      },
+      {
+        // 主 worktree 未注册，但全仓仅有 1 个已注册 worktree ⇒ 唯一归属允许重命名
+        key: '/local/SingleLinked/.git',
+        isGit: true,
+        title: 'SubApp',
+        mainPath: '/local/SingleLinked',
+        worktrees: [
+          { path: '/local/SingleLinked', branch: 'main', isMain: true, exists: true, title: 'main', sessions: [] },
+          { path: '/local/SingleLinked-sub', branch: 'sub', isMain: false, exists: true, workspaceId: 'ws-sub', title: 'sub', sessions: [] },
+        ],
+        history: [],
+        flatSessions: [],
+      },
+      {
+        // 主 worktree 未注册，且存在 2 个已注册关联 worktree ⇒ 归属不唯一，不得在项目行显示重命名
+        key: '/local/Ambiguous/.git',
+        isGit: true,
+        title: 'Ambiguous',
+        mainPath: '/local/Ambiguous',
+        worktrees: [
+          { path: '/local/Ambiguous', branch: 'main', isMain: true, exists: true, title: 'main', sessions: [] },
+          { path: '/local/Ambiguous-a', branch: 'a', isMain: false, exists: true, workspaceId: 'ws-a', title: 'a', sessions: [] },
+          { path: '/local/Ambiguous-b', branch: 'b', isMain: false, exists: true, workspaceId: 'ws-b', title: 'b', sessions: [] },
+        ],
+        history: [],
+        flatSessions: [],
+      },
+      {
+        // 全仓无任何已注册 worktree ⇒ 无 workspaceId，不显示重命名
+        key: '/local/Unregistered/.git',
+        isGit: true,
+        title: 'Unregistered',
+        mainPath: '/local/Unregistered',
+        worktrees: [
+          { path: '/local/Unregistered', branch: 'main', isMain: true, exists: true, title: 'main', sessions: [] },
+        ],
+        history: [],
+        flatSessions: [],
+      },
+    ],
+    ungrouped: [],
+    archivedSessionIds: [],
+  }
+
+  const view = buildTreeView(tree, {
+    projects: tree.projects,
+    ungrouped: [],
+    archivedSessionIds: [],
+    collapsed: new Set(),
+    expandedBuckets: new Set(),
+    searchQuery: '',
+    currentSessionId: undefined,
+  })
+
+  const multiExtra = view.projects.get('p:/local/Multi/.git')
+  assert.equal(multiExtra?.workspaceId, 'ws-main', '多 worktree Git 项目应优先解析主 worktree 的 workspaceId')
+  const multiMenu = buildMenuItems(
+    { kind: 'project', x: 0, y: 0, title: 'Multi', key: 'p:/local/Multi/.git', extra: multiExtra },
+    { orderIsManual: false, t },
+  )
+  assert.equal(multiMenu.some((i) => i.id === 'rename-workspace'), true, '已注册主工作区的 Git 项目行必须包含「重命名工作区」')
+  assert.equal(multiMenu.some((i) => i.id === 'new-worktree'), true, 'Git 项目行仍保留「新建 worktree」')
+  assert.equal(multiMenu.some((i) => i.id === 'archive-workspace'), true, 'Git 项目行仍保留「归档工作空间」')
+
+  const singleLinkedExtra = view.projects.get('p:/local/SingleLinked/.git')
+  assert.equal(singleLinkedExtra?.workspaceId, 'ws-sub', '主 worktree 未注册且仅有唯一已注册 worktree 时应取该唯一 workspaceId')
+  const singleLinkedMenu = buildMenuItems(
+    { kind: 'project', x: 0, y: 0, title: 'SubApp', key: 'p:/local/SingleLinked/.git', extra: singleLinkedExtra },
+    { orderIsManual: false, t },
+  )
+  assert.equal(singleLinkedMenu.some((i) => i.id === 'rename-workspace'), true, '唯一已注册 worktree 的 Git 项目行应包含「重命名工作区」')
+
+  const ambiguousExtra = view.projects.get('p:/local/Ambiguous/.git')
+  assert.equal(ambiguousExtra?.workspaceId, undefined, '主 worktree 未注册且存在多个关联已注册 worktree 时 workspaceId 必须为 undefined')
+  const ambiguousMenu = buildMenuItems(
+    { kind: 'project', x: 0, y: 0, title: 'Ambiguous', key: 'p:/local/Ambiguous/.git', extra: ambiguousExtra },
+    { orderIsManual: false, t },
+  )
+  assert.equal(ambiguousMenu.some((i) => i.id === 'rename-workspace'), false, '归属不唯一时不得在项目行显示「重命名工作区」')
+
+  const unregExtra = view.projects.get('p:/local/Unregistered/.git')
+  assert.equal(unregExtra?.workspaceId, undefined, '未注册 Git 项目 workspaceId 必须为 undefined')
+  const unregMenu = buildMenuItems(
+    { kind: 'project', x: 0, y: 0, title: 'Unregistered', key: 'p:/local/Unregistered/.git', extra: unregExtra },
+    { orderIsManual: false, t },
+  )
+  assert.equal(unregMenu.some((i) => i.id === 'rename-workspace'), false, '未注册 Git 项目行不得显示「重命名工作区」')
+})

@@ -3059,13 +3059,9 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
         if (project.isUngrouped) return []
         // git 项目：**只有** `…`。`+`（新建会话）属于 worktree 行 —— 单 worktree 的
         // git 项目现在也有 worktree 子行（D11 2026-09-21 修订），所以项目行不再需要 `+`。
-        // `…` 里只有「新建 worktree」一项（见 MenuLayer）。
-        //
-        // 判据与 MenuLayer 的菜单项**同源**（`isGit && mainPath !== undefined`）：git 项目
-        // 缺 `mainPath` 是理论退化情形（真实数据 9/9 都有），此时菜单会是空的 —— 那种情况下
-        // 不画按钮，而不是画一个点开什么都没有的 `…`。会话入口不受影响（在 worktree 行上）。
+        // `…` 菜单包含「新建 worktree…」「重命名工作区」（已注册主/唯一工作区时）与「归档工作空间」。
         if (project.isGit) {
-          if (project.mainPath === undefined) return []
+          if (project.mainPath === undefined && project.workspaceId === undefined) return []
           return [jsx('button', {
             key: 'more',
             type: 'button',
@@ -3442,9 +3438,12 @@ export function buildMenuItems(
     const extra = target.extra
     const isRemote = extra.remote !== undefined
     const canNewWorktree = !isRemote || remoteCapabilities?.createWorktree === true
-    if (extra.isGit && extra.mainPath !== undefined) {
-      if (canNewWorktree) {
+    if (extra.isGit) {
+      if (extra.mainPath !== undefined && canNewWorktree) {
         items.push({ id: MENU.newWorktree, label: t('worktree.create'), icon: icon('plus') })
+      }
+      if (extra.workspaceId !== undefined) {
+        items.push({ id: MENU.renameWorkspace, label: t('dialog.renameWorkspace'), icon: icon('edit') })
       }
     } else if (extra.workspaceId !== undefined) {
       items.push({ id: MENU.newSession, label: t('menu.newSession'), icon: icon('newChat') })
@@ -3697,9 +3696,16 @@ export function buildTreeView(tree: TreeResponse | null, input: SidebarModelInpu
     const branchPool = project.worktrees
       .map((node) => node.branch)
       .filter((branch): branch is string => typeof branch === 'string' && branch !== '')
-    const firstWorkspaceId =
+    // 项目行可重命名目标 workspaceId（AC2）：
+    // - 非 git 工作区：来自 `ws:<workspaceId>`；
+    // - git 项目：优先主 worktree（`isMain: true`）的已注册 workspaceId；
+    //   若主 worktree 未注册且全仓仅有唯一 1 个已注册 worktree，取该唯一值；
+    //   其余情形（无注册或存在多个非主已注册 worktree 导致归属不唯一）置 undefined。
+    const registeredWorktrees = project.worktrees.filter((node) => node.workspaceId !== undefined)
+    const primaryWorkspaceId =
       workspaceIdFromProjectKey(project.key) ??
-      project.worktrees.find((node) => node.workspaceId !== undefined)?.workspaceId
+      registeredWorktrees.find((node) => node.isMain)?.workspaceId ??
+      (registeredWorktrees.length === 1 ? registeredWorktrees[0]?.workspaceId : undefined)
 
     const displayPath =
       project.mainPath ??
@@ -3712,7 +3718,7 @@ export function buildTreeView(tree: TreeResponse | null, input: SidebarModelInpu
       isUngrouped: project.key === UNGROUPED_KEY,
       ...(project.mainPath === undefined ? {} : { mainPath: project.mainPath }),
       ...(displayPath === undefined ? {} : { path: displayPath }),
-      ...(firstWorkspaceId === undefined ? {} : { workspaceId: firstWorkspaceId }),
+      ...(primaryWorkspaceId === undefined ? {} : { workspaceId: primaryWorkspaceId }),
       ...(project.remote === undefined ? {} : { remote: project.remote }),
     })
 

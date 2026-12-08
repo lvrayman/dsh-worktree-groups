@@ -12,7 +12,7 @@ import type { ProjectNode, RecentRemoteSessionInput, SessionRow, WorktreeNode } 
 
 export type RemoteMenuTarget = { hostId: string } & (
   | { kind: 'host'; canSwitch: boolean; includeNonHarness: boolean }
-  | { kind: 'project'; projectKey: string; path?: string; title: string }
+  | { kind: 'project'; projectKey: string; workspaceId?: string; path?: string; title: string }
   | { kind: 'worktree'; backend: 'harness'; workspaceId?: string; path: string; title: string; isMain: boolean }
   | { kind: 'workspace'; backend: string; workspaceId?: string; path?: string; title: string; projectKey?: string }
   | { kind: 'session'; backend: string; sessionId: string; title: string; pinned?: boolean }
@@ -54,6 +54,7 @@ export function buildRemoteMenuItems(target: RemoteMenuTarget, capabilities: Rem
     case 'project':
       if (target.path?.trim()) add('copyPath', 'menu.copyPath', 'copy')
       if (tier1 && target.path && allows('worktreeBranches') && allows('worktreeCreate')) add('worktreeCreate', 'worktree.create', 'branch')
+      if (target.workspaceId && allows('workspaceRename')) add('workspaceRename', 'dialog.renameWorkspace', 'edit')
       if (tier1 && allows('workspaceArchive')) add('workspaceArchive', 'menu.archiveWorkspace', 'archive')
       break
     case 'workspace':

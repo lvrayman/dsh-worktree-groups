@@ -34,6 +34,8 @@ test('remote menu exposes host-scoped actions by row, backend and negotiated tie
   assert.deepEqual(ids('host', { canSwitch: true }), ['disconnect', 'refresh', 'toggleBackends', 'switchFull', 'unpinHost'])
   assert.deepEqual(ids('host', { canSwitch: true }, false), ['connect', 'toggleBackends', 'switchFull', 'unpinHost'])
   assert.deepEqual(ids('project', { projectKey: 'git', path: '/repo' }), ['copyPath', 'worktreeCreate', 'workspaceArchive'])
+  assert.deepEqual(ids('project', { projectKey: 'git', path: '/repo', workspaceId: 'ws-main' }), ['copyPath', 'worktreeCreate', 'workspaceRename', 'workspaceArchive'])
+  assert.deepEqual(ids('project', { projectKey: 'git', path: '/repo', workspaceId: 'ws-main' }, true, 2), ['copyPath', 'workspaceRename'])
   assert.deepEqual(ids('project', { projectKey: 'git', path: '/repo' }, true, 2), ['copyPath'])
   assert.deepEqual(ids('worktree', { workspaceId: 'ws', path: '/repo/wt' }), ['sessionCreate', 'copyPath', 'workspaceRename', 'worktreeRemove'])
   assert.deepEqual(ids('worktree', { workspaceId: 'ws', path: '/repo', isMain: true }), ['sessionCreate', 'copyPath', 'workspaceRename'])

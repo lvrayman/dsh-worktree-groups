@@ -1797,11 +1797,21 @@ export function createDsRemoteHostManager(
               scoped.signal.throwIfAborted()
               st.workspaces = st.workspaces.map((workspace) => workspace.backend === 'harness' && workspace.workspaceId === workspaceId
                 ? { ...workspace, title } : workspace)
-              st.projects = st.projects?.map((project) => project.key === 'ws:' + workspaceId
-                ? { ...project, title }
-                : { ...project, worktrees: (project.worktrees ?? []).map((worktree) =>
+              st.projects = st.projects?.map((project) => {
+                if (project.key === 'ws:' + workspaceId) return { ...project, title }
+                const worktrees = (project.worktrees ?? []).map((worktree) =>
                   (worktree.workspaceId ?? st.workspaceByPath?.[worktree.path]) === workspaceId
-                    ? { ...worktree, title } : worktree) })
+                    ? { ...worktree, title } : worktree)
+                const registeredIds = worktrees
+                  .map((wt) => ({ isMain: wt.isMain, id: wt.workspaceId ?? st.workspaceByPath?.[wt.path] }))
+                  .filter((entry): entry is { isMain: boolean; id: string } => typeof entry.id === 'string' && entry.id !== '')
+                const matchesPrimary = project.isGit === true && (
+                  (project.mainPath !== undefined && st.workspaceByPath?.[project.mainPath] === workspaceId) ||
+                  registeredIds.some((entry) => entry.isMain && entry.id === workspaceId) ||
+                  (registeredIds.length === 1 && registeredIds[0]?.id === workspaceId)
+                )
+                return { ...project, ...(matchesPrimary ? { title } : {}), worktrees }
+              })
               st.treeVersion = (st.treeVersion ?? 0) + 1
               return { ok: true }
             }

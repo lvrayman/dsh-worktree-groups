@@ -980,3 +980,52 @@ test('ds-remote-bridge: connectHost 后立即从树快照种子化运行态，�
 
   await manager.disconnectHost('host-imac')
 })
+
+test('2026-12-08/AC4 ds-remote-bridge: 重命名远端 Git 项目主工作区后乐观同步刷新 st.projects[*].title', async () => {
+  const rpcCalls = []
+  const liveGateway = {
+    dispatch: async (method, params) => {
+      rpcCalls.push({ method, params })
+      if (method === 'workspace/rename') return { ok: true, value: { workspace: { workspaceId: params.workspaceId, title: params.title } } }
+      return { ok: true, value: {} }
+    },
+    open: async () => (async function* () {})(),
+  }
+  const remoteClient = {
+    status: () => ({ mode: 'local' }),
+    devices: async () => [{ deviceId: 'host-imac', name: 'iMac', online: true }],
+    connection: {
+      connect: async () => ({
+        features: { remoteGateway: true, pluginRoute: false },
+        client: { rpc: async () => ({ status: 404 }), onClose: () => () => undefined },
+      }),
+    },
+    remoteTypertGateway: () => liveGateway,
+  }
+  const manager = createDsRemoteHostManager(
+    { get: (name) => (name === 'dshRemoteClient' ? remoteClient : undefined) },
+    {
+      buildGatewayTree: async () => ({
+        projects: [{
+          key: '/repo/OneThing/.git', title: 'OneThing', isGit: true, mainPath: '/repo/OneThing', history: [], flatSessions: [],
+          worktrees: [
+            { path: '/repo/OneThing', branch: 'develop', isMain: true, exists: true, workspaceId: 'ws-main', title: 'develop', sessions: [] },
+            { path: '/repo/OneThing-feat', branch: 'feat', isMain: false, exists: true, workspaceId: 'ws-feat', title: 'feat', sessions: [] },
+          ],
+        }],
+        ungrouped: [],
+        workspaceByPath: { '/repo/OneThing': 'ws-main', '/repo/OneThing-feat': 'ws-feat' },
+        archivedSessionIds: [],
+      }),
+    },
+  )
+
+  assert.equal((await manager.connectHost('host-imac')).ok, true)
+  const res = await manager.performAction('workspaceRename', { hostId: 'host-imac', workspaceId: 'ws-main', title: '新项目名' })
+  assert.equal(res.ok, true)
+  assert.ok(rpcCalls.some(c => c.method === 'workspace/rename' && c.params?.args?.request?.workspaceId === 'ws-main' && c.params?.args?.request?.title === '新项目名'))
+  const listed = await manager.listHosts()
+  assert.equal(listed.states['host-imac'].projects[0].title, '新项目名', '乐观更新必须同步刷新远端 Git 项目的顶层标题')
+
+  await manager.disconnectHost('host-imac')
+})

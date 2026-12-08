@@ -314,7 +314,7 @@ test('T-30 route discovery accepts the advertised Tier 1 routes on a failed host
   const gitMenu = openMenu(app, gitProject.mainPath).items.map(({ id }) => id)
   assert.deepEqual({ workspaceMenu, gitMenu }, {
     workspaceMenu: ['sessionCreate', 'copyPath', 'workspaceRename', 'workspaceArchive'],
-    gitMenu: ['copyPath', 'worktreeCreate', 'workspaceArchive'],
+    gitMenu: ['copyPath', 'worktreeCreate', 'workspaceRename', 'workspaceArchive'],
   })
   assert.deepEqual(app.requests.map(({ route }) => route), ['/hosts'])
 })
@@ -336,11 +336,11 @@ test('T-30 route discovery repairs a failed initial GET after connect without bl
   find(app.render(), node => node.type === 'button' && node.props.children === 'dsRemote.connect').props.onClick(inputEvent())
   await app.settle()
   assert.deepEqual(openMenu(app, workspace.path).items.map(({ id }) => id), ['sessionCreate', 'copyPath', 'workspaceRename', 'workspaceArchive'])
-  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceArchive'])
+  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceRename', 'workspaceArchive'])
   assert.deepEqual(app.requests.map(({ route }) => route), ['/hosts', '/connect', '/hosts'])
   probe.resolve()
   await app.settle()
-  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceArchive'])
+  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceRename', 'workspaceArchive'])
   assert.equal(hostReads, 2)
 })
 
@@ -364,7 +364,7 @@ test('T-30 route discovery adopts valid picker advertisements and retains them t
   for (let attempt = 0; attempt < 5; attempt++) {
     find(app.render(), node => node.type === 'button' && node.props.children === '+ dsRemote.addHost').props.onClick()
     await app.settle()
-    assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceArchive'])
+    assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceRename', 'workspaceArchive'])
   }
   assert.equal(hostReads, 6)
 })
@@ -385,7 +385,7 @@ test('T-34 concurrent host reads keep the newer advertised route list', async ()
   assert.equal(hostReads, 2)
   older.resolve()
   await app.settle()
-  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'workspaceArchive'])
+  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'workspaceRename', 'workspaceArchive'])
 })
 
 test('T-34 concurrent host reads accept a valid list after a newer reply without routes', async () => {
@@ -406,7 +406,7 @@ test('T-34 concurrent host reads accept a valid list after a newer reply without
   assert.equal(hostReads, 2)
   older.resolve()
   await app.settle()
-  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'workspaceArchive'])
+  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'workspaceRename', 'workspaceArchive'])
 })
 
 test('T-37 older valid routes supersede a newer legacy reply', async () => {
@@ -451,7 +451,7 @@ test('T-34 dirty host fields cannot replace a valid route list', async () => {
     menus.push([invalidList, openMenu(app, gitProject.mainPath).items.map(({ id }) => id)])
   }
   assert.equal(hostReads, 4)
-  assert.deepEqual(menus, invalidLists.map(list => [list, ['copyPath', 'worktreeCreate', 'workspaceArchive']]))
+  assert.deepEqual(menus, invalidLists.map(list => [list, ['copyPath', 'worktreeCreate', 'workspaceRename', 'workspaceArchive']]))
 })
 
 test('T-34 dirty host fields cannot establish legacy route discovery', async () => {
@@ -535,10 +535,10 @@ test('T-30 route discovery probes after mounting a connected snapshot with actio
   })
   await app.settle()
   assert.equal(hostReads, 2, 'mount hydration starts the probe before opening a menu')
-  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceArchive'])
+  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceRename', 'workspaceArchive'])
   probe.resolve()
   await app.settle()
-  assert.deepEqual(menu(app.render()).items.map(({ id }) => id), ['copyPath', 'workspaceArchive'])
+  assert.deepEqual(menu(app.render()).items.map(({ id }) => id), ['copyPath', 'workspaceRename', 'workspaceArchive'])
   assert.equal(hostReads, 2)
 })
 
@@ -1031,7 +1031,7 @@ test('T-30 route discovery restores the full menu when restart recheck finds an 
   openMenu(app, gitProject.mainPath).onSelect('restartRequired')
   const nodes = await app.settle()
   assert.equal(nodes.some(node => node.props.children === 'dsRemote.restartRequired'), false)
-  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceArchive'])
+  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceRename', 'workspaceArchive'])
   assert.deepEqual(openMenu(app, workspace.path).items.map(({ id }) => id), ['sessionCreate', 'copyPath', 'workspaceRename', 'workspaceArchive'])
   assert.deepEqual(app.requests.map(({ route }) => route), ['/hosts', '/hosts', '/hosts'])
 })
@@ -1090,11 +1090,11 @@ test('T-37 concurrent restart rechecks keep the newer host actions', async () =>
   assert.equal(hostReads, 3)
   newer.resolve()
   await app.settle()
-  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceArchive'])
+  assert.deepEqual(openMenu(app, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceRename', 'workspaceArchive'])
 
   older.resolve()
   await app.settle()
-  assert.deepEqual(menu(app.render()).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceArchive'])
+  assert.deepEqual(menu(app.render()).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceRename', 'workspaceArchive'])
 })
 
 test('clicking a disconnected Harness conversation reconnects once and binds before opening', async () => {
@@ -1207,7 +1207,7 @@ test('T-30 route discovery accepts fresh routes when following a connection from
   openMenu(initiating, 'Remote-MBP').onSelect('connect')
   await initiating.settle()
   await following.settle()
-  assert.deepEqual(openMenu(following, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceArchive'])
+  assert.deepEqual(openMenu(following, gitProject.mainPath).items.map(({ id }) => id), ['copyPath', 'worktreeCreate', 'workspaceRename', 'workspaceArchive'])
   assert.deepEqual(following.requests.map(({ route }) => route), ['/hosts', '/hosts'])
 })
 
@@ -2146,4 +2146,51 @@ test('2026-12-06/AC1-AC2-AC5 DsRemoteSections 经 onRecentSessionsChange 与 rec
   await app.settle()
   const afterDisconnect = snapshots[snapshots.length - 1]
   assert.deepEqual(afterDisconnect.sessions, [], '断开远程主机后应立即清空该主机的最近会话')
+})
+
+test('2026-12-08/AC4 远端 Git 项目顶层行右键菜单支持「重命名工作区」并向远端提交主工作区 workspaceId', async t => {
+  const gitRepo = {
+    key: '/remote/OneThing/.git',
+    isGit: true,
+    title: 'OneThing',
+    mainPath: '/remote/OneThing',
+    worktrees: [
+      { path: '/remote/OneThing-feat', branch: 'feat', isMain: false, exists: true, workspaceId: 'ws-feat', title: 'feat', sessions: [] },
+      { path: '/remote/OneThing', branch: 'develop', isMain: true, exists: true, workspaceId: 'ws-main', title: 'develop', sessions: [] },
+    ],
+    history: [],
+    flatSessions: [],
+  }
+  const gitState = {
+    ...connected,
+    workspaces: [
+      { backend: 'harness', workspaceId: 'ws-main', path: '/remote/OneThing', title: 'OneThing' },
+      { backend: 'harness', workspaceId: 'ws-feat', path: '/remote/OneThing-feat', title: 'OneThing-feat' },
+    ],
+    projects: [gitRepo],
+    workspaceByPath: { '/remote/OneThing': 'ws-main', '/remote/OneThing-feat': 'ws-feat' },
+  }
+  const app = setup({
+    hostStates: { [hostId]: gitState },
+    respond: route => route === '/connect' ? { ok: true, state: gitState } : { ok: true },
+  })
+  t.after(() => app.dispose())
+
+  const nodes = await app.settle()
+  row(nodes, '/remote/OneThing').props.onContextMenu(inputEvent())
+  const projectMenu = menu(app.render())
+  assert.ok(projectMenu.items.some(item => item.id === 'workspaceRename'), '远端 Git 项目顶层行右键菜单必须包含 workspaceRename')
+  select(app.render(), 'workspaceRename')
+  let editing = await app.settle()
+  assert.equal(find(editing, node => node.type === 'host-modal').props.title, 'dialog.renameWorkspace')
+  const title = find(editing, node => node.type === 'input' && node.props['aria-label'] === 'dialog.renameWorkspace')
+  assert.equal(title.props.value, 'OneThing')
+  title.props.onChange({ target: { value: '我的 OneThing' } })
+  editing = app.render()
+  find(editing, node => node.type === 'host-button' && node.props.children === 'dialog.confirm').props.onClick()
+  await app.settle()
+  assert.deepEqual(
+    app.requests.find(({ route }) => route === '/workspace/rename')?.body,
+    { hostId, workspaceId: 'ws-main', title: '我的 OneThing' },
+  )
 })

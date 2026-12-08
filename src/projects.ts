@@ -461,12 +461,21 @@ export function buildProjects(input: BuildProjectsInput): { projects: ProjectNod
       best.workspaceId = workspace.workspaceId
     }
 
-    // 项目标题：仓库有且**只有一个**工作区、且用户给它起过名字时，尊重用户的名字
-    // （否则子目录工作区/单工作区仓的用户可见标题会被静默改写为仓目录名）。
-    // 多个工作区时保持仓库名 —— 此时用任一工作区的名字都是武断的。
+    // 项目标题（2026-12-08 AC3）：
+    // 1. 优先采用主 worktree（`mainPath`）对应已注册工作区的非空 `title`，保证用户右键
+    //    Git 项目顶层行重命名后，无论单 worktree 还是多 worktree 仓库都能立刻生效；
+    // 2. 若主 worktree 未注册或未命名，且全仓仅有 1 个命名工作区（如子目录工作区 D-3），
+    //    沿用该唯一工作区标题；
+    // 3. 其余情形（主 worktree 未命名且多个关联工作区并存）回退 `basename(mainPath)`。
+    const mainPath = normalizePath(repo.mainPath)
+    const mainWorkspace = index.workspaceByPath.get(routeKeyOf(repoSide, mainPath))
     const namedWorkspaces = repoWorkspaces.filter((row) => row.title !== '')
     const title =
-      namedWorkspaces.length === 1 ? namedWorkspaces[0]!.title : basename(normalizePath(repo.mainPath))
+      mainWorkspace !== undefined && mainWorkspace.title !== ''
+        ? mainWorkspace.title
+        : namedWorkspaces.length === 1
+          ? namedWorkspaces[0]!.title
+          : basename(mainPath)
 
     const remote =
       input.remoteByRepoKey?.[repoKey] ??
@@ -476,7 +485,7 @@ export function buildProjects(input: BuildProjectsInput): { projects: ProjectNod
       key: repoKey,
       isGit: true,
       title,
-      mainPath: normalizePath(repo.mainPath),
+      mainPath,
       worktrees,
       worktreeByPath: new Map<string, WorktreeNode>(),
       history: [],

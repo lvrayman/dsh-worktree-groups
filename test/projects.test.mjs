@@ -609,7 +609,48 @@ test('项目标题：仓有多个工作区时不去猜，回退仓目录名', ()
     }),
   )
 
-  assert.equal(out.projects[0].title, 'LogAnalyst', '多个命名工作区 ⇒ 用 basename(mainPath)，避免武断取其一')
+  assert.equal(out.projects[0].title, 'LogAnalyst', '主工作区标题未自定义或与目录同名时保持主工作区/目录名')
+})
+
+test('2026-12-08/AC3 项目标题：多 worktree 仓优先显示主 worktree 的自定义名称；主 worktree 未注册且多个关联工作区时回退目录名', () => {
+  const renamedMain = buildProjects(
+    input({
+      workspaces: [
+        workspace('W-main', MAIN_PATH, '日志分析器'),
+        workspace('W-feat', `${MAIN_PATH}-feat`, 'My Feature'),
+      ],
+      repos: twoWorktreeRepo(),
+      repoByWorkspacePath: { [MAIN_PATH]: REPO_KEY, [`${MAIN_PATH}-feat`]: REPO_KEY },
+      sessions: [session('s', MAIN_PATH)],
+    }),
+  )
+  assert.equal(renamedMain.projects[0].title, '日志分析器', '多 worktree 仓重命名主工作区后，项目顶层标题必须显示主工作区新标题')
+
+  const noMainMultiLinked = buildProjects(
+    input({
+      workspaces: [
+        workspace('W-feat-1', `${MAIN_PATH}-feat`, 'Feature One'),
+        workspace('W-feat-2', `${MAIN_PATH}-feat2`, 'Feature Two'),
+      ],
+      repos: {
+        [REPO_KEY]: repo(
+          [
+            worktree(MAIN_PATH, { isMain: true, branch: 'main' }),
+            worktree(`${MAIN_PATH}-feat`, { branch: 'feat/a' }),
+            worktree(`${MAIN_PATH}-feat2`, { branch: 'feat/b' }),
+          ],
+          MAIN_PATH,
+          REPO_KEY,
+        ),
+      },
+      repoByWorkspacePath: {
+        [`${MAIN_PATH}-feat`]: REPO_KEY,
+        [`${MAIN_PATH}-feat2`]: REPO_KEY,
+      },
+      sessions: [session('s', `${MAIN_PATH}-feat`)],
+    }),
+  )
+  assert.equal(noMainMultiLinked.projects[0].title, 'LogAnalyst', '主 worktree 未注册且存在多个关联工作区时仍回退 basename(mainPath)')
 })
 
 // ---------------------------------------------------------------------------
