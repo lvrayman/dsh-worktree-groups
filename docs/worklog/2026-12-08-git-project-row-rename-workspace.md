@@ -72,3 +72,10 @@
 
 - 所有 AC1–AC5 自动化验证已通过，工作区仅包含本次任务相关修改。
 - 遗留/生效提示：请刷新页面或重启 DeepSeek Harness 以加载最新构建的 `lib/` 客户端与服务端插件产物。
+
+## v0.3.7 发布记录
+
+- **版本**：`package.json` 与 `package-lock.json`（根字段及 `packages[""]`）版本统一更新至 `0.3.7`。
+- **发布前验证**：`npm run typecheck`、`npm test`（含 `npm run build`，**857 项：853 通过、4 跳过、0 失败**）、`git diff --check` 及 `npm pack --dry-run`（96 个文件，435.2 kB 压缩 / 1.9 MB 解包）均退出码 **0**。
+- **提交、标签与推送**：已完成。发布提交 `92a1b6b6606690f40c335cc700c3f965010a0383` 及标签 `v0.3.7` 均已推送至 `origin`，`git ls-remote --tags origin v0.3.7` 核验一致。
+- **npm 发布状态**：当前环境 npm 登录凭证未通过认证（`npm whoami` 返回 `E401 Unauthorized`，`npm publish` 返回 `E404 Not Found - PUT https://registry.npmjs.org/dsh-worktree-groups`）。当前 npm 线上版本仍为 `0.3.6`，需由用户在本地终端执行 `npm login` 后运行 `npm publish` 完成发布。
