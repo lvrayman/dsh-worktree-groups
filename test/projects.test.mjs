@@ -653,6 +653,88 @@ test('2026-12-08/AC3 项目标题：多 worktree 仓优先显示主 worktree 的
   assert.equal(noMainMultiLinked.projects[0].title, 'LogAnalyst', '主 worktree 未注册且存在多个关联工作区时仍回退 basename(mainPath)')
 })
 
+test('2026-12-08 项目标题回归：主 worktree 仅注册子目录工作区且存在多个命名 worktree 时采用主 worktree 子目录标题', () => {
+  const repoKey = '/repo/.git'
+  const mainPath = '/repo'
+  const subdirPath = '/repo/android/App'
+  const releasePath = '/worktrees/repo-release'
+  const devPath = '/worktrees/repo-dev'
+
+  const multiWorktreeRepo = {
+    [repoKey]: repo(
+      [
+        worktree(mainPath, { isMain: true, branch: 'main' }),
+        worktree(releasePath, { branch: 'release' }),
+      ],
+      mainPath,
+      repoKey,
+    ),
+  }
+
+  // AC1：主树仅注册子目录工作区 + 附加命名 worktree ⇒ 采用子目录主工作区自定义标题
+  const subdirRenamed = buildProjects(
+    input({
+      workspaces: [
+        workspace('W-sub', subdirPath, 'My Custom Title'),
+        workspace('W-rel', releasePath, 'repo-release'),
+      ],
+      repos: multiWorktreeRepo,
+      repoByWorkspacePath: { [subdirPath]: repoKey, [releasePath]: repoKey },
+      sessions: [session('s', subdirPath)],
+    }),
+  )
+  assert.equal(subdirRenamed.projects[0].worktrees[0].workspaceId, 'W-sub', 'D-3 应将子目录工作区挂到主 worktree')
+  assert.equal(
+    subdirRenamed.projects[0].title,
+    'My Custom Title',
+    '多 worktree 场景下，挂到主 worktree 的子目录工作区自定义标题必须生效，而非回退 basename(mainPath)',
+  )
+
+  // AC2：主树根工作区与子目录工作区同时注册 ⇒ 主树根精确匹配优先
+  const rootAndSubdir = buildProjects(
+    input({
+      workspaces: [
+        workspace('W-sub', subdirPath, 'Sub Title'),
+        workspace('W-root', mainPath, 'Root Title'),
+        workspace('W-rel', releasePath, 'repo-release'),
+      ],
+      repos: multiWorktreeRepo,
+      repoByWorkspacePath: { [subdirPath]: repoKey, [mainPath]: repoKey, [releasePath]: repoKey },
+      sessions: [session('s', mainPath)],
+    }),
+  )
+  assert.equal(rootAndSubdir.projects[0].title, 'Root Title', '主 worktree 根精确匹配应优先于子目录工作区')
+
+  // AC3：主树子目录工作区未命名且存在 ≥2 个其他命名 worktree ⇒ 回退 basename(mainPath)
+  const unnamedSubdirMultiNamed = buildProjects(
+    input({
+      workspaces: [
+        workspace('W-sub', subdirPath, ''),
+        workspace('W-rel', releasePath, 'repo-release'),
+        workspace('W-dev', devPath, 'repo-dev'),
+      ],
+      repos: {
+        [repoKey]: repo(
+          [
+            worktree(mainPath, { isMain: true, branch: 'main' }),
+            worktree(releasePath, { branch: 'release' }),
+            worktree(devPath, { branch: 'dev' }),
+          ],
+          mainPath,
+          repoKey,
+        ),
+      },
+      repoByWorkspacePath: { [subdirPath]: repoKey, [releasePath]: repoKey, [devPath]: repoKey },
+      sessions: [session('s', subdirPath)],
+    }),
+  )
+  assert.equal(
+    unnamedSubdirMultiNamed.projects[0].title,
+    'repo',
+    '主 worktree 子目录工作区未命名且同仓有多个其他命名工作区时仍回退 basename(mainPath)',
+  )
+})
+
 // ---------------------------------------------------------------------------
 // 不变量：无丢失 / 无重复
 // ---------------------------------------------------------------------------

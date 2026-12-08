@@ -461,14 +461,20 @@ export function buildProjects(input: BuildProjectsInput): { projects: ProjectNod
       best.workspaceId = workspace.workspaceId
     }
 
-    // 项目标题（2026-12-08 AC3）：
-    // 1. 优先采用主 worktree（`mainPath`）对应已注册工作区的非空 `title`，保证用户右键
-    //    Git 项目顶层行重命名后，无论单 worktree 还是多 worktree 仓库都能立刻生效；
-    // 2. 若主 worktree 未注册或未命名，且全仓仅有 1 个命名工作区（如子目录工作区 D-3），
-    //    沿用该唯一工作区标题；
+    // 项目标题（2026-12-08 AC3 + 子目录主工作区多 worktree 回归修复）：
+    // 1. 优先采用主 worktree 对应已注册工作区的非空 `title`：
+    //    - 先按 `mainPath` 精确查找（根工作区优先）；
+    //    - 根未注册时，二级回退到 D-3 挂在主 worktree（`isMain: true`）上的子目录工作区 `workspaceId`，
+    //      保证「子目录主工作区 + 多个命名 worktree」重命名后仍立刻生效；
+    // 2. 若主 worktree 未注册或未命名，且全仓仅有 1 个命名工作区，沿用该唯一工作区标题；
     // 3. 其余情形（主 worktree 未命名且多个关联工作区并存）回退 `basename(mainPath)`。
     const mainPath = normalizePath(repo.mainPath)
-    const mainWorkspace = index.workspaceByPath.get(routeKeyOf(repoSide, mainPath))
+    const mainWorktreeNode = worktrees.find((node) => node.isMain)
+    const mainWorkspace =
+      index.workspaceByPath.get(routeKeyOf(repoSide, mainPath)) ??
+      (mainWorktreeNode?.workspaceId !== undefined
+        ? repoWorkspaces.find((row) => row.workspaceId === mainWorktreeNode.workspaceId)
+        : undefined)
     const namedWorkspaces = repoWorkspaces.filter((row) => row.title !== '')
     const title =
       mainWorkspace !== undefined && mainWorkspace.title !== ''
