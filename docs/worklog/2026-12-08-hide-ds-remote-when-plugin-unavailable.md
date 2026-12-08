@@ -68,3 +68,11 @@
 
 - **结果**：所有 AC1–AC5 验收标准已实现并通过自动化测试覆盖，`typecheck` / `build` / 全量 `test` 全部通过。
 - **后续**：将本工作区构建产物重新加载/安装到 DSH 并刷新页面（或重启 DSH）即可在真实界面生效。
+
+## 8. v0.3.8 发布记录
+
+- **版本**：`package.json` 与 `package-lock.json`（根字段及 `packages[""]`）版本统一更新至 `0.3.8`。
+- **发布前验证**：`git diff --check`、`npm run typecheck`、`npm test`（含 `npm run build`，**866 项：862 通过、4 跳过、0 失败**）及 `npm pack --dry-run`（96 个文件，436.0 kB 压缩 / 1.9 MB 解包）均退出码 **0**。
+- **本地提交与标签**：已完成发布提交 `f51f4ef270d04401d1b72d99b80c8f1381c9554f` 及标签 `v0.3.8`。
+- **远端推送状态**：`git push origin master v0.3.8` 重试两次均因访问 `https://github.com/lvrayman/dsh-worktree-groups.git` 超时失败（`Recv failure: Operation timed out`；当前 shell 环境无代理配置，`curl https://github.com` 10 秒超时），需用户在可访问 GitHub 的终端执行 `git push origin master v0.3.8`。
+- **npm 发布状态**：`npm whoami` 已认证为 `raymanlvvvvvv`，但 `npm publish` 触发账号 2FA 校验返回 `EOTP`（`This operation requires a one-time password`，当前 npm 线上版本仍为 `0.3.7`），需用户在本地交互式终端运行 `npm publish`（或带 `--otp=<6位动态码>`）完成发布。
