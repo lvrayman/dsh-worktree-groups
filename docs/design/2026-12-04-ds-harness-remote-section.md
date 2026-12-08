@@ -38,8 +38,8 @@
 ## 4. 关键状态与降级规则
 
 1. **服务与能力降级**：`getDsRemoteClient(ctx)` 安全查找 `ctx.get('dshRemoteClient')`，未命中时兜底 `ctx.root.get('dshRemoteClient')`。同时探测 `dshRemote`：两服务都缺失返回 `REMOTE_PLUGIN_UNAVAILABLE`；仅 `dshRemote` 存在、客户端服务未就绪或客户端模式未配置时返回 `REMOTE_CLIENT_UNAVAILABLE`；客户端服务存在但当前动作缺少 `devices`、`runSessionTool`、`withToolRemote` 或 `setMode` 时返回 `REMOTE_CAPABILITY_UNAVAILABLE`；连接能力在 `connection.connect` 与 `discoverToolWorkspaces` 两条兼容路径均缺失时返回该错误。调用抛未登录错误归一化为 `REMOTE_NOT_SIGNED_IN`。
-2. **挂载启动宽限**：固定主机挂载请求 `/hosts` 遇插件/客户端未就绪错误时，在约 11 秒窗口内按 `[500, 1000, 1500, 2000, 3000, 3000]` ms 重试；宽限内不显示误导的安装提示，耗尽后展示与错误码对应的提示。卸载、模式切换或固定主机集合变化均取消退避 timer，并用 generation 校验阻止陈旧异步结果写回。
-3. **自动恢复与反馈清理**：`GET /hosts` 成功且 `available:true` 时清除可用性类错误和已连接主机的旧连接错误，不清理写操作错误；重连开始/成功仅清除对应主机旧可用性/连接错误。聚焦/重新可见时，若固定主机存在可用性错误则触发恢复刷新；手动关闭反馈仍可用。
+2. **插件缺失隐藏与挂载启动宽限（2026-12-08 修订）**：宿主 `/tree` 仅在 `isDsRemotePluginAvailable(ctx)` 为真时附带 `dsRemoteAvailable: true`（缺失时省略键以保持纯本地载荷 0.1.7 键集合兼容），侧栏以 `pluginAvailable: tree.dsRemoteAvailable === true` 传入 `DsRemoteSections`。当 `pluginAvailable === false` 或 `GET /hosts` / `POST /connect` 返回 `REMOTE_PLUGIN_UNAVAILABLE` 时，整块 `DsRemoteSections` 返回 `null`（不显示固定主机行、「连接」按钮与「+ 添加远程主机」，且清空向「最近」分区上报的远程会话快照，但保留 `localStorage` 中已固定的主机记录）。无论是否已有固定主机，挂载均探测 `/hosts`；遇 `REMOTE_PLUGIN_UNAVAILABLE` 或 `REMOTE_CLIENT_UNAVAILABLE` 时仍在约 11 秒窗口内按 `[500, 1000, 1500, 2000, 3000, 3000]` ms 有界重试。前者重试耗尽后保持隐藏，后者（插件已启用、客户端未就绪）保持可见并在耗尽后展示 `dsRemote.clientUnavailable`。卸载、模式切换或固定主机集合变化均取消退避 timer，并用 generation 校验阻止陈旧异步结果写回。
+3. **自动恢复与反馈清理**：`GET /hosts` 成功且 `available:true`（或 `/tree` 的 `dsRemoteAvailable` 恢复为 `true`）时自动恢复显示并水合固定主机，清除可用性类错误和已连接主机的旧连接错误，不清理写操作错误；重连开始/成功仅清除对应主机旧可用性/连接错误。聚焦/重新可见时，若固定主机存在可用性错误或分区因插件不可用而隐藏，则触发恢复刷新；手动关闭反馈仍可用。
 4. **未登录**：调用抛未登录错误归一化为 `REMOTE_NOT_SIGNED_IN`，前端展示清晰引导文案而不崩溃。
 5. **启动默认断开**：浏览器刷新或 DSH 重启后，所有已固定 `Remote Host Section` 初始连接态均为 `disconnected`，仅在用户点击「连接」后发起网络握手。
 6. **断线保留缓存**：连接异常或刷新失败时保留最近一次成功拉取的工作区缓存并置灰提示，支持一键重连；主动点击「断开」则退出连接态并收起内容。

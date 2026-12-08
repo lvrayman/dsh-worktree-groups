@@ -264,6 +264,11 @@ export function getDsRemoteClient(ctx: Context): DsRemoteClientLike | undefined 
   return service !== null && typeof service === 'object' ? service as DsRemoteClientLike : undefined
 }
 
+/** 探测 `ds-harness-remote` 插件是否已安装并启用（与 `REMOTE_PLUGIN_UNAVAILABLE` 同源）。 */
+export function isDsRemotePluginAvailable(ctx: Context): boolean {
+  return getDsRemoteClient(ctx) !== undefined || getCordisService(ctx, 'dshRemote') !== undefined
+}
+
 function unavailableRemote(ctx: Context, capability?: string): { code: DsRemoteErrorCode; message: string } {
   if (capability) return { code: 'REMOTE_CAPABILITY_UNAVAILABLE', message: `ds-harness-remote 缺少当前操作所需能力：${capability}` }
   if (getCordisService(ctx, 'dshRemote') !== undefined) {

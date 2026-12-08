@@ -169,6 +169,7 @@
 | 2026-12-06 | [远程会话纳入「最近」分区并展示网络图标需求澄清（Grill）](worklog/2026-12-06-recent-remote-sessions-grill.md) |
 | 2026-12-06 | [远程会话纳入「最近」分区并展示网络图标实现](worklog/2026-12-06-recent-remote-sessions-impl.md)（[技术设计](design/2026-12-06-recent-remote-sessions.md)） |
 | 2026-12-08 | [右键 Git 项目顶层行支持「重命名工作区」](worklog/2026-12-08-git-project-row-rename-workspace.md) |
+| 2026-12-08 | [ds-harness-remote 未安装或被禁用时隐藏侧栏远程分区](worklog/2026-12-08-hide-ds-remote-when-plugin-unavailable.md) |
 
 ## 架构决策记录（ADR）
 

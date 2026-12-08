@@ -2367,3 +2367,17 @@ test('fixed remote menus coordinate with host and shared sidebar menus at both m
   assert.match(text, /const openMenu = [^\n]+\n\s*closeRemoteMenu\(\)/)
   assert.match(text, /closeRemoteMenu\(\)\s*if \(actions\.openSessionContextMenu\(/)
 })
+
+test('2026-12-08/AC3 sidebar 透传 tree.dsRemoteAvailable 到 DsRemoteSections 且 parseTreeResponse 保留该字段', () => {
+  const text = sidebar.sourceFile.getFullText()
+  assert.match(
+    text,
+    /dsRemoteAvailable\s*:\s*body\.dsRemoteAvailable/,
+    'parseTreeResponse 必须按白名单保留布尔字段 dsRemoteAvailable',
+  )
+  assert.match(
+    text,
+    /pluginAvailable\s*:\s*tree\.dsRemoteAvailable\s*===\s*true/,
+    'dsRemoteSharedProps 必须将 tree.dsRemoteAvailable === true 透传为 pluginAvailable',
+  )
+})

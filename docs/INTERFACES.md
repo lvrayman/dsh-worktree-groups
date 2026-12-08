@@ -266,7 +266,7 @@ export async function unarchiveWorkspaceProject(
 
 | 方法 | 路径 | 请求体 | 响应 |
 |---|---|---|---|
-| POST | `/dsh-worktree-groups/tree` | `{ archiveProjectKey?, unarchiveProjectKey?, unarchivePath? }`（全部可选，省略即纯查询） | `{ ok: true, projects: ProjectNode[], ungrouped: SessionRow[], archivedSessionIds: string[], workspaceByPath: Record<string,string>, archivedProjects: ArchivedProjectRow[], pinnedSessionIds?: string[], remoteCapabilities?: RemoteRepoCapabilities }` / `{ ok:false, message }` |
+| POST | `/dsh-worktree-groups/tree` | `{ archiveProjectKey?, unarchiveProjectKey?, unarchivePath? }`（全部可选，省略即纯查询） | `{ ok: true, projects: ProjectNode[], ungrouped: SessionRow[], archivedSessionIds: string[], workspaceByPath: Record<string,string>, archivedProjects: ArchivedProjectRow[], pinnedSessionIds?: string[], remoteCapabilities?: RemoteRepoCapabilities, dsRemoteAvailable?: true }` / `{ ok:false, message }` |
 | POST | `/dsh-worktree-groups/worktree-create` | `{ repoPath, branch, createBranch, baseRef?, targetPath? }` | `{ ok: true, worktreePath, workspaceId?, workspaceWarning? }` / `{ ok:false, message }` |
 | POST | `/dsh-worktree-groups/worktree-remove` | `{ path, force? }` | `{ ok:true }` / `{ ok:false, needsForce:true, message }` |
 | POST | `/dsh-worktree-groups/reveal` | `{ path }` | `{ ok:true }`（macOS `open -R`，其它平台降级为 `open`/`xdg-open`） / `{ ok:false, message }` |
@@ -447,8 +447,10 @@ export function attachLastActivityTimes(rows: SessionActivityBearing[]): void
 
 **启动恢复与固定行反馈**
 
-- 固定主机分区挂载时的首次 `GET /hosts`，若返回 `REMOTE_PLUGIN_UNAVAILABLE` 或 `REMOTE_CLIENT_UNAVAILABLE`，按 `[500, 1000, 1500, 2000, 3000, 3000]` ms 有界退避重试（总宽限约 11 秒）。期间隐藏对应插件/客户端不可用反馈；重试成功后同步主机并清理旧错误，耗尽后才显示准确错误文案。定时器在卸载、完整 Remote 模式切换及固定主机集合变化时取消，异步结果按请求代际丢弃过期回写。
-- `GET /hosts` 返回 `ok: true, available: true` 时清除全部主机的可用性错误，并清除已连接主机的过期连接错误；保留与 hosts 可用性无关的写操作错误。单台主机重连开始或成功时，仅清除该主机过期的可用性/连接错误。窗口重新聚焦或文档重新可见时，如存在固定主机处于可用性错误，触发恢复刷新。手动关闭反馈仍有效。
+- 固定主机分区挂载时（无论是否已有固定主机）执行 `GET /hosts` 探测，并接收来自 `/tree` 的可选 `dsRemoteAvailable?: true`（由宿主 `isDsRemotePluginAvailable(ctx)` 判定，仅在 `dshRemoteClient` 或 `dshRemote` 存在时附带，未安装或禁用时省略键以保持纯本地载荷 0.1.7 键集合兼容；侧栏按 `tree.dsRemoteAvailable === true` 传为 `pluginAvailable`）。
+- 当 `pluginAvailable === false` 或收到 `REMOTE_PLUGIN_UNAVAILABLE` 时，隐藏整块远程主机分区（返回 `null`，隐藏固定 `Remote-*` 行、「连接」按钮与「+ 添加远程主机」，同时清空向「最近」分区上报的远程会话快照，但保留 `localStorage` 中已固定主机）；若属于启动竞态或运行于未携带该字段的旧宿主，后台仍通过 `GET /hosts`（含 `[500, 1000, 1500, 2000, 3000, 3000]` ms 有界退避重试）在服务就绪后自动恢复显示。
+- 当插件已启用但返回 `REMOTE_CLIENT_UNAVAILABLE` 时，保持远程分区可见，按 `[500, 1000, 1500, 2000, 3000, 3000]` ms 有界退避重试（总宽限约 11 秒），期间隐藏客户端不可用反馈，耗尽后显示准确错误文案。定时器在卸载、完整 Remote 模式切换及固定主机集合变化时取消，异步结果按请求代际丢弃过期回写。
+- `GET /hosts` 返回 `ok: true, available: true` 时恢复插件可见状态，清除全部主机的可用性错误，并清除已连接主机的过期连接错误；保留与 hosts 可用性无关的写操作错误。单台主机重连开始或成功时，仅清除该主机过期的可用性/连接错误。窗口重新聚焦或文档重新可见时，如存在固定主机处于可用性错误或分区因插件不可用被隐藏，触发恢复刷新；`/tree` 返回 `dsRemoteAvailable` 变化时同样同步显隐。手动关闭反馈仍有效。
 
 **客户端兼容约定**
 

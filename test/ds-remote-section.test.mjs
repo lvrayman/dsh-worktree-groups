@@ -2194,3 +2194,178 @@ test('2026-12-08/AC4 远端 Git 项目顶层行右键菜单支持「重命名工
     { hostId, workspaceId: 'ws-main', title: '我的 OneThing' },
   )
 })
+
+test('2026-12-08/AC1 REMOTE_PLUGIN_UNAVAILABLE hides pinned hosts, connect buttons, add-host entry and clears recent snapshot without deleting storage', async t => {
+  const snapshots = []
+  const app = setup({
+    hostStates: {},
+    pinnedHosts: [
+      { hostId: 'mbp', name: 'MBP m3pro', collapsed: true },
+      { hostId: 'imac', name: 'iMac', collapsed: true },
+    ],
+    savedUi: {
+      version: 1,
+      hosts: {
+        mbp: { collapsed: true, connectionIntent: 'disconnect' },
+        imac: { collapsed: true, connectionIntent: 'disconnect' },
+      },
+    },
+    props: { onRecentSessionsChange: s => snapshots.push(s) },
+    respondHosts: response => ({
+      ...response,
+      ok: false,
+      available: false,
+      hosts: [],
+      states: {},
+      code: 'REMOTE_PLUGIN_UNAVAILABLE',
+      message: 'ds-harness-remote 插件未安装或未启用',
+    }),
+  })
+  t.after(() => app.dispose())
+
+  const nodes = await app.settle()
+  assert.equal(nodes.some(node => node.props['data-ds-remote-sections'] === 'true'), false, '插件被禁用时整块远程分区必须隐藏')
+  assert.equal(nodes.some(node => node.type === 'button' && node.props.children === 'dsRemote.connect'), false, '插件被禁用时不得显示连接按钮')
+  assert.equal(nodes.some(node => node.type === 'button' && node.props.children === '+ dsRemote.addHost'), false, '插件被禁用时不得显示添加远程主机按钮')
+  assert.deepEqual(
+    JSON.parse(app.storage.get('dsh-worktree-groups:ds-remote-hosts:v1')),
+    [
+      { hostId: 'mbp', name: 'MBP m3pro', collapsed: true },
+      { hostId: 'imac', name: 'iMac', collapsed: true },
+    ],
+    '隐藏分区不得删除 localStorage 中已固定的主机记录',
+  )
+  assert.deepEqual(snapshots[snapshots.length - 1]?.sessions ?? [], [])
+})
+
+test('2026-12-08/AC2 empty pinnedHosts still probes /hosts on mount and hides add-host when REMOTE_PLUGIN_UNAVAILABLE', async t => {
+  const app = setup({
+    hostStates: {},
+    pinnedHosts: [],
+    respondHosts: response => ({
+      ...response,
+      ok: false,
+      available: false,
+      hosts: [],
+      states: {},
+      code: 'REMOTE_PLUGIN_UNAVAILABLE',
+    }),
+  })
+  t.after(() => app.dispose())
+
+  const nodes = await app.settle()
+  assert.ok(app.requests.some(({ route }) => route === '/hosts'), '即使无固定主机，挂载也必须探测 /hosts')
+  assert.equal(nodes.some(node => node.props['data-ds-remote-sections'] === 'true'), false, '未安装或禁用插件时不得显示远程分区')
+  assert.equal(nodes.some(node => node.type === 'button' && node.props.children === '+ dsRemote.addHost'), false, '未安装或禁用插件时不得显示添加远程主机入口')
+})
+
+test('2026-12-08/AC3 pluginAvailable=false hides immediately on first render without flash and recovers when startup race resolves', async t => {
+  let reads = 0
+  let releaseFirst
+  const firstPending = new Promise(resolve => { releaseFirst = resolve })
+  const app = setup({
+    hostStates: {},
+    props: { pluginAvailable: false },
+    respondHosts: response => {
+      reads += 1
+      if (reads === 1) return firstPending
+      return { ...response, ok: true, available: true, hosts: [{ hostId, name: 'MBP', online: true, connected: true }], states: { [hostId]: connected } }
+    },
+  })
+  t.after(() => app.dispose())
+
+  const firstPaint = app.render()
+  assert.equal(firstPaint.some(node => node.props['data-ds-remote-sections'] === 'true'), false, 'pluginAvailable=false 首帧即隐藏，无闪烁')
+  assert.equal(app.requests.filter(({ route }) => route === '/hosts').length, 1, '首帧隐藏仍应发起启动探测以兼容启动竞态')
+
+  releaseFirst({ ok: false, available: false, globalMode: 'local', hosts: [], states: {}, code: 'REMOTE_PLUGIN_UNAVAILABLE' })
+  await new Promise(setImmediate)
+  const stillHidden = await app.settle()
+  assert.equal(stillHidden.some(node => node.props['data-ds-remote-sections'] === 'true'), false, '重试期间仍为不可用时保持隐藏')
+
+  await new Promise(resolve => setTimeout(resolve, 600))
+  const recovered = await app.settle()
+  assert.equal(recovered.some(node => node.props['data-ds-remote-sections'] === 'true'), true, '启动竞态恢复后应自动显示远程分区')
+  assert.ok(row(recovered, workspace.path), '恢复后应水合已连接远端工作区')
+})
+
+test('2026-12-08/AC4 runtime plugin disable hides section and clears recent sessions, while focus or prop re-enable restores it', async t => {
+  const snapshots = []
+  let available = true
+  const props = { pluginAvailable: true, onRecentSessionsChange: s => snapshots.push(s) }
+  const app = setup({
+    props,
+    respondHosts: response => available
+      ? { ...response, ok: true, available: true, hosts: [{ hostId, name: 'MBP', online: true, connected: true }], states: { [hostId]: connected } }
+      : { ...response, ok: false, available: false, hosts: [], states: {}, code: 'REMOTE_PLUGIN_UNAVAILABLE' },
+  })
+  t.after(() => app.dispose())
+
+  let nodes = await app.settle()
+  assert.ok(nodes.some(node => node.props['data-ds-remote-sections'] === 'true'))
+  assert.equal(snapshots[snapshots.length - 1]?.sessions.length, 1)
+
+  // 运行期 /tree 感知插件被禁用：立即隐藏并清空远程最近会话
+  available = false
+  props.pluginAvailable = false
+  nodes = await app.settle()
+  assert.equal(nodes.some(node => node.props['data-ds-remote-sections'] === 'true'), false, '运行期禁用插件后应立即隐藏远程分区')
+  assert.deepEqual(snapshots[snapshots.length - 1]?.sessions, [], '运行期禁用插件后应立即清空远程最近会话')
+
+  // 后续插件重新启用且窗口聚焦：通过 focus 刷新自动恢复显示与主机状态
+  available = true
+  app.browser.dispatchEvent(new Event('focus'))
+  nodes = await app.settle()
+  assert.equal(nodes.some(node => node.props['data-ds-remote-sections'] === 'true'), true, '重新启用并聚焦后应自动恢复显示')
+  assert.ok(row(nodes, workspace.path), '恢复后应水合远端工作区')
+
+  // /tree 随后同步 pluginAvailable=true，之后再次禁用并仅通过 /tree 刷新回到 true 也能自动恢复显示
+  props.pluginAvailable = true
+  await app.settle()
+  available = false
+  props.pluginAvailable = false
+  nodes = await app.settle()
+  assert.equal(nodes.some(node => node.props['data-ds-remote-sections'] === 'true'), false)
+  available = true
+  props.pluginAvailable = true
+  nodes = await app.settle()
+  assert.equal(nodes.some(node => node.props['data-ds-remote-sections'] === 'true'), true, 'pluginAvailable 从 false 回到 true 应自动恢复显示')
+  assert.ok(row(nodes, workspace.path), 'prop 恢复后应重新水合远端工作区')
+})
+
+test('2026-12-08/AC4 connectHost returning REMOTE_PLUGIN_UNAVAILABLE hides the remote section immediately', async t => {
+  const app = setup({
+    hostStates: {},
+    respondHosts: response => ({ ...response, ok: true, available: true, hosts: [{ hostId, name: 'MBP', online: false }], states: {} }),
+    respond: route => route === '/connect'
+      ? { ok: false, code: 'REMOTE_PLUGIN_UNAVAILABLE', message: 'ds-harness-remote 插件未安装或未启用' }
+      : { ok: true },
+  })
+  t.after(() => app.dispose())
+
+  let nodes = await app.settle()
+  const connectBtn = find(nodes, node => node.type === 'button' && node.props.children === 'dsRemote.connect')
+  connectBtn.props.onClick({ stopPropagation() {} })
+  nodes = await app.settle()
+  assert.equal(nodes.some(node => node.props['data-ds-remote-sections'] === 'true'), false, '连接返回 REMOTE_PLUGIN_UNAVAILABLE 时应立即隐藏远程分区')
+})
+
+test('2026-12-08/AC5 enabled plugin with REMOTE_CLIENT_UNAVAILABLE or REMOTE_NOT_SIGNED_IN stays visible', async t => {
+  for (const reply of [
+    { ok: false, available: false, code: 'REMOTE_CLIENT_UNAVAILABLE' },
+    { ok: false, available: true, code: 'REMOTE_NOT_SIGNED_IN' },
+  ]) {
+    const app = setup({
+      hostStates: {},
+      respondHosts: response => ({ ...response, ...reply, hosts: [], states: {} }),
+    })
+    t.after(() => app.dispose())
+    const nodes = await app.settle()
+    assert.equal(
+      nodes.some(node => node.props['data-ds-remote-sections'] === 'true'),
+      true,
+      `${reply.code} 表示插件已启用，不得误隐藏远程分区`,
+    )
+    app.dispose()
+  }
+})

@@ -929,6 +929,8 @@ interface TreeResponse {
   workspaceByPath?: Record<string, string>
   /** 可选：远端 git 仓 Phase 2 写能力声明；缺失 = 只读展示（Phase 1）。 */
   remoteCapabilities?: RemoteRepoCapabilities
+  /** 可选：宿主侧 `ds-harness-remote` 插件是否已安装并启用。 */
+  dsRemoteAvailable?: boolean
 }
 
 /**
@@ -949,6 +951,9 @@ export function parseTreeResponse(body: Any): TreeResponse {
       : {}),
     ...(typeof body?.remoteCapabilities === 'object' && body.remoteCapabilities !== null
       ? { remoteCapabilities: body.remoteCapabilities as RemoteRepoCapabilities }
+      : {}),
+    ...(typeof body?.dsRemoteAvailable === 'boolean'
+      ? { dsRemoteAvailable: body.dsRemoteAvailable }
       : {}),
   }
 }
@@ -2768,6 +2773,7 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   // ── 行渲染 ──────────────────────────────────────────────────────────
   const dsRemoteSharedProps = {
     t: remoteT,
+    ...(tree === null ? {} : { pluginAvailable: tree.dsRemoteAvailable === true }),
     searchQuery: query,
     activeSessionId: currentSessionId,
     activeSessionIsLocal,

@@ -3270,6 +3270,25 @@ test('2026-12-01/C10 routes › 载荷签名稳定：本地工作区行的键集
   )
 })
 
+test('2026-12-08/AC3 routes › buildTreePayload 随 ds-harness-remote 服务注册状态输出 dsRemoteAvailable', async () => {
+  const root = await makeRoot('wtg-ds-remote-avail')
+  const ledger = ledgerAt(root)
+  const withoutPlugin = await buildTreePayload({ get: () => undefined }, { ledger, now: 1 })
+  assert.equal('dsRemoteAvailable' in withoutPlugin, false, '未安装或已禁用 ds-harness-remote 时省略 dsRemoteAvailable 以保持 0.1.7 纯本地键集合兼容')
+
+  const withHostOnly = await buildTreePayload(
+    { get: (name) => (name === 'dshRemote' ? { connections: {} } : undefined) },
+    { ledger, now: 2 },
+  )
+  assert.equal(withHostOnly.dsRemoteAvailable, true, '仅 dshRemote 已注册时应返回 true')
+
+  const withClient = await buildTreePayload(
+    { get: (name) => (name === 'dshRemoteClient' ? { status: () => ({ mode: 'local' }) } : undefined) },
+    { ledger, now: 3 },
+  )
+  assert.equal(withClient.dsRemoteAvailable, true, 'dshRemoteClient 已注册时应返回 true')
+})
+
 
 
 

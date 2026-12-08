@@ -760,6 +760,19 @@ function isDocumentFullRemote(): boolean {
   return document.documentElement?.classList?.contains('dshRemoteTargetActive') === true
 }
 
+function pluginAvailabilityFromResponse(res: RemoteResponse): 'available' | 'unavailable' | 'unknown' {
+  if (res['code'] === 'REMOTE_PLUGIN_UNAVAILABLE') return 'unavailable'
+  if (
+    res['ok'] === true ||
+    res['available'] === true ||
+    res['code'] === 'REMOTE_CLIENT_UNAVAILABLE' ||
+    res['code'] === 'REMOTE_CAPABILITY_UNAVAILABLE'
+  ) {
+    return 'available'
+  }
+  return 'unknown'
+}
+
 function statusDotColor(phase: HostPhase): string {
   switch (phase) {
     case 'connected':
@@ -835,6 +848,7 @@ export type { DsRemoteRecentSnapshot }
 
 export interface DsRemoteSectionsProps {
   readonly t?: Translate
+  readonly pluginAvailable?: boolean
   readonly onRemoteMenuOpen?: () => void
   readonly closeMenuSignal?: number
   readonly searchQuery: string
@@ -867,6 +881,11 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   const [fullRemoteMode, setFullRemoteMode] = useState<boolean>(() => isDocumentFullRemote())
   const fullRemoteModeRef = useRef(fullRemoteMode)
   fullRemoteModeRef.current = fullRemoteMode
+  const [pluginUnavailable, setPluginUnavailable] = useState<boolean>(() => props.pluginAvailable === false)
+  const pluginUnavailableRef = useRef(pluginUnavailable)
+  pluginUnavailableRef.current = pluginUnavailable
+  const prevPluginAvailablePropRef = useRef<boolean | undefined>(props.pluginAvailable)
+  const [pluginRecoverySeq, setPluginRecoverySeq] = useState(0)
   const [pinnedStore] = useState(() => createPinnedRemoteHostsStorage(readBrowserStorage()))
   const [pinnedHosts, setPinnedHosts] = useState(pinnedStore.read)
   const [discovering, setDiscovering] = useState(() => pinnedHosts.length > 0)
@@ -946,6 +965,28 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
 
   useEffect(() => { setMenu(null) }, [props.closeMenuSignal])
 
+  const applyPluginUnavailable = useCallback((unavailable: boolean) => {
+    if (pluginUnavailableRef.current === unavailable) return
+    pluginUnavailableRef.current = unavailable
+    setPluginUnavailable(unavailable)
+    if (unavailable) {
+      setPickerOpen(false)
+      setMenu(null)
+    }
+  }, [])
+
+  useEffect(() => {
+    const prev = prevPluginAvailablePropRef.current
+    prevPluginAvailablePropRef.current = props.pluginAvailable
+    if (prev === props.pluginAvailable) return
+    if (props.pluginAvailable === false) {
+      applyPluginUnavailable(true)
+    } else if (props.pluginAvailable === true && pluginUnavailableRef.current) {
+      applyPluginUnavailable(false)
+      setPluginRecoverySeq(seq => seq + 1)
+    }
+  }, [props.pluginAvailable, applyPluginUnavailable])
+
   const feedback = useCallback((hostId: string, message: string, options: Omit<HostFeedback, 'message'> = {}) => {
     setFeedbackByHost(prev => ({ ...prev, [hostId]: { message, kind: options.kind ?? 'operation', ...options } }))
   }, [])
@@ -1021,14 +1062,22 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     const current = mounted.current && !fullRemoteModeRef.current && !isDocumentFullRemote()
       && (isCurrent?.() ?? true)
     const latest = current && snapshot && snapshotSeq === hostsSnapshotSeqRef.current
-    if (latest && response['globalMode'] !== 'remote' && response['ok'] === true && response['available'] === true) {
-      clearRecoveredHostsFeedback({ ...runtimeByHostRef.current, ...(response['states'] ?? {}) })
+    if (latest && response['globalMode'] !== 'remote') {
+      const availability = pluginAvailabilityFromResponse(response)
+      if (availability === 'unavailable') {
+        applyPluginUnavailable(true)
+      } else if (availability === 'available') {
+        applyPluginUnavailable(false)
+      }
+      if (response['ok'] === true && response['available'] === true) {
+        clearRecoveredHostsFeedback({ ...runtimeByHostRef.current, ...(response['states'] ?? {}) })
+      }
     }
     const discovery = current
       ? applyHostsRouteDiscovery(response, hosts, seq)
       : 'unknown'
     return { response, hosts, discovery, seq, current, latest }
-  }, [applyHostsRouteDiscovery, clearRecoveredHostsFeedback])
+  }, [applyHostsRouteDiscovery, applyPluginUnavailable, clearRecoveredHostsFeedback])
 
   const probeHostRoutes = useCallback(() => {
     if (routeDiscoveryRef.current.kind !== 'unknown' || probingRoutes.current) return
@@ -1259,6 +1308,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
           if (next.ungrouped) next.ungrouped = merged.ungrouped
           setRuntimeByHost(prev => ({ ...prev, [hostId]: next }))
           return snapshot
+        } else if (res['code'] === 'REMOTE_PLUGIN_UNAVAILABLE') {
+          applyPluginUnavailable(true)
         } else if (!entry.afterMutation) {
           const lostConnection = st?.['phase'] === 'disconnected' || st?.['phase'] === 'error'
           fail(remoteError(res, t, 'dsRemote.connectFailed'), lostConnection)
@@ -1271,7 +1322,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     })()
     connections.current.set(hostId, entry)
     return entry.request
-  }, [feedback, clearFeedback, t, uiStore, updateHostUi, explicitlyDisconnected, noteConnectedActions, probeHostRoutes, readHosts])
+  }, [feedback, clearFeedback, t, uiStore, updateHostUi, explicitlyDisconnected, noteConnectedActions, probeHostRoutes, readHosts, applyPluginUnavailable])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -1424,7 +1475,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     const refreshConnected = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       const availabilityErrors = pinnedHostsRef.current.filter(({ hostId }) => feedbackByHost[hostId]?.kind === 'availability')
-      if (availabilityErrors.length > 0) {
+      const wasPluginUnavailable = pluginUnavailableRef.current
+      if (availabilityErrors.length > 0 || wasPluginUnavailable) {
         const requestSeq = ++focusRestoreSeqRef.current
         const current = () => active && mounted.current && requestSeq === focusRestoreSeqRef.current
           && !fullRemoteModeRef.current && !isDocumentFullRemote()
@@ -1434,16 +1486,30 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
             || response['ok'] !== true || response['available'] !== true) return
           setDiscovering(false)
           setDiscoveredHosts(hosts)
-          for (const { hostId } of availabilityErrors) {
+          const hydrated: Record<string, HostRuntimeState> = {}
+          const targets = wasPluginUnavailable ? pinnedHostsRef.current : availabilityErrors
+          for (const { hostId } of targets) {
             if (!current()) return
             if (!pinnedHostsRef.current.some(host => host.hostId === hostId)) continue
-            if (feedbackByHost[hostId]?.kind !== 'availability') continue
+            if (!wasPluginUnavailable && feedbackByHost[hostId]?.kind !== 'availability') continue
+            if (explicitlyDisconnected.has(hostId) || uiStore.read().hosts[hostId]?.connectionIntent === 'disconnect') continue
+            const summary = hosts.find(host => host.hostId === hostId)
+            const snapshot = response['states']?.[hostId]
+            const connected = snapshot?.connected ?? summary?.connected ?? snapshot?.phase === 'connected'
+            if (wasPluginUnavailable && (connected || snapshot?.phase === 'connected')) {
+              hydrated[hostId] = hostRuntime({ ...summary, ...snapshot })
+              restoredHosts.current.add(hostId)
+              continue
+            }
             const state = runtimeByHostRef.current[hostId]
             if (state?.phase === 'connected' || state?.phase === 'connecting') continue
-            if (explicitlyDisconnected.has(hostId) || uiStore.read().hosts[hostId]?.connectionIntent === 'disconnect') continue
-            if (hosts.some(host => host.hostId === hostId && host.online) && !connections.current.has(hostId)) {
+            if (summary?.online && !connections.current.has(hostId)) {
               void connectHost(hostId, { silent: true })
             }
+          }
+          if (Object.keys(hydrated).length > 0) {
+            setRuntimeByHost(prev => ({ ...prev, ...hydrated }))
+            if (Object.values(hydrated).some(hasConnectedActions)) probeHostRoutes()
           }
         }).catch(() => undefined)
       }
@@ -1463,7 +1529,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
       window.removeEventListener('focus', refreshConnected)
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', refreshConnected)
     }
-  }, [connectHost, fullRemoteMode, feedbackByHost, readHosts, pinnedHostsForFocus, explicitlyDisconnected, uiStore])
+  }, [connectHost, fullRemoteMode, feedbackByHost, readHosts, pinnedHostsForFocus, explicitlyDisconnected, uiStore, probeHostRoutes])
 
   const disconnectHost = useCallback((hostId: string): Promise<void> => {
     const pending = disconnects.current.get(hostId)
@@ -1496,8 +1562,8 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
 
   const pinnedHostIds = JSON.stringify(pinnedHosts.map(host => host.hostId))
   useEffect(() => {
-    if (fullRemoteMode || pinnedHostIds === '[]') return
-    setDiscovering(true)
+    if (fullRemoteMode) return
+    if (pinnedHostsRef.current.length > 0) setDiscovering(true)
     const startingSeq = { ...connectSeqRef.current }
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -1520,6 +1586,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
       }
       if (cancelled) return
       if (res['globalMode'] === 'remote' || isDocumentFullRemote()) { setFullRemoteMode(true); return }
+      if (res['code'] === 'REMOTE_PLUGIN_UNAVAILABLE') { applyPluginUnavailable(true); return }
       setDiscoveredHosts(hosts)
       const hydrated: Record<string, HostRuntimeState> = {}
       for (const host of pinnedHostsRef.current) {
@@ -1556,7 +1623,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
       if (!cancelled && mounted.current && !fullRemoteModeRef.current && hostsSnapshotSeqRef.current === lastRequestSeq) setDiscovering(false)
     })
     return () => { cancelled = true; if (timer !== undefined) clearTimeout(timer) }
-  }, [fullRemoteMode, pinnedHostIds, uiStore, connectHost, feedback, clearRecoveredHostsFeedback, t, readHosts, probeHostRoutes])
+  }, [fullRemoteMode, pinnedHostIds, pluginRecoverySeq, uiStore, connectHost, feedback, clearRecoveredHostsFeedback, t, readHosts, probeHostRoutes, applyPluginUnavailable])
 
   const openHostPicker = useCallback(async () => {
     const pickerSeq = ++pickerRequestSeqRef.current
@@ -1570,6 +1637,10 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
       if (res['globalMode'] === 'remote') {
         setFullRemoteMode(true)
         setPickerOpen(false)
+        return
+      }
+      if (res['code'] === 'REMOTE_PLUGIN_UNAVAILABLE') {
+        applyPluginUnavailable(true)
         return
       }
       setDiscovering(false)
@@ -1598,7 +1669,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     } finally {
       if (mounted.current && !fullRemoteModeRef.current && pickerRequestSeqRef.current === pickerSeq) setPickerLoading(false)
     }
-  }, [t, readHosts, uiStore])
+  }, [t, readHosts, uiStore, applyPluginUnavailable])
 
   const canOpenNative = (hostId: string) =>
     !fullRemoteModeRef.current && !isDocumentFullRemote() && uiStore.read().hosts[hostId]?.connectionIntent !== 'disconnect'
@@ -1919,7 +1990,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
   const pinnedIdSet = useMemo(() => new Set(pinnedHosts.map((h) => h.hostId)), [pinnedHosts])
 
   const recentSnapshot = useMemo<DsRemoteRecentSnapshot>(() => {
-    if (fullRemoteMode) {
+    if (fullRemoteMode || pluginUnavailable) {
       return { sessions: [], hasInlineActiveSession: false }
     }
     const wsMap: Record<string, readonly RemoteSessionItem[] | undefined> = {}
@@ -1958,6 +2029,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     }
   }, [
     fullRemoteMode,
+    pluginUnavailable,
     pinnedHosts,
     runtimeByHost,
     wsSessions,
@@ -1999,7 +2071,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     }
   }
 
-  if (fullRemoteMode) return null
+  if (fullRemoteMode || pluginUnavailable) return null
 
   function menuItems(target: RemoteMenuTarget) {
     const rt = runtimeByHost[target.hostId] ?? disconnectedRuntime

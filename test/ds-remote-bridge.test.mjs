@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createDsRemoteHostManager, generateOperationId } from '../lib/ds-remote-bridge.js'
+import { createDsRemoteHostManager, generateOperationId, isDsRemotePluginAvailable } from '../lib/ds-remote-bridge.js'
 
 function mockCtx(client) {
   return {
@@ -1028,4 +1028,24 @@ test('2026-12-08/AC4 ds-remote-bridge: 重命名远端 Git 项目主工作区后
   assert.equal(listed.states['host-imac'].projects[0].title, '新项目名', '乐观更新必须同步刷新远端 Git 项目的顶层标题')
 
   await manager.disconnectHost('host-imac')
+})
+
+test('2026-12-08/AC3 ds-remote-bridge: isDsRemotePluginAvailable 与服务缺失判定同源', () => {
+  assert.equal(isDsRemotePluginAvailable({ get: () => undefined }), false)
+  assert.equal(isDsRemotePluginAvailable(null), false)
+  assert.equal(
+    isDsRemotePluginAvailable({ get: (name) => (name === 'dshRemoteClient' ? { status: () => ({ mode: 'local' }) } : undefined) }),
+    true,
+  )
+  assert.equal(
+    isDsRemotePluginAvailable({ get: (name) => (name === 'dshRemote' ? { connections: {} } : undefined) }),
+    true,
+  )
+  assert.equal(
+    isDsRemotePluginAvailable({
+      get: () => undefined,
+      root: { get: (name) => (name === 'dshRemote' ? { connections: {} } : undefined) },
+    }),
+    true,
+  )
 })

@@ -40,7 +40,7 @@ import {
   getRemoteRepoFactsService,
   loadRemoteRepoFacts,
 } from './remote-repo-facts.js'
-import { createDsRemoteHostManager, DS_REMOTE_ACTION_ROUTES, DS_REMOTE_ROUTE_PATHS } from './ds-remote-bridge.js'
+import { createDsRemoteHostManager, DS_REMOTE_ACTION_ROUTES, DS_REMOTE_ROUTE_PATHS, isDsRemotePluginAvailable } from './ds-remote-bridge.js'
 
 import type { LedgerArchivedProject, LedgerData, LedgerStore } from './ledger.js'
 import type {
@@ -2442,6 +2442,8 @@ export interface TreePayload {
   pinnedSessionIds?: string[]
   /** 可选：仅当存在远程项目且 `remoteRepoFacts` 提供 Phase 2 写能力时附带；否则省略键以保持 0.1.7 逐字节兼容。 */
   remoteCapabilities?: RemoteRepoCapabilities
+  /** `ds-harness-remote` 插件是否已安装并启用（与 `/ds-remote/hosts` 的 `REMOTE_PLUGIN_UNAVAILABLE` 同源）。 */
+  dsRemoteAvailable?: boolean
 }
 
 /**
@@ -2587,6 +2589,7 @@ export async function buildTreePayload(
     archivedProjects: archivedRows,
     ...(snapshot.pinnedSessionIds === undefined ? {} : { pinnedSessionIds: snapshot.pinnedSessionIds }),
     ...(remoteCapabilities === undefined ? {} : { remoteCapabilities }),
+    ...(isDsRemotePluginAvailable(ctx) ? { dsRemoteAvailable: true } : {}),
   }
 }
 
