@@ -62,3 +62,11 @@
 - **完成情况**：AC1–AC4 全部满足；本地与远端共用 `buildProjects`，两端均生效。
 - **关于可选检查点（`src/tree-model.ts` 的 `projectIdentity`）**：已核实 Git 项目顶层行右键与 `…` 菜单的「重命名工作区」入口在 `v0.3.7`（`src/sidebar.tsx` 的 `buildTreeView` → `ProjectExtra.workspaceId` 与 `buildMenuItems`）已完整支持（含主 worktree 子目录工作区）；`projectIdentity` 不给 Git 行填 `row.workspaceId` 为受测契约不变量（`test/tree-model.test.mjs:2334`），故保持不变。
 - **未执行项**：未在实机 DSH GUI 中重新加载构建产物并人工点测侧栏（后端纯函数 `buildProjects` 已由单元测试覆盖）；如需在当前运行的 DSH 中生效，需重载插件或重新安装/发布新版本。
+
+## v0.3.9 发布记录
+
+- **版本**：`package.json` 与 `package-lock.json`（根字段及 `packages[""]`）版本统一更新至 `0.3.9`。
+- **发布前验证**：`git diff --check`、`npm run typecheck`、`npm test`（含 `npm run build`，**867 项：863 通过、0 失败、4 跳过**）及 `npm pack --dry-run`（96 个文件，436.1 kB 压缩 / 1.9 MB 解包）均退出码 **0**。
+- **提交与标签**：已完成发布提交 `239d3d40da96eca3508fa9a7938d5e1e38777809` 与标签 `v0.3.9`。
+- **GitHub 推送**：`git push origin master v0.3.8 v0.3.9` 已成功推送（`c5a22ea..239d3d4 master -> master`，并同步推送标签 `v0.3.8`、`v0.3.9`）。
+- **npm 发布状态**：`npm whoami` 已认证为 `raymanlvvvvvv`，但 `npm publish` 触发账号 2FA 校验返回 `EOTP`（`This operation requires a one-time password`；当前 npm 线上最新版本仍为 `0.3.8`），需用户在交互式终端运行 `npm publish`（或 `npm publish --otp=<6位动态码>`）完成发布。
