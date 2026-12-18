@@ -171,6 +171,7 @@
 | 2026-12-08 | [右键 Git 项目顶层行支持「重命名工作区」](worklog/2026-12-08-git-project-row-rename-workspace.md) |
 | 2026-12-08 | [ds-harness-remote 未安装或被禁用时隐藏侧栏远程分区](worklog/2026-12-08-hide-ds-remote-when-plugin-unavailable.md) |
 | 2026-12-08 | [修复子目录工作区在多 worktree 场景下重命名项目标题不生效](worklog/2026-12-08-subdir-workspace-multi-worktree-title-fix.md) |
+| 2026-12-18 | [升级后远程工作区展示修复](worklog/2026-12-18-remote-display.md) |
 
 ## 架构决策记录（ADR）
 

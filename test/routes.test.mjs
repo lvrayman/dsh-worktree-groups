@@ -2561,7 +2561,11 @@ test('§10 WSR2：重新添加相同目录作为工作空间 ⇒ 自动从已归
  * §11 远程控制模式（2026-11-22，dsh remote 控制远端机器 B）
  * ------------------------------------------------------------------ */
 
-test('§11 AC1（Tier 1 远端插件直连）：remote 控制机器 B 且机器 B 已加载本插件 ⇒ /tree 与工作区/worktree 操作全部转发至机器 B，切回 local 立即恢复且 ETag 不串台', async () => {
+test('§11 AC1（Tier 1 远端插件直连）：remote 控制机器 B 且机器 B 已加载本插件 ⇒ /tree 与工作区/worktree 操作全部转发至机器 B，切回 local 立即恢复且 ETag 不串台', () => checkRemoteTree('dshRemote', 'dshRemoteClient'))
+test('§11 AC1 新版 dsHarnessRemote 双机路由展示远端工作区并隔离本地树', () =>
+  checkRemoteTree('dsHarnessRemote', 'dsHarnessRemoteClient'))
+
+async function checkRemoteTree(hostService, clientService) {
   const fixtureA = await makeGitFixture('wtg-remote-tier1-a')
   const fixtureB = await makeGitFixture('wtg-remote-tier1-b', [
     { name: 'wtB', dir: 'demo-repo-wt-b', branch: 'feat-b' },
@@ -2606,7 +2610,7 @@ test('§11 AC1（Tier 1 远端插件直连）：remote 控制机器 B 且机器 
       webServer: webServerB,
       workspaceRegistry: registryB,
       sessionPersistence: persistenceB,
-      dshRemote: dshRemoteB,
+      [hostService]: dshRemoteB,
     }),
   )
   registerRoutes(ctxB)
@@ -2643,7 +2647,7 @@ test('§11 AC1（Tier 1 远端插件直连）：remote 控制机器 B 且机器 
   const serverA = await startRouteServer({
     workspaceRegistry: registryA,
     sessionPersistence: persistenceA,
-    dshRemoteClient: remoteClientA,
+    [clientService]: remoteClientA,
   })
 
   clearScanCache()
@@ -2707,7 +2711,7 @@ test('§11 AC1（Tier 1 远端插件直连）：remote 控制机器 B 且机器 
   } finally {
     await serverA.close()
   }
-})
+}
 
 test('§11 AC2/AC3（Tier 2 远端网关回退 + 状态隔离）：机器 B 未升级 Tier 1 钩子时，经远端 typertGateway 还原机器 B 的 git worktree 树，且不污染机器 A 台账、不触发机器 A 的 D18 清扫', async () => {
   const fixtureA = await makeGitFixture('wtg-remote-tier2-a')

@@ -683,12 +683,26 @@ test('failed tree refresh retains the last snapshot of a live connection', async
   assert.deepEqual(result.state.workspaceByPath, { '/repo': 'ws' })
 })
 
+test('bridge lists hosts registered by ds-harness-remote 0.6.11', async () => {
+  const client = { devices: async () => [{ deviceId: 'remote', name: 'Remote', online: true }] }
+  const ctx = { get: name => name === 'dsHarnessRemoteClient' ? client : undefined }
+  const result = await createDsRemoteHostManager(ctx).listHosts()
+  assert.equal(result.ok, true, result.code)
+  assert.equal(result.hosts[0].hostId, 'remote')
+})
+
 test('bridge resolves client from ctx.root when entry context has no registration', async () => {
   const client = { status: () => ({ mode: 'local' }), devices: async () => [{ deviceId: 'root-host', name: 'Root Host', online: true }] }
   const ctx = { get: name => name === 'dshRemote' ? {} : undefined, root: { get: name => name === 'dshRemoteClient' ? client : undefined } }
   const result = await createDsRemoteHostManager(ctx).listHosts()
   assert.equal(result.ok, true)
   assert.equal(result.hosts[0].hostId, 'root-host')
+})
+
+test('bridge keeps the section available while dsHarnessRemote waits for its client', async () => {
+  const ctx = { get: name => name === 'dsHarnessRemote' ? {} : undefined }
+  const result = await createDsRemoteHostManager(ctx).listHosts()
+  assert.equal(result.code, 'REMOTE_CLIENT_UNAVAILABLE')
 })
 
 test('bridge distinguishes missing client and missing capability', async () => {

@@ -435,6 +435,8 @@ export function attachLastActivityTimes(rows: SessionActivityBearing[]): void
 
 `DsRemoteWorkspace` 含 `backend: string`、`workspaceId: string`、`path: string`、`title: string`。`DsRemoteUnavailableBackend` 含 `backend: string`、`code: string`。`DsRemoteErrorCode` 取值为 `REMOTE_PLUGIN_UNAVAILABLE`、`REMOTE_CLIENT_UNAVAILABLE`、`REMOTE_CAPABILITY_UNAVAILABLE`、`REMOTE_NOT_SIGNED_IN`、`INVALID_INPUT`、`REMOTE_CALL_FAILED`。
 
+**服务名兼容（2026-12-18）**：`ds-harness-remote` 0.6.11 注册 `dsHarnessRemoteClient` 和 `dsHarnessRemote`。固定分区、全局远程模式和远端路由分别优先查找对应新名，缺失时兼容下文旧名 `dshRemoteClient` 和 `dshRemote`。宿主延迟注册监听两种名字。
+
 **Cordis 服务查找与错误分类**：宿主桥接层首先通过注入上下文的 `ctx.get(name)` 查找，未取得时通过 `ctx.root.get(name)` 兜底；两处查找都须捕获 Cordis 服务未注册时的异常。`dshRemoteClient` 与宿主服务 `dshRemote` 分别探测：两者均缺失返回 `REMOTE_PLUGIN_UNAVAILABLE`（提示安装并启用插件）；已发现 `dshRemote`、但 `dshRemoteClient` 尚未提供或客户端模式未配置返回 `REMOTE_CLIENT_UNAVAILABLE`；客户端服务存在但当前操作所需方法缺失返回 `REMOTE_CAPABILITY_UNAVAILABLE`，并指出所需能力。能力按操作检查：主机列表需要 `devices`；连接至少需要 `connection.connect` 或 `discoverToolWorkspaces` 之一（两者均缺失时不可用）；远程会话工具需要 `runSessionTool`；完整模式切换需要 `setMode`；远程桥接操作需要 `withToolRemote`。
 
 **会话归属、空白复用与回执**

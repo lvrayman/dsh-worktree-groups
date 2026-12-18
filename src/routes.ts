@@ -40,7 +40,7 @@ import {
   getRemoteRepoFactsService,
   loadRemoteRepoFacts,
 } from './remote-repo-facts.js'
-import { createDsRemoteHostManager, DS_REMOTE_ACTION_ROUTES, DS_REMOTE_ROUTE_PATHS, isDsRemotePluginAvailable } from './ds-remote-bridge.js'
+import { createDsRemoteHostManager, DS_REMOTE_CLIENT_NAMES, DS_REMOTE_HOST_NAMES, DS_REMOTE_ACTION_ROUTES, DS_REMOTE_ROUTE_PATHS, isDsRemotePluginAvailable } from './ds-remote-bridge.js'
 
 import type { LedgerArchivedProject, LedgerData, LedgerStore } from './ledger.js'
 import type {
@@ -296,7 +296,14 @@ function getService<T>(ctx: Context, name: string): T | undefined {
  * `ctx.get(name)`（默认 `strict = true`）会返回 `undefined`，此时用 `ctx.get(name, false)` 兜底；
  * 测试替身的 `get(name)` 通常只有 1 个形参，仅在 `get.length >= 2` 时才补调 `strict = false`。
  */
-function getOptionalService<T>(ctx: Context, name: string): T | undefined {
+function getOptionalService<T>(ctx: Context, name: string | readonly string[]): T | undefined {
+  if (typeof name !== 'string') {
+    for (const key of name) {
+      const service = getOptionalService<T>(ctx, key)
+      if (service !== undefined) return service
+    }
+    return undefined
+  }
   const direct = getService<T>(ctx, name)
   if (direct !== undefined) return direct
   try {
@@ -1128,7 +1135,7 @@ function readRemoteClientState(ctx: Context): {
   backend: string
   client?: HostDshRemoteClient
 } {
-  const client = getOptionalService<HostDshRemoteClient>(ctx, 'dshRemoteClient')
+  const client = getOptionalService<HostDshRemoteClient>(ctx, DS_REMOTE_CLIENT_NAMES)
   if (client === undefined || typeof client.status !== 'function') {
     return { isRemote: false, targetKey: 'local', deviceId: '', backend: 'harness' }
   }
@@ -1942,7 +1949,7 @@ async function dispatchLocalWorktreePluginCall(
   const envelope = isPlainRecord(rawBody) ? rawBody : {}
   const endpoint = nonEmptyString(envelope['endpoint']) ?? 'tree'
   const body = isPlainRecord(envelope['payload']) ? envelope['payload'] : {}
-  const hostLedger = getOptionalService<HostDshRemote>(ctx, 'dshRemote')?.ledger
+  const hostLedger = getOptionalService<HostDshRemote>(ctx, DS_REMOTE_HOST_NAMES)?.ledger
   const localOpts: SnapshotOptions =
     hostLedger === undefined ? { forceLocal: true } : { forceLocal: true, ledger: hostLedger }
 
@@ -2095,7 +2102,7 @@ function wrapRemoteHostRouter(router: RemoteHostRouterLike | undefined, ctx: Con
  */
 function attachRemoteHostBridge(ctx: Context): void {
   const tryHook = (): void => {
-    const dshRemote = getOptionalService<HostDshRemote>(ctx, 'dshRemote')
+    const dshRemote = getOptionalService<HostDshRemote>(ctx, DS_REMOTE_HOST_NAMES)
     const connections = dshRemote?.connections
     if (connections === undefined || typeof connections !== 'object' || connections === null) return
 
@@ -2123,7 +2130,7 @@ function attachRemoteHostBridge(ctx: Context): void {
     const on = (ctx as unknown as { on?: (event: string, listener: (...args: unknown[]) => void) => unknown }).on
     if (typeof on === 'function') {
       on.call(ctx, 'internal/service', (name: unknown) => {
-        if (name === 'dshRemote') tryHook()
+        if (DS_REMOTE_HOST_NAMES.some(key => key === name)) tryHook()
       })
     }
   } catch {

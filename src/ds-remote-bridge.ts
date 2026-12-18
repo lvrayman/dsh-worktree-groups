@@ -20,6 +20,8 @@ import {
 import type { ArchivedProjectRow, DsRemoteSessionCreateActions, ProjectNode, SessionRow, WorkspaceRow } from './types.js'
 
 export const DS_REMOTE_SERVICE_NAME = 'dshRemoteClient'
+export const DS_REMOTE_HOST_NAMES = ['dsHarnessRemote', 'dshRemote'] as const
+export const DS_REMOTE_CLIENT_NAMES = ['dsHarnessRemoteClient', DS_REMOTE_SERVICE_NAME] as const
 
 export const DS_REMOTE_ROUTE_PATHS = {
   hosts: '/dsh-worktree-groups/ds-remote/hosts',
@@ -260,18 +262,21 @@ function getCordisService(ctx: Context, name: string): unknown {
 }
 
 export function getDsRemoteClient(ctx: Context): DsRemoteClientLike | undefined {
-  const service = getCordisService(ctx, DS_REMOTE_SERVICE_NAME)
-  return service !== null && typeof service === 'object' ? service as DsRemoteClientLike : undefined
+  for (const name of DS_REMOTE_CLIENT_NAMES) {
+    const service = getCordisService(ctx, name)
+    if (service !== null && typeof service === 'object') return service as DsRemoteClientLike
+  }
+  return undefined
 }
 
 /** 探测 `ds-harness-remote` 插件是否已安装并启用（与 `REMOTE_PLUGIN_UNAVAILABLE` 同源）。 */
 export function isDsRemotePluginAvailable(ctx: Context): boolean {
-  return getDsRemoteClient(ctx) !== undefined || getCordisService(ctx, 'dshRemote') !== undefined
+  return getDsRemoteClient(ctx) !== undefined || DS_REMOTE_HOST_NAMES.some(name => getCordisService(ctx, name) !== undefined)
 }
 
 function unavailableRemote(ctx: Context, capability?: string): { code: DsRemoteErrorCode; message: string } {
   if (capability) return { code: 'REMOTE_CAPABILITY_UNAVAILABLE', message: `ds-harness-remote 缺少当前操作所需能力：${capability}` }
-  if (getCordisService(ctx, 'dshRemote') !== undefined) {
+  if (DS_REMOTE_HOST_NAMES.some(name => getCordisService(ctx, name) !== undefined)) {
     return { code: 'REMOTE_CLIENT_UNAVAILABLE', message: 'ds-harness-remote 已启用，但远程客户端尚未就绪或未配置客户端模式' }
   }
   return { code: 'REMOTE_PLUGIN_UNAVAILABLE', message: 'ds-harness-remote 插件未安装或未启用' }
