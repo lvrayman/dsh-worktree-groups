@@ -172,6 +172,7 @@
 | 2026-12-08 | [ds-harness-remote 未安装或被禁用时隐藏侧栏远程分区](worklog/2026-12-08-hide-ds-remote-when-plugin-unavailable.md) |
 | 2026-12-08 | [修复子目录工作区在多 worktree 场景下重命名项目标题不生效](worklog/2026-12-08-subdir-workspace-multi-worktree-title-fix.md) |
 | 2026-12-18 | [升级后远程工作区展示修复](worklog/2026-12-18-remote-display.md) |
+| 2026-12-20 | [远程工作区连接中止](worklog/2026-12-20-remote-abort.md) |
 
 ## 架构决策记录（ADR）
 

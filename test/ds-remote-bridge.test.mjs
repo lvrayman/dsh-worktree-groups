@@ -663,6 +663,123 @@ test('Tier 1 preserves the RemoteClient receiver and returns the whole host tree
 })
 
 
+test('sidebar shares the host connection when another remote consumer opens the same peer', async () => {
+  let leases = 0, closes = 0, onReplaced
+  const shared = { client: {
+    rpc: async () => ({ status: 200, json: { ok: true, projects: [], workspaceByPath: { '/work': 'ws' } } }),
+    close: async () => { closes++ },
+  } }
+  const manager = createDsRemoteHostManager(mockCtx({
+    connection: { connect: async () => ({ client: {
+      onClose(fn) { onReplaced = fn; return () => {} },
+      async rpc() { onReplaced(); throw new Error('CONNECTION_REPLACED') },
+    } }) },
+    async acquirePeerRemote(host, signal, options) {
+      assert.equal(host, 'peer')
+      assert.deepEqual(options, { foreground: false, leaseKind: 'tool' })
+      leases++
+      return shared
+    },
+    releaseToolLease(remote) { assert.equal(remote, shared); leases-- },
+  }))
+  const result = await manager.connectHost('peer')
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.state.workspaceByPath['/work'], 'ws')
+  await manager.connectHost('peer')
+  assert.equal(leases, 1)
+  manager.disconnectHost('peer')
+  assert.equal(leases, 0)
+  assert.equal(closes, 0)
+})
+
+test('initial tree retries a dropped link once and releases both leases', async () => {
+  let attempts = 0, releases = 0
+  const manager = createDsRemoteHostManager(mockCtx({
+    async acquirePeerRemote() {
+      const first = ++attempts === 1
+      let drop
+      return { client: {
+        onClose(fn) { drop = fn; return () => {} },
+        async rpc() {
+          if (first) drop()
+          return { status: 200, json: { ok: true, projects: [], workspaceByPath: { '/work': 'ws' } } }
+        },
+      } }
+    },
+    releaseToolLease() { releases++ },
+  }))
+  const result = await manager.connectHost('peer')
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.state.workspaceByPath['/work'], 'ws')
+  assert.equal(attempts, 2)
+  assert.equal(releases, 1)
+  manager.disconnectHost('peer')
+  assert.equal(releases, 2)
+})
+
+test('repeated close stops after one retry and reports a dropped remote link', async () => {
+  let attempts = 0
+  const manager = createDsRemoteHostManager(mockCtx({
+    async acquirePeerRemote() {
+      if (++attempts > 2) throw new Error('unexpected third attempt')
+      let drop
+      return { client: {
+        onClose(fn) { drop = fn; return () => {} },
+        async rpc() { drop() },
+      } }
+    },
+    releaseToolLease() {},
+  }))
+  const result = await manager.connectHost('peer')
+  assert.equal(result.ok, false)
+  assert.equal(attempts, 2)
+  assert.match(result.message, /远端连接已断开/)
+})
+
+test('pending lease arriving after explicit disconnect is returned without retry', async () => {
+  let resolveLease, attempts = 0, releases = 0
+  const manager = createDsRemoteHostManager(mockCtx({
+    acquirePeerRemote() {
+      attempts++
+      return new Promise(resolve => { resolveLease = resolve })
+    },
+    releaseToolLease() { releases++ },
+  }))
+  const pending = manager.connectHost('peer')
+  manager.disconnectHost('peer')
+  resolveLease({ client: {} })
+  const result = await pending
+  assert.equal(result.ok, false)
+  assert.equal(result.state.phase, 'disconnected')
+  assert.equal(attempts, 1)
+  assert.equal(releases, 1)
+})
+
+test('initial tree uses the native gateway after plugin tree closes the channel, including refresh', async () => {
+  let probes = 0, dials = 0
+  const manager = createDsRemoteHostManager(mockCtx({
+    async acquirePeerRemote() {
+      dials++
+      let drop
+      return { client: {
+        onClose(fn) { drop = fn; return () => {} },
+        async rpc(method) { if (method === 'plugin.route.call') { probes++; drop() } },
+      } }
+    },
+    releaseToolLease() {},
+  }), {
+    buildGatewayTree: async () => ({ projects: [], ungrouped: [], workspaceByPath: { '/work': 'ws' }, archivedSessionIds: [] }),
+  })
+  for (let i = 0; i < 2; i++) {
+    const result = await manager.connectHost('peer')
+    assert.equal(result.ok, true, result.message)
+    assert.equal(result.state.treeMode, 'tier2')
+    assert.equal(result.state.workspaceByPath['/work'], 'ws')
+  }
+  assert.equal(probes, 1)
+  assert.equal(dials, 2)
+})
+
 test('failed tree refresh retains the last snapshot of a live connection', async () => {
   let fail = false
   const manager = createDsRemoteHostManager(mockCtx({

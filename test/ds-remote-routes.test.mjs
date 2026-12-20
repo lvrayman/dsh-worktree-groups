@@ -6,14 +6,14 @@ import { buildTreePayload, buildTreePayloadFromRemoteGateway, registerRoutes } f
 
 const prefix = '/dsh-worktree-groups/ds-remote'
 
-function setupRoutes(services) {
+function setupRoutes(services, disposers = []) {
   const routes = new Map()
   registerRoutes({
     get(name) {
-      if (name === 'webServer') return { register: ({ path, handler }) => routes.set(path, handler) }
+      if (name === 'webServer') return { register: ({ path, handler }) => { routes.set(path, handler); return () => routes.delete(path) } }
       return services[name]
     },
-    effect(fn) { fn() },
+    effect(fn) { disposers.push(fn()) },
   })
   return async (endpoint, body, { method = body === undefined ? 'GET' : 'POST', status: expectedStatus = 200 } = {}) => {
     const handler = routes.get(prefix + endpoint)
@@ -162,6 +162,19 @@ function remoteFixture({ nativeRouting = true, runSessionTool, toolAvailable = t
   }
   return { request: setupRoutes({ dshRemoteClient: client, typertGateway: nativeRouting === true ? gw : nativeRouting || undefined }), handles, calls, localCalls, gw }
 }
+
+test('route disposal releases the sidebar lease without closing the shared peer', async () => {
+  const disposers = []
+  let releases = 0
+  const request = setupRoutes({ dsHarnessRemoteClient: {
+    async acquirePeerRemote() { return { client: { rpc: async () => ({ status: 200, json: { ok: true, projects: [] } }) } } },
+    releaseToolLease() { releases++ },
+  } }, disposers)
+  assert.equal((await request('/connect', { hostId: 'peer' })).ok, true)
+  assert.equal(releases, 0)
+  for (const dispose of disposers) dispose()
+  assert.equal(releases, 1)
+})
 
 test('disconnect CAS ignores an older connect receipt and preserves unconditional disconnect', async () => {
   const { request } = remoteFixture()

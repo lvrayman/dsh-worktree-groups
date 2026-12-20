@@ -138,6 +138,9 @@ export interface DsRemoteToolRemoteHandle {
 }
 
 export interface DsRemoteClientLike {
+  acquirePeerRemote?: (hostId: string, signal: AbortSignal,
+    options: { foreground: false; leaseKind: 'tool' }) => Promise<DsRemoteToolRemoteHandle>
+  releaseToolLease?: (remote: DsRemoteToolRemoteHandle) => void
   identity?: unknown
   ensureIdentity?: () => Promise<unknown>
   status?: () => unknown
@@ -210,9 +213,30 @@ interface InternalHostState {
   liveLifetime?: AbortController
   treeVersion?: number
   liveRemote?: DsRemoteToolRemoteHandle
+  releaseRemote?: () => void
   liveGateway?: RemoteLiveGatewayLike
   seededCatalogGateway?: RemoteLiveGatewayLike
   unsubClose?: () => void
+}
+
+function remoteOpener(client: DsRemoteClientLike) {
+  if (typeof client.acquirePeerRemote === 'function' && typeof client.releaseToolLease === 'function') {
+    const acquire = client.acquirePeerRemote.bind(client)
+    const release = client.releaseToolLease.bind(client)
+    return async (hostId: string, signal: AbortSignal) => {
+      const remote = await acquire(hostId, signal, { foreground: false, leaseKind: 'tool' })
+      return { remote, release: () => release(remote) }
+    }
+  }
+  const connection = client.connection
+  if (typeof connection?.connect !== 'function') return undefined
+  const connect = connection.connect.bind(connection)
+  return async (hostId: string, signal: AbortSignal) => {
+    if (client.identity === undefined) await client.ensureIdentity?.()
+    signal.throwIfAborted()
+    const remote = await connect(hostId, signal, { background: true })
+    return { remote, release: () => { void remote.client?.close?.().catch(() => undefined) } }
+  }
 }
 
 function supportsNativeWrites(remote: DsRemoteToolRemoteHandle, gateway: RemoteLiveGatewayLike | undefined): boolean {
@@ -407,6 +431,7 @@ function createScopedSignal(parent?: AbortSignal, timeoutMs = DEFAULT_TIMEOUT_MS
 }
 
 export interface DsRemoteHostManager {
+  dispose(): void
   listHosts(signal?: AbortSignal): Promise<{
     ok: boolean
     available: boolean
@@ -1063,14 +1088,13 @@ export function createDsRemoteHostManager(
     delete st.unsubClose
     st.liveLifetime?.abort()
     delete st.liveLifetime
-    const remote = st.liveRemote
+    const release = st.releaseRemote
+    delete st.releaseRemote
     delete st.liveRemote
     delete st.liveGateway
     delete st.seededCatalogGateway
     router.unbindHost(hostId)
-    if (typeof remote?.client?.close === 'function') {
-      void remote.client.close().catch(() => undefined)
-    }
+    release?.()
   }
 
   const bindTreeWorkspaces = (
@@ -1132,6 +1156,7 @@ export function createDsRemoteHostManager(
     }
   }
 
+  const gatewayOnly = new WeakSet<DsRemoteToolRemoteHandle>()
   const loadTreeOverRemote = async (
     hostId: string,
     remote: DsRemoteToolRemoteHandle,
@@ -1140,7 +1165,7 @@ export function createDsRemoteHostManager(
     activeSignal: AbortSignal,
   ): Promise<{ mode: DsRemoteTreeMode; data: DsRemoteTreeData } | undefined> => {
     const gateway = treeGateway(remote, liveGateway)
-    if (remote.features?.pluginRoute !== false && typeof remote.client?.rpc === 'function') {
+    if (!gatewayOnly.has(remote) && remote.features?.pluginRoute !== false && typeof remote.client?.rpc === 'function') {
       try {
         const data = parsePluginTree(await invokePluginRoute(remote, 'tree', {}, activeSignal))
         if (data !== undefined) return { mode: 'tier1', data: await withWorkspacePins(data, gateway, activeSignal) }
@@ -1362,52 +1387,58 @@ export function createDsRemoteHostManager(
       let treeData: DsRemoteTreeData | undefined
       const treeVersion = st.treeVersion
 
-      // 优先走单一持久化后台连接（彻底消除并发握手导致的 CONNECTION_REPLACED 4003，并支撑原生对话直通）
-      if (typeof client.connection?.connect === 'function') {
-        let liveRemote = st.liveRemote
-        let liveGateway = st.liveGateway
-        if (liveRemote === undefined) {
-          if (client.identity === undefined && typeof client.ensureIdentity === 'function') {
-            await client.ensureIdentity()
-          }
-          liveRemote = await client.connection.connect(trimmed, scoped.signal, { background: true })
-          if (st.controller !== hostController || hostController.signal.aborted) {
-            void liveRemote.client?.close?.().catch(() => undefined)
-            return { ok: false, state: snapshotOf(trimmed, st), code: 'REMOTE_CALL_FAILED', message: '连接已取消' }
-          }
-          liveGateway =
-            typeof client.remoteTypertGateway === 'function'
-              ? client.remoteTypertGateway(liveRemote)
-              : typeof liveRemote.client?.rpc === 'function'
-                ? createUnaryGatewayAdapter(liveRemote.client.rpc.bind(liveRemote.client))
-                : undefined
-          st.liveRemote = liveRemote
-          st.liveLifetime = new AbortController()
-          delete st.pinnedSessionIds
-          if (liveGateway !== undefined) st.liveGateway = liveGateway
-          if (typeof liveRemote.client?.onClose === 'function') {
-            const capturedRemote = liveRemote
-            st.unsubClose = liveRemote.client.onClose(() => {
-              if (st.liveRemote === capturedRemote) {
-                st.liveLifetime?.abort()
-                delete st.liveLifetime
-                delete st.liveRemote
-                delete st.liveGateway
-                delete st.unsubClose
-                delete st.pinnedSessionIds
-                router.unbindHost(trimmed)
-                if (st.phase === 'connected' || st.phase === 'connecting') {
-                  st.phase = 'error'
-                  st.error = '远端连接已断开，请点击重试连接'
-                }
-              }
+      // Share the host pool with tools and native Remote. A second dial replaces the first peer.
+      const acquire = remoteOpener(client)
+      if (acquire) {
+        let loaded: Awaited<ReturnType<typeof loadTreeOverRemote>>
+        for (let attempt = 0; ; attempt++) {
+          let liveRemote = st.liveRemote
+          let liveGateway = st.liveGateway
+          if (liveRemote === undefined) {
+            const { remote, release } = await acquire(trimmed, scoped.signal)
+            liveRemote = remote
+            if (st.controller !== hostController || scoped.signal.aborted) {
+              release()
+              scoped.signal.throwIfAborted()
+              throw new Error('连接已取消')
+            }
+            // A plugin tree response can close the transport. Do not repeat the same probe on refresh.
+            if (attempt > 0 && options.buildGatewayTree && treeGateway(remote, undefined)) gatewayOnly.add(remote)
+            st.releaseRemote = release
+            liveGateway =
+              typeof client.remoteTypertGateway === 'function'
+                ? client.remoteTypertGateway(liveRemote)
+                : typeof liveRemote.client?.rpc === 'function'
+                  ? createUnaryGatewayAdapter(liveRemote.client.rpc.bind(liveRemote.client))
+                  : undefined
+            st.liveRemote = liveRemote
+            st.liveLifetime = new AbortController()
+            delete st.pinnedSessionIds
+            if (liveGateway !== undefined) st.liveGateway = liveGateway
+            const lifetime = st.liveLifetime
+            st.unsubClose = liveRemote.client?.onClose?.(() => {
+              if (st.liveLifetime !== lifetime) return
+              closeLiveConnection(trimmed, st)
+              delete st.pinnedSessionIds
+              st.phase = 'error'
+              st.error = '远端连接已断开，请点击重试连接'
             })
           }
+          const lifetime = st.liveLifetime?.signal
+          try {
+            if (!lifetime) throw new Error(st.error)
+            const liveSignal = AbortSignal.any([scoped.signal, lifetime])
+            loaded = await loadTreeOverRemote(trimmed, liveRemote, liveGateway, undefined, liveSignal)
+            liveSignal.throwIfAborted()
+            break
+          } catch (error) {
+            scoped.signal.throwIfAborted()
+            if (lifetime && !lifetime.aborted) throw error
+            if (isRefresh || attempt > 0) throw new Error('远端连接已断开，请点击重试连接')
+            st.phase = 'connecting'
+            delete st.error
+          }
         }
-
-        const liveSignal = AbortSignal.any([scoped.signal, st.liveLifetime!.signal])
-        const loaded = await loadTreeOverRemote(trimmed, liveRemote, liveGateway, undefined, liveSignal)
-        liveSignal.throwIfAborted()
         if (isRefresh && st.treeVersion !== treeVersion) return connectedResponse(trimmed, st)
         if (isRefresh && st.projects !== undefined && loaded === undefined) throw new Error('目标主机树刷新失败')
         if (loaded !== undefined) {
@@ -1466,6 +1497,7 @@ export function createDsRemoteHostManager(
         if (isRefresh && st.liveRemote !== undefined) {
           st.phase = 'connected'
         } else {
+          closeLiveConnection(trimmed, st)
           st.phase = 'error'
           st.error = classified.message
           st.errorCode = classified.code
@@ -1479,6 +1511,11 @@ export function createDsRemoteHostManager(
   }
 
   return {
+    dispose() {
+      for (const hostId of states.keys()) this.disconnectHost(hostId)
+      states.clear()
+    },
+
     async listHosts(signal) {
       const client = getDsRemoteClient(ctx)
       const { globalMode, activeTargetDeviceId } = readGlobalMode(client)
@@ -1532,7 +1569,7 @@ export function createDsRemoteHostManager(
       }
       const client = getDsRemoteClient(ctx)
       if (client === undefined) return { ok: false, ...unavailableRemote(ctx) }
-      if (typeof client.connection?.connect !== 'function' && typeof client.discoverToolWorkspaces !== 'function') {
+      if (!remoteOpener(client) && typeof client.discoverToolWorkspaces !== 'function') {
         return { ok: false, ...unavailableRemote(ctx, 'connection.connect / discoverToolWorkspaces') }
       }
       const st = getOrCreateState(trimmed)

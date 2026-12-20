@@ -3289,10 +3289,10 @@ export function registerRoutes(ctx: Context): void {
   registerSessionActivityObserver(ctx)
   attachRemoteHostBridge(ctx)
 
-  const register = (path: string, label: string, handler: RouteHandler): void => {
+  const register = (path: string, label: string, handler: RouteHandler, onDispose?: () => void): void => {
     ctx.effect(
-      () =>
-        webServer.register?.({
+      () => {
+        const unregister = webServer.register?.({
           kind: 'exact',
           path,
           handler: async (req, res) => {
@@ -3304,7 +3304,11 @@ export function registerRoutes(ctx: Context): void {
               else res.end()
             }
           },
-        }) ?? (() => undefined),
+        })
+        return () => {
+          try { unregister?.() } finally { onDispose?.() }
+        }
+      },
       `dsh-worktree-groups: ${label} route`,
     )
   }
@@ -3424,7 +3428,7 @@ export function registerRoutes(ctx: Context): void {
     const hostId = bodyString(body, 'hostId') ?? ''
     const result = await dsRemote.connectHost(hostId)
     json(res, 200, result)
-  })
+  }, () => dsRemote.dispose())
 
   register(ROUTE_PATHS.dsRemoteDisconnect, 'ds-remote-disconnect', async (req, res) => {
     const body = await readBody(req)
