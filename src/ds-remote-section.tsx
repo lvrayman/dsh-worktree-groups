@@ -1375,10 +1375,11 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
     [connectHost],
   )
 
+  const hasConnectedHost = pinnedHosts.some(({ hostId }) => runtimeByHost[hostId]?.phase === 'connected')
   // 1. 将宿主 sessionsSnapshot.byId 实时状态叠加并回写至 runtimeByHost，
   //    同时在远端会话从 blank -> 非空白 或 running -> 结束时触发静默刷新同步远端标题。
   useEffect(() => {
-    if (fullRemoteMode) return
+    if (fullRemoteMode || !hasConnectedHost || pluginUnavailable) return
     if (liveSessionsById === undefined && sessionStatus === undefined && liveProjectionsBySession === undefined) return
 
     setRuntimeByHost((prev) => {
@@ -1429,7 +1430,7 @@ export function DsRemoteSections(props: DsRemoteSectionsProps): ReactNode {
         }
       }
     }
-  }, [fullRemoteMode, liveSessionsById, sessionStatus, liveProjectionsBySession, scheduleSilentRefresh])
+  }, [fullRemoteMode, hasConnectedHost, pluginUnavailable, liveSessionsById, sessionStatus, liveProjectionsBySession, scheduleSilentRefresh])
 
   // 2. 从远端会话切换到其他会话时，静默刷新原远端主机树，确保远端标题与非空白状态落盘同步。
   useEffect(() => {

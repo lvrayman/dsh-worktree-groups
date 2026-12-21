@@ -8,18 +8,8 @@
  *
  * ## 数据组装（本文件的重头）
  *
- * 侧栏树的数据必须同时覆盖两个事实源，见 `docs/INTERFACES.md` §2.7 裁定 6：
- *
- * | 事实 | 来源 | 为什么不能用另一个 |
- * |---|---|---|
- * | 全量历史会话（含 cwd 已删除的孤儿） | `ctx.sessionPersistence.list()` | `sessions` 只有进程内活着的实例 |
- * | 实时状态（running/blank/updatedAt/title） | `ctx.sessionController.list()` | `sessionPersistence` 只有 `createdAt`、没有 `updatedAt` |
- * | 工作区（id/path/title） | `ctx.workspaceRegistry.list()` | `sessionIds` getter 会实时过滤掉死 cwd 会话（§A4.5） |
- * | worktree 事实 | `scanRepo()`（按 commonDir 去重 + 30s 缓存） | — |
- *
- * 两侧按 `sessionId` **左连接**到全量历史之上：以全量历史为主表，实时状态只补字段。
- * 孤儿会话没有 summary ⇒ `updatedAt` 必须按裁定 7 回退到 `header.createdAt`，
- * 否则会得到 `undefined`（排序 NaN / 排到末尾）。
+ * `sessionController.list()` 已汇总可见历史和活会话（含 cwd 路径已删除的历史）。
+ * 旧宿主缺失控制器或结果不可用时，合并持久化 header 与可用摘要。
  */
 
 import { execFile } from 'node:child_process'
@@ -31,7 +21,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
 import { listRepoBranches, normalizePath, runGit, scanRepo } from './git.js'
-import { attachLastActivityTimes, registerSessionActivityObserver, sessionActivityVersion } from './activity.js'
+import {
+  attachLastActivityTimes,
+  registerSessionActivityObserver,
+  sessionActivityVersion,
+  sessionChangedSince,
+  sessionMembershipSince,
+} from './activity.js'
 import { createFileLedger } from './ledger.js'
 import { buildProjects, collectUngrouped, routeKeyOf, sideOfRepoKey, sideOfWorkspace } from './projects.js'
 import {
@@ -146,6 +142,7 @@ interface PersistenceSnapshot {
  */
 interface HostSessionPersistence {
   list?: (options?: { signal?: AbortSignal }) => Promise<readonly PersistenceSnapshot[]>
+  stat?: (id: string, options?: { signal?: AbortSignal }) => Promise<PersistenceSnapshot | undefined>
 }
 
 /** `SessionSummary` 的宽松投影（宿主契约 §A2.2；字段全部按需校验）。 */
@@ -355,6 +352,15 @@ interface ScanCacheEntry {
  * 的指纹是「`<path>/.git` 是否存在」，`git init` 后立即失效。
  */
 const scanCache = new Map<string, ScanCacheEntry>()
+
+/** 同仓的子目录、主树和所有 worktree 都可能作为扫描入口。 */
+function invalidateRepoScanCache(mainPath: string, changedPath: string): void {
+  const commonDir = scanCache.get(mainPath)?.repo?.commonDir
+  for (const [path, { repo }] of scanCache) {
+    const sameRepo = repo !== null && (repo.commonDir === commonDir || normalizePath(repo.mainPath) === mainPath)
+    if (sameRepo || path === changedPath || path === mainPath) scanCache.delete(path)
+  }
+}
 
 /** 指纹一致时缓存的最长复用时间（兜底：指纹覆盖不到的罕见变化，最迟 5 分钟收敛）。 */
 export const SCAN_CACHE_MAX_AGE_MS = 5 * 60_000
@@ -584,6 +590,10 @@ export async function loadSessionSummaries(
   ctx: Context,
   signal?: AbortSignal,
 ): Promise<Map<string, SummaryLike>> {
+  return (await sessionSummarySource(ctx, signal)).summaries
+}
+
+async function sessionSummarySource(ctx: Context, signal?: AbortSignal) {
   const summaries = new Map<string, SummaryLike>()
 
   const controller = getService<HostSessionController>(ctx, 'sessionController')
@@ -601,14 +611,19 @@ export async function loadSessionSummaries(
         const id = summaryId(summary)
         if (id !== undefined && !summaries.has(id)) summaries.set(id, summary)
       }
+      // 空表可能来自旧宿主未就绪，坏行/重复 id 则不能证明历史完整。
+      if (items.length > 0 && summaries.size === items.length &&
+          items.every(item => finiteNumber(item.updatedAt) !== undefined)) {
+        return { summaries, complete: true }
+      }
     } catch {
       // 快照不可用（sessions/agents 尚未就绪）：降级到下一来源
     }
   }
-  if (summaries.size > 0) return summaries
+  if (summaries.size > 0) return { summaries, complete: false }
 
   const sessions = getService<HostSessions>(ctx, 'sessions')
-  if (sessions === undefined) return summaries
+  if (sessions === undefined) return { summaries, complete: false }
 
   const absorbList = (list: unknown): void => {
     if (!Array.isArray(list)) return
@@ -663,7 +678,7 @@ export async function loadSessionSummaries(
     }
   }
 
-  return summaries
+  return { summaries, complete: false }
 }
 
 /**
@@ -678,31 +693,24 @@ export async function buildSessionRows(
   ctx: Context,
   signal?: AbortSignal,
 ): Promise<{ rows: SessionRow[]; summaries: Map<string, SummaryLike> }> {
-  const persistence = getService<HostSessionPersistence>(ctx, 'sessionPersistence')
-  // 2026-11-14 PERF1：两路列举互不依赖 ⇒ 并行发起（旧实现串行，耗时相加）。
-  // 宿主签名是 `list(options)`（`options?.signal`），必须传对象而不是裸 signal，
-  // 否则取消信号在入口丢失（`docs/HOST-CONTRACTS.md` §A1.2 的宿主源码为证）。
-  const listPersisted = persistence?.list
-  const persisted: Promise<readonly PersistenceSnapshot[]> | undefined =
-    typeof listPersisted === 'function'
-      ? (async () => {
-          try {
-            return (await listPersisted.call(persistence, { signal })) ?? []
-          } catch {
-            // 存储故障：退化为「只有实时会话」而不是整棵树失败。
-            return []
-          }
-        })()
-      : undefined
-  const summaries = await loadSessionSummaries(ctx, signal)
-
+  const { summaries, complete } = await sessionSummarySource(ctx, signal)
   const rows: SessionRow[] = []
-  if (persisted !== undefined) {
-    const snapshots = await persisted
+  if (!complete) {
+    for (const id of summaries.keys()) {
+      if (!allowsSession(ctx, id)) summaries.delete(id)
+    }
+    const persistence = getService<HostSessionPersistence>(ctx, 'sessionPersistence')
+    let snapshots: readonly PersistenceSnapshot[] = []
+    try {
+      const result = await persistence?.list?.({ signal })
+      if (Array.isArray(result)) snapshots = result
+    } catch {
+      // 存储故障仍保留可用的实时摘要。
+    }
     for (const snapshot of snapshots) {
       const header = snapshot?.header
       const sessionId = nonEmptyString(header?.id)
-      if (sessionId === undefined) continue
+      if (sessionId === undefined || !allowsSession(ctx, sessionId)) continue
       rows.push(toSessionRow(sessionId, header, summaries.get(sessionId)))
     }
   }
@@ -930,6 +938,12 @@ export interface TreeSnapshot {
 
 /** {@link collectSnapshot} 的可注入依赖（测试用；生产走默认实现）。 */
 export interface SnapshotOptions {
+  /** 本机路径操作无需列举会话。远程网关仍需用会话定位 Git 执行目录。 */
+  includeSessions?: boolean
+  /** 打开工作区时先检查本机白名单，未命中再解析远程归属。 */
+  skipRemoteFacts?: boolean
+  /** HTTP 轮询合并自动写入；显式归档与直接构建仍等待持久化。 */
+  deferLedgerWrite?: boolean
   /** 台账存储；缺省时用 `createFileLedger()`（`<DSH home>/worktree-groups.json`）。 */
   ledger?: LedgerStore
   /** 取消信号。 */
@@ -954,10 +968,10 @@ export const SESSION_ROWS_MAX_AGE_MS = 30_000
 
 interface SessionRowsCacheEntry {
   builtAt: number
-  /** 构建**开始前**读到的活动版本号（构建期间的活动会让下一次请求重列）。 */
+  /** 构建期间到达的事件留给下一次增量刷新。 */
   activityVersion: number
-  /** 构建开始前的活会话 id 集合签名。 */
-  liveSignature: string
+  liveIds: Set<string>
+  index: Map<string, number>
   rows: SessionRow[]
 }
 
@@ -970,71 +984,159 @@ function clearSessionRowsCache(): void {
   treeFlightEpoch += 1
 }
 
-/**
- * 活会话 id 集合签名：`ctx.sessions.list()` 是纯内存操作（宿主 SessionStore），
- * 新建 / 关闭会话会立即改变它 —— 用它作为「会话集合变了」的廉价信号。
- */
-function liveSessionSignature(ctx: Context): string {
+type LiveSession = SummaryLike & Pick<PersistenceSnapshot, 'header'>
+
+function liveSessions(ctx: Context): Map<string, LiveSession> | undefined {
   const sessions = getService<HostSessions>(ctx, 'sessions')
-  if (typeof sessions?.list !== 'function') return ''
+  const live = new Map<string, LiveSession>()
+  if (typeof sessions?.list !== 'function') return undefined
   try {
-    const list = (sessions.list as () => unknown).call(sessions)
-    if (!Array.isArray(list)) return ''
-    const ids: string[] = []
-    for (const entry of list) {
-      if (typeof entry !== 'object' || entry === null) continue
-      const id = nonEmptyString((entry as { id?: unknown }).id)
-        ?? nonEmptyString((entry as { header?: { id?: unknown } }).header?.id)
-        ?? nonEmptyString((entry as { sessionId?: unknown }).sessionId)
-      if (id !== undefined) ids.push(id)
+    const list = sessions.list()
+    if (!Array.isArray(list)) return undefined
+    for (const session of list) {
+      const id = session && (summaryId(session) ?? nonEmptyString(session.header?.id))
+      if (id) live.set(id, session)
     }
-    return ids.sort().join('\u0000')
   } catch {
-    return ''
+    // 老宿主可能没有活会话表，TTL 仍会对账。
+    return undefined
+  }
+  return live
+}
+
+/** 只对发生变化的活会话读取宿主增量投影。禁止打开冷会话或回放日志。 */
+function liveRow(ctx: Context, id: string, session: LiveSession, prior?: SessionRow): SessionRow | undefined {
+  const query = getService<{ getListMetadata?(session: LiveSession): { blank: boolean; lastPromptAt?: number } }>(ctx, 'sessionQuery')
+  const projections = getService<{
+    getProjections?(session: LiveSession, keys: string[]): SummaryLike['projections']
+  }>(ctx, 'sessionProjections')
+  try {
+    const metadata = query?.getListMetadata?.(session)
+    const updatedAt = finiteNumber(session.updatedAt) ?? finiteNumber(session.header?.createdAt)
+    const blank = metadata?.blank ?? session.blank
+    if (updatedAt === undefined || typeof blank !== 'boolean') return undefined
+    return toSessionRow(id, session.header, {
+      ...prior,
+      updatedAt: Math.max(updatedAt, finiteNumber(metadata?.lastPromptAt) ?? 0, prior?.updatedAt ?? 0),
+      blank,
+      title: summaryTitle(session) ?? prior?.title,
+      running: session.running ?? prior?.running,
+      projections: projections?.getProjections?.(session, ['title']),
+    })
+  } catch {
+    return undefined
   }
 }
 
-/** 用宿主 `agents` 服务（纯内存）刷新缓存行的运行态；服务缺席时保持原值。 */
-function refreshRunning(ctx: Context, rows: SessionRow[]): void {
-  const agents = getService<{ get?: (id: string) => { status?: unknown } | undefined }>(ctx, 'agents')
-  if (typeof agents?.get !== 'function') return
-  for (const row of rows) {
+function coldRow(ctx: Context, id: string, header: PersistenceSnapshot['header'], prior?: SessionRow): SessionRow {
+  const projections = getService<{
+    getProjectionsFromCache?(header: PersistenceSnapshot['header'], keys: string[]): {
+      values?: { title?: unknown; sessionListMetadata?: { lastPromptAt?: unknown; blank?: unknown } }
+    } | undefined
+  }>(ctx, 'sessionProjections')
+  const values = projections?.getProjectionsFromCache?.(header, ['title', 'sessionListMetadata'])?.values
+  return toSessionRow(id, header, {
+    ...prior,
+    updatedAt: Math.max(prior?.updatedAt ?? 0, finiteNumber(header?.createdAt) ?? 0, finiteNumber(values?.sessionListMetadata?.lastPromptAt) ?? 0),
+    running: false,
+    title: nonEmptyString(values?.title) ?? prior?.title,
+    blank: values?.sessionListMetadata?.blank ?? prior?.blank,
+  })
+}
+
+function allowsSession(ctx: Context, id: string): boolean {
+  const access = getService<{ allows?(resource: { kind: string; id: string }): boolean }>(ctx, 'remoteAccess')
+  try {
+    return !access?.allows || access.allows({ kind: 'session', id }) === true
+  } catch {
+    return false
+  }
+}
+
+function indexRows(rows: SessionRow[]) {
+  return new Map(rows.map((row, i) => [row.sessionId, i]))
+}
+
+/** 空闲时只读活会话的运行态。按需复制，避免污染已交付的快照。 */
+async function refreshSessionRows(
+  ctx: Context,
+  entry: SessionRowsCacheEntry,
+  live: Map<string, LiveSession> | undefined,
+  version: number,
+  signal?: AbortSignal,
+): Promise<SessionRowsCacheEntry | undefined> {
+  const agents = getService<{ get?(id: string): { status?: unknown } | undefined }>(ctx, 'agents')
+  const removed = new Set<string>()
+  let changed = version !== entry.activityVersion
+  const membership = changed ? sessionMembershipSince(ctx, entry.activityVersion) : new Set<string>()
+  // 缺少活会话表时无法区分刚创建未持久化与已退出，交给控制器对账。
+  if (!live && membership.size) return undefined
+  let rows = entry.rows.slice()
+  const refreshRunning = (id: string, position: number): void => {
+    if (!agents?.get) return
     try {
-      row.running = agents.get(row.sessionId)?.status === 'running'
+      const running = agents.get(id)?.status === 'running'
+      if (running !== rows[position].running) rows[position] = { ...rows[position], running }
     } catch {
-      // 单条失败保持原值
+      // 宿主临时不可用时保留原状态。
     }
   }
+  if (!live && agents?.get) entry.index.forEach((i, id) => refreshRunning(id, i))
+  for (const [id, session] of live ?? []) {
+    const i = entry.index.get(id)
+    const added = !entry.liveIds.has(id) || membership.has(id)
+    if (added && !allowsSession(ctx, id)) continue
+    if (added || (i !== undefined && sessionChangedSince(id, entry.activityVersion))) {
+      const next = liveRow(ctx, id, session, i === undefined ? undefined : rows[i])
+      if (next) {
+        if (i === undefined) rows.push(next)
+        else rows[i] = next
+        changed = true
+      } else if (added) return undefined
+    } else if (i === undefined) continue
+    refreshRunning(id, i ?? rows.length - 1)
+  }
+  // session/disposed 只表示退出内存，不能据此删除持久化历史。
+  for (const id of entry.liveIds) {
+    if (live && !live.has(id) && entry.index.has(id)) membership.add(id)
+  }
+  for (const id of membership) {
+    if (live?.has(id) || !allowsSession(ctx, id)) continue
+    const i = entry.index.get(id)
+    const persistence = getService<HostSessionPersistence>(ctx, 'sessionPersistence')
+    if (!persistence?.stat) return undefined
+    try {
+      const stored = await persistence.stat(id, { signal })
+      if (stored === undefined) removed.add(id)
+      else if (stored.header?.id !== id) return undefined
+      else if (i === undefined) rows.push(coldRow(ctx, id, stored.header))
+      else rows[i] = coldRow(ctx, id, stored.header, rows[i])
+    } catch {
+      return undefined
+    }
+  }
+  if (removed.size) rows = rows.filter(row => !removed.has(row.sessionId))
+  if (changed || removed.size) {
+    rows = rows.map(row => ({ ...row }))
+    attachLastActivityTimes(rows)
+  }
+  const index = removed.size || rows.length !== entry.rows.length ? indexRows(rows) : entry.index
+  return { ...entry, index, rows, liveIds: live ? new Set(live.keys()) : entry.liveIds, activityVersion: version }
 }
 
-/**
- * 带缓存的 {@link buildSessionRows}。
- *
- * 根因（实测）：`sessionController.list()` 与 `sessionPersistence.list()` 各自全量扫一遍
- * 会话目录（读每个文件首行 + stat），3753 个会话时单次 `/tree` 约 0.7–1.4 s。
- * 复用条件（全部满足）：
- * - 自上次列举以来**没有**任何宿主 `session/event`（{@link sessionActivityVersion} 未变）；
- * - 活会话 id 集合未变（新建 / 关闭会话立即失效）；
- * - 未超过 {@link SESSION_ROWS_MAX_AGE_MS}。
- * 复用时仍重算 `lastActivityAt` 与运行态（都只读内存）。
- */
 async function cachedSessionRows(ctx: Context, now: number, signal?: AbortSignal): Promise<SessionRow[]> {
   const version = sessionActivityVersion()
-  const live = liveSessionSignature(ctx)
-  const entry = sessionRowsCache.get(ctx as object)
-  if (
-    entry !== undefined &&
-    entry.activityVersion === version &&
-    entry.liveSignature === live &&
-    now >= entry.builtAt &&
-    now - entry.builtAt < SESSION_ROWS_MAX_AGE_MS
-  ) {
-    refreshRunning(ctx, entry.rows)
-    attachLastActivityTimes(entry.rows)
-    return entry.rows
+  const live = liveSessions(ctx)
+  const entry = sessionRowsCache.get(ctx)
+  if (entry && now >= entry.builtAt && now - entry.builtAt < SESSION_ROWS_MAX_AGE_MS) {
+    const next = await refreshSessionRows(ctx, entry, live, version, signal)
+    if (next) {
+      sessionRowsCache.set(ctx, next)
+      return next.rows
+    }
   }
   const { rows } = await buildSessionRows(ctx, signal)
-  sessionRowsCache.set(ctx as object, { builtAt: now, activityVersion: version, liveSignature: live, rows })
+  sessionRowsCache.set(ctx, { builtAt: now, activityVersion: version, liveIds: new Set(live?.keys()), rows, index: indexRows(rows) })
   return rows
 }
 
@@ -2157,13 +2259,15 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
 
   const { workspaces, registry } = loadWorkspaces(ctx)
   const archivedSessionIds = loadArchivedSessionIds(registry)
-  const sessions = options.reuseSessions === true
-    ? await cachedSessionRows(ctx, now, signal)
-    : (await buildSessionRows(ctx, signal)).rows
+  const sessions = options.includeSessions === false
+    ? []
+    : options.reuseSessions === true
+      ? await cachedSessionRows(ctx, now, signal)
+      : (await buildSessionRows(ctx, signal)).rows
 
   let ledgerData: LedgerData
   try {
-    ledgerData = await ledger.read()
+    ledgerData = await (ledger.readView?.() ?? ledger.read())
   } catch {
     ledgerData = { version: 1, projects: {}, sessions: {} }
   }
@@ -2189,7 +2293,7 @@ export async function collectSnapshot(ctx: Context, options: SnapshotOptions = {
   // 与本地扫描并行获取远端 git 仓事实（绝不串行叠加 SSH 延迟）。
   const [localScan, remoteFacts] = await Promise.all([
     scanRepos([...candidateSet], now, signal),
-    loadRemoteRepoFacts(ctx, remoteWorkspaces, now, signal),
+    options.skipRemoteFacts ? undefined : loadRemoteRepoFacts(ctx, remoteWorkspaces, now, signal),
   ])
 
   const repos = new Map(localScan.repos)
@@ -2619,7 +2723,7 @@ export async function archiveWorkspaceProject(
   const ledger = remoteState.isRemote
     ? remoteLedgerStore(remoteState.targetKey)
     : (options.ledger ?? (await ledgerStore()))
-  const snapshot = await collectSnapshot(ctx, { ...options, ledger })
+  const snapshot = await collectSnapshot(ctx, { ...options, ledger, includeSessions: false })
   const built = buildProjects({
     workspaces: snapshot.workspaces,
     repos: snapshot.repos,
@@ -2673,7 +2777,7 @@ export async function unarchiveWorkspaceProject(
   const ledger = remoteState.isRemote
     ? remoteLedgerStore(remoteState.targetKey)
     : (options.ledger ?? (await ledgerStore()))
-  const currentLedger = await ledger.read()
+  const currentLedger = await (ledger.readView?.() ?? ledger.read())
   const archivedMap = currentLedger.archivedProjects ?? {}
   if (Object.keys(archivedMap).length === 0) {
     return { ok: true, unarchivedKeys: [] }
@@ -2693,7 +2797,7 @@ export async function unarchiveWorkspaceProject(
           .then((resolved) => normalizePath(resolved))
           .catch(() => normPath)
     const candidatePaths = new Set<string>([normPath, realNormPath])
-    const snapshot = await collectSnapshot(ctx, { ...options, ledger })
+    const snapshot = await collectSnapshot(ctx, { ...options, ledger, includeSessions: false })
     // 1. 直接匹配已归档条目的 path
     for (const [key, entry] of Object.entries(archivedMap)) {
       if (entry.path !== undefined && candidatePaths.has(normalizePath(entry.path))) {
@@ -2784,12 +2888,13 @@ async function updateLedger(
   const ledger = options.ledger ?? (await ledgerStore())
   const now = options.now ?? Date.now()
 
-  await ledger.update((current) => {
+  const update = options.deferLedgerWrite && ledger.updateAuto ? ledger.updateAuto : ledger.update
+  await update.call(ledger, (current) => {
     let changed = false
     const next: LedgerData = {
       version: 1,
       projects: { ...current.projects },
-      sessions: { ...current.sessions },
+      sessions: current.sessions,
       ...(current.archivedProjects === undefined
         ? {}
         : { archivedProjects: { ...current.archivedProjects } }),
@@ -2865,6 +2970,7 @@ async function updateLedger(
           if (prior !== undefined && prior.projectKey === project.key && prior.worktreePath === node.path) {
             continue
           }
+          if (next.sessions === current.sessions) next.sessions = { ...current.sessions }
           next.sessions[session.sessionId] = { projectKey: project.key, worktreePath: node.path }
           changed = true
         }
@@ -3289,7 +3395,7 @@ export function registerRoutes(ctx: Context): void {
   registerSessionActivityObserver(ctx)
   attachRemoteHostBridge(ctx)
 
-  const register = (path: string, label: string, handler: RouteHandler, onDispose?: () => void): void => {
+  const register = (path: string, label: string, handler: RouteHandler, onDispose?: () => void | Promise<void>): void => {
     ctx.effect(
       () => {
         const unregister = webServer.register?.({
@@ -3305,8 +3411,8 @@ export function registerRoutes(ctx: Context): void {
             }
           },
         })
-        return () => {
-          try { unregister?.() } finally { onDispose?.() }
+        return async () => {
+          try { unregister?.() } finally { await onDispose?.() }
         }
       },
       `dsh-worktree-groups: ${label} route`,
@@ -3317,7 +3423,7 @@ export function registerRoutes(ctx: Context): void {
   // 自己到达之前的全部变更），同一时刻至多一个在途 + 一个排队。
   const treeFlight = createTreeFlight(async () => {
     const remoteState = readRemoteClientState(ctx)
-    const payload = await buildTreePayload(ctx, { reuseSessions: true })
+    const payload = await buildTreePayload(ctx, { reuseSessions: true, deferLedgerWrite: true })
     const body = JSON.stringify(payload)
     const etag = `"${createHash('sha1').update(`${remoteState.targetKey}\u0000${body}`).digest('base64url')}"`
     return { body, etag }
@@ -3373,7 +3479,7 @@ export function registerRoutes(ctx: Context): void {
     } catch (error) {
       json(res, 400, { ok: false, message: failMessage(error) })
     }
-  })
+  }, () => defaultLedger?.flush?.())
 
   register(ROUTE_PATHS.worktreeBranches, 'worktree-branches', async (req, res) => {
     const body = await readBody(req)
@@ -3619,6 +3725,16 @@ function resolveRemoteRouteTarget(
   return { isRemote: false }
 }
 
+/** 与 resolveRemoteRouteTarget 使用相同的本地白名单优先级。
+ * 未登记的远端兄弟 worktree 仍须查询远程事实，不能仅按路径前缀判断。 */
+async function collectPathSnapshot(ctx: Context, options: SnapshotOptions, rawPath: unknown): Promise<TreeSnapshot> {
+  const local = await collectSnapshot(ctx, { ...options, includeSessions: false, skipRemoteFacts: true })
+  if (typeof rawPath !== 'string' || !local.workspaces.some(ws => ws.remote !== undefined)) return local
+  const path = normalizePath(rawPath)
+  if (local.knownRepoPaths.has(path) || local.knownWorktreePaths.has(path)) return local
+  return collectSnapshot(ctx, { ...options, includeSessions: false })
+}
+
 /** `POST /workspace-open` 的处理器（导出以便直接单测入参校验与远端路径守卫/委托）。 */
 export async function handleWorkspaceOpen(
   ctx: Context,
@@ -3647,7 +3763,7 @@ export async function handleWorkspaceOpen(
   const { workspaces } = loadWorkspaces(ctx)
   if (workspaces.some((w) => w.remote !== undefined)) {
     try {
-      const snapshot = await collectSnapshot(ctx, options)
+      const snapshot = await collectPathSnapshot(ctx, options, path)
       const remoteTarget = resolveRemoteRouteTarget(snapshot, path)
       if (remoteTarget.isRemote) {
         const service = getRemoteRepoFactsService(ctx)
@@ -3687,7 +3803,7 @@ export async function handleWorkspaceOpen(
     return json(res, 400, { ok: false, message: '工作区注册未返回 id' })
   }
   try {
-    await unarchiveWorkspaceProject(ctx, { path })
+    await unarchiveWorkspaceProject(ctx, { path }, { ...options, skipRemoteFacts: true })
   } catch {
     // 自动解除归档失败不阻塞打开工作区
   }
@@ -3717,7 +3833,7 @@ export async function handleWorktreeBranches(
 
   let snapshot: TreeSnapshot
   try {
-    snapshot = await collectSnapshot(ctx, options)
+    snapshot = await collectPathSnapshot(ctx, options, repoPathRaw)
   } catch (error) {
     return json(res, 400, { ok: false, message: failMessage(error) })
   }
@@ -3790,7 +3906,7 @@ export async function handleWorktreeCreate(
 
   let snapshot: TreeSnapshot
   try {
-    snapshot = await collectSnapshot(ctx, options)
+    snapshot = await collectPathSnapshot(ctx, options, repoPathRaw)
   } catch (error) {
     return json(res, 400, { ok: false, message: failMessage(error) })
   }
@@ -3906,7 +4022,7 @@ export async function handleWorktreeCreate(
   }
 
   // 目录已变，让下一次 /tree 立刻看到新 worktree。
-  clearScanCache()
+  invalidateRepoScanCache(mainPath, normalizePath(worktreePath))
 
   const payload: { ok: true; worktreePath: string; workspaceId?: string; workspaceWarning?: string } = {
     ok: true,
@@ -3941,7 +4057,7 @@ export async function handleWorktreeRemove(
 
   let snapshot: TreeSnapshot
   try {
-    snapshot = await collectSnapshot(ctx, options)
+    snapshot = await collectPathSnapshot(ctx, options, body['path'])
   } catch (error) {
     return json(res, 400, { ok: false, message: failMessage(error) })
   }
@@ -4049,7 +4165,7 @@ export async function handleWorktreeRemove(
     }
   }
 
-  clearScanCache()
+  invalidateRepoScanCache(repoPath, path)
   json(res, 200, { ok: true })
 }
 
@@ -4091,7 +4207,7 @@ export async function handleReveal(
 
   let snapshot: TreeSnapshot
   try {
-    snapshot = await collectSnapshot(ctx, options)
+    snapshot = await collectPathSnapshot(ctx, options, body['path'])
   } catch (error) {
     return json(res, 400, { ok: false, message: failMessage(error) })
   }

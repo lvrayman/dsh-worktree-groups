@@ -525,7 +525,7 @@ DSH 原生侧栏（`@deepseek-ai/dsh-client-ui-workspace`，占据 `sidebar.work
 |---|---|---|
 | **D19** 重新声明 `sidebar.workspaces.directoryFlow` 接回原生目录选择器 | **不可行，改为自建新键** `sidebar.workspaces.worktreeDirectoryFlow` + 自实现 picker（`ctx.get('uiWorkspace').pickDirectory()` → `ctx.workspaces.create({path})`）。**用户可见行为不变** | `SlotCore.register` 对同键重复声明抛错（`dsh-client-ui-slots/lib/index.js:100-103`），而官方 ui-workspace 自己就声明了该键；且它同时提供 `uiWorkspace` 服务，被 5 个客户端插件硬 inject，禁用会导致 `web boot: N entries did not activate` 整页白屏 |
 | **D21** 台账用 `defaultDshHome()` | 改用 **`dshHomePath('worktree-groups.json')`** | `defaultDshHome()` = `homedir()/.dsh`，**不读 `$DSH_HOME`**；`dshHomePath()` 会读。本机 `DSH_HOME=/Users/dev/.dsh` 恰好相同，故当前无可见差异，但换 `$DSH_HOME` 后会写错位置 |
-| **D6/G4** 用 `workspace.sessionIds` 判断归属 | **禁止**，改用 `session.cwd`（T1 的 `buildProjects` 已经是这么做的） | `sessionIds` 是会实时过滤的 getter（`dsh-workspace/lib/index.js:102-104`），cwd 不匹配的会话被静默剔除 ⇒ 会**丢会话**。全量来源 = `sessionPersistence.list()`（含死 cwd） |
+| **D6/G4** 用 `workspace.sessionIds` 判断归属 | **禁止**，改用 `session.cwd`（T1 的 `buildProjects` 已经是这么做的） | `sessionIds` 是会实时过滤的 getter（`dsh-workspace/lib/index.js:102-104`），cwd 不匹配的会话被静默剔除 ⇒ 会**丢会话**。2026-12-21 起优先控制器完整列表，持久化列表用于降级（含死 cwd） |
 | **D10** 「+ 子代理嵌套」 | **撤销**，改为与原生 `sessionVisible` 逐字对齐：**子代理会话不渲染任何行**（树上与搜索都不出现），只保留父行的「N 个子代理运行中」胶囊 | **用户需求变更**（2026-09-21）：「当前的会话列表把所有 subagent 的会话也都列了出来，这个没有必要，只需要列出主 agent 的会话即可」。原决策本是「有意偏离原生」，现回归原生 |
 
 **两条新增的硬约束**
@@ -848,3 +848,5 @@ blank 会话又被 `sessionVisible()` 的「blank 只显示当前那一条」隐
 | **PX6** | 子代理模型 | 用户指定 DeepSeek Flash，但会话路由不允许，经确认改用 GLM |
 
 **非目标**：不改会话归属规则、手动排序、顶部区与「最近」排序口径；不改宿主代码。
+
+2026-12-21 补充见[大历史会话性能修复](worklog/2026-12-21-large-history.md)。四千条历史下，行状态查找不能逐行枚举历史，本地路径操作不列举会话，流式活动与单仓变更不触发历史全量重读，树自动记录可合并写盘。

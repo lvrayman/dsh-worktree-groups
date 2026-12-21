@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -280,13 +280,114 @@ test('ledger: 写盘后目录里不残留 .tmp 文件，且台账文件权限为
   assert.equal(mode.toString(8), '600', '台账文件权限应为 0o600')
 })
 
-test('ledger: 文件内容形态为「2 空格缩进 JSON + 尾换行」', async () => {
+test('ledger: 文件内容形态为「紧凑 JSON + 尾换行」', async () => {
   const home = await makeHome()
   const store = createFileLedger(home)
   await store.write(sampleData())
 
   const raw = await readFile(ledgerPath(home), 'utf8')
-  assert.equal(raw, `${JSON.stringify(sampleData(), null, 2)}\n`, '落盘文本应为 JSON.stringify(data, null, 2) + "\\n"')
+  assert.equal(raw, `${JSON.stringify(sampleData())}\n`, '落盘文本应为 JSON.stringify(data) + "\\n"')
+})
+
+test('ledger: readView 共享只读快照，写入参数与 read 副本不会污染缓存', async () => {
+  const store = createFileLedger(await makeHome())
+  const data = sampleData()
+  await store.write(data)
+  const view = await store.readView()
+  assert.equal(await store.readView(), view)
+  data.sessions['session-a'].projectKey = 'modified'
+  assert.throws(() => { view.sessions['session-a'].projectKey = 'modified' }, TypeError)
+  assert.deepEqual(view, sampleData())
+  assert.deepEqual(await store.read(), sampleData())
+})
+
+test('ledger: 自动更新即时可见，连续变更只在防抖结束后写盘', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const home = await makeHome()
+  const store = createFileLedger(home)
+  await store.updateAuto(() => sampleData())
+  const first = await store.readView()
+  t.mock.timers.tick(200)
+  await store.updateAuto(data => ({ ...data, sessions: {} }))
+  assert.deepEqual(first, sampleData())
+  assert.deepEqual((await store.read()).sessions, {})
+  t.mock.timers.tick(100)
+  await store.readView()
+  assert.deepEqual(await readdir(home), [])
+  t.mock.timers.tick(200)
+  await store.readView()
+  assert.deepEqual(await createFileLedger(home).read(), { ...sampleData(), sessions: {} })
+})
+
+test('ledger: 显式更新立即提交所有待写记录，全量覆盖后 flush 不得写回旧值', async () => {
+  const home = await makeHome()
+  const store = createFileLedger(home)
+  const disk = createFileLedger(home)
+  await store.updateAuto(() => sampleData())
+  const archivedProjects = { p: { title: 'P', isGit: true, archivedAt: 1 } }
+  await store.update(current => ({ ...current, archivedProjects }))
+  assert.deepEqual(await disk.read(), { ...sampleData(), archivedProjects })
+  await store.updateAuto(() => sampleData())
+  await store.write(emptyLedger())
+  await store.flush()
+  assert.deepEqual(await disk.read(), emptyLedger())
+})
+
+test('ledger: 防抖期间外部写入对快照可见，合并后不丢失外部编辑', async () => {
+  const home = await makeHome()
+  const store = createFileLedger(home)
+  const disk = createFileLedger(home)
+  await store.updateAuto(current => ({ ...current, sessions: sampleData().sessions }))
+  await disk.write({ ...emptyLedger(), projects: sampleData().projects })
+  assert.deepEqual(await store.readView(), sampleData())
+  await store.flush()
+  assert.deepEqual(await disk.read(), sampleData())
+})
+
+test('ledger: 首次落盘前共享待写快照，flush 失败后仍可重试', async () => {
+  const home = await makeHome()
+  const store = createFileLedger(home)
+  await store.updateAuto(() => sampleData())
+  const view = await store.readView()
+  assert.equal(await store.readView(), view)
+  const blocker = `${ledgerPath(home)}.tmp`
+  await mkdir(blocker)
+  await assert.rejects(store.flush())
+  await rm(blocker, { recursive: true })
+  await store.flush()
+  assert.deepEqual(await createFileLedger(home).read(), sampleData())
+})
+
+test('ledger: 自动写盘前外部编辑优先，保留外部远端项目与未冲突的自动归属', async () => {
+  const home = await makeHome()
+  const store = createFileLedger(home)
+  const disk = createFileLedger(home)
+  await store.write(sampleData())
+  const local = { projectKey: 'local', worktreePath: '/local' }
+  const external = { projectKey: 'other', worktreePath: '/other' }
+  await store.updateAuto(data => ({ ...data, sessions: { 'session-a': local, added: local } }))
+  await disk.write({ ...sampleData(), remoteProjects: sampleData().projects, sessions: { 'session-a': external } })
+  await store.flush()
+  assert.deepEqual(await createFileLedger(home).read(), {
+    ...sampleData(),
+    remoteProjects: sampleData().projects,
+    sessions: { 'session-a': external, added: local },
+  })
+})
+
+test('ledger: 等长外部替换即使保留修改时间也会使共享快照失效', async () => {
+  const home = await makeHome()
+  const store = createFileLedger(home)
+  const file = ledgerPath(home)
+  await store.write(sampleData())
+  await utimes(file, 100, 100)
+  const first = await store.readView()
+  const edited = sampleData()
+  edited.sessions['session-a'].projectKey = '/edit/.git'
+  await createFileLedger(home).write(edited)
+  await utimes(file, 100, 100)
+  assert.deepEqual(first, sampleData())
+  assert.deepEqual(await store.readView(), edited)
 })
 
 test('ledger: read() 返回的对象是独立副本，改动它不影响 store（再读仍是原值）', async () => {

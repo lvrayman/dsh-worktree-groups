@@ -91,16 +91,21 @@ export interface LedgerData {
 
 /** 台账存储：读写 + 串行化的读-改-写。 */
 export interface LedgerStore {
-  /** 从介质读取一份**全新**的台账数据（文件缺失/损坏时返回空台账，不抛错）。 */
+  /** 读取含待写更新的独立副本（文件缺失/损坏时以空台账为基线，不抛错）。 */
   read(): Promise<LedgerData>
+  /** 内部快照只读共享；需要独立可变数据时使用 read()。 */
+  readView?(): Promise<Readonly<LedgerData>>
+  /** 可重算的自动归属变更；回调须纯函数，外部修改后合并差异。 */
+  updateAuto?(fn: (data: LedgerData) => LedgerData): Promise<LedgerData>
+  /** 等待自动变更持久化，写盘失败时拒绝并保留待写数据。 */
+  flush?(): Promise<void>
   /** 全量覆盖写盘（原子写：tmp + fsync + rename）。 */
   write(data: LedgerData): Promise<void>
   /**
    * 读-改-写，串行化（内部 Promise 链，任一时刻只有一次在飞）。
-   * 回调返回**同一引用**（`=== data`）时跳过写盘（no-op 优化），但仍返回数据。
+   * 无待写更新且回调返回**同一引用**（`=== data`）时跳过写盘，仍返回数据。
    *
-   * ⚠️ **陷阱**：回调若**原地修改** `data` 并返回**同一引用**，会命中「同引用 ⇒ 跳过写盘」
-   * 的 no-op 优化，导致**数据静默丢失**（内存里看着改了，磁盘上没落盘，下次 `read()` 就没了）。
+   * 回调禁止原地修改数据（已发布的快照可能被冻结，未冻结时也可能跳过写盘）。
    * 正确用法是构造并返回**新对象**（例如
    * `{ ...current, sessions: { ...current.sessions, [id]: v } }`）。
    * `src/routes.ts` 的 `updateLedger` 正是靠返回新引用（`next`）才落盘。
@@ -143,6 +148,21 @@ async function resolveDefaultHome(): Promise<string> {
 /** 该值是否为「普通对象」（非 null、非数组）。 */
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** 仅磁盘版本变化时合并。未改字段跟随磁盘，同一字段冲突时外部编辑优先。 */
+function mergeExternal(base: unknown, local: unknown, disk: unknown): unknown {
+  if (base === local) return disk
+  if (base === disk) return local
+  if (!isPlainObject(local) || !isPlainObject(disk)) return disk
+  const before = isPlainObject(base) ? base : {}
+  const merged = { ...disk }
+  for (const key of new Set([...Object.keys(before), ...Object.keys(local)])) {
+    const value = mergeExternal(before[key], local[key], disk[key])
+    if (value === undefined) delete merged[key]
+    else if (value !== disk[key]) Object.defineProperty(merged, key, { value, enumerable: true })
+  }
+  return merged
 }
 
 /**
@@ -203,24 +223,33 @@ export function createFileLedger(homeDir?: string): LedgerStore {
     }
   }
 
-  /**
-   * 从磁盘读一份全新台账。所有失败路径都返回 `emptyLedger()`，不抛错。
-   */
-  /**
-   * 内存读缓存（2026-11-14 PERF2）：以文件 `mtimeMs` + `size` 校验，一致则直接返回上次解析结果，
-   * 免去每个 `/tree` 请求两次读盘 + `JSON.parse`（实测 352 KB）。外部改写会改变 mtime ⇒ 自动失效。
-   * ⚠️ 缓存对象只在内部共享给 `update` 回调（它一律构造新对象、不原地修改）；公开 `read()` 返回副本。
-   */
-  let cached: { mtimeMs: number; size: number; data: LedgerData } | undefined
+  // 只冻结首次发布的节点，更新时可共享旧快照中的未变部分。
+  function freezeView(data: LedgerData): LedgerData {
+    function freeze(value: unknown): void {
+      if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return
+      Object.freeze(value)
+      for (const child of Object.values(value)) freeze(child)
+    }
+    freeze(data)
+    return data
+  }
 
-  async function fileIdentity(file: string): Promise<{ mtimeMs: number; size: number } | undefined> {
+  /**
+   * 内存读缓存：校验文件编号、变更时间、修改时间和大小，识别保留修改时间的外部替换。
+   * readView() 共享冻结快照，公开 read() 返回副本。
+   */
+  let cached: { identity: string; data: LedgerData } | undefined
+
+  async function fileIdentity(file: string): Promise<string | undefined> {
     try {
-      const info = await stat(file)
-      return { mtimeMs: info.mtimeMs, size: info.size }
+      const info = await stat(file, { bigint: true })
+      return `${info.ino}:${info.ctimeNs}:${info.mtimeNs}:${info.size}`
     } catch {
       return undefined
     }
   }
+
+  const missing = freezeView(emptyLedger())
 
   async function readFromDisk(): Promise<LedgerData> {
     let file: string
@@ -233,9 +262,9 @@ export function createFileLedger(homeDir?: string): LedgerStore {
     const identity = await fileIdentity(file)
     if (identity === undefined) {
       cached = undefined
-      return emptyLedger()
+      return missing
     }
-    if (cached !== undefined && cached.mtimeMs === identity.mtimeMs && cached.size === identity.size) {
+    if (cached?.identity === identity) {
       return cached.data
     }
     cached = undefined
@@ -266,6 +295,7 @@ export function createFileLedger(homeDir?: string): LedgerStore {
     const result = emptyLedger()
     result.projects = parsed.projects
     result.sessions = parsed.sessions
+    if (isPlainObject(parsed.remoteProjects)) result.remoteProjects = parsed.remoteProjects
     const rawArchived = (parsed as unknown as Record<string, unknown>)['archivedProjects']
     if (isPlainObject(rawArchived)) {
       const archivedProjects: Record<string, LedgerArchivedProject> = {}
@@ -284,7 +314,7 @@ export function createFileLedger(homeDir?: string): LedgerStore {
         result.archivedProjects = archivedProjects
       }
     }
-    cached = { ...identity, data: result }
+    cached = { identity, data: result }
     return result
   }
 
@@ -298,14 +328,17 @@ export function createFileLedger(homeDir?: string): LedgerStore {
       await mkdir(dirname(file), { recursive: true })
       const handle = await open(tmp, 'w', 0o600)
       try {
-        await handle.writeFile(`${JSON.stringify(data, null, 2)}\n`, 'utf8')
+        await handle.writeFile(`${JSON.stringify(data)}\n`, 'utf8')
         await handle.sync()
       } finally {
         await handle.close()
       }
       await rename(tmp, file)
       const identity = await fileIdentity(file)
-      cached = identity === undefined ? undefined : { ...identity, data }
+      cached = identity === undefined ? undefined : { identity, data }
+      clearTimeout(timer)
+      timer = undefined
+      pending = undefined
     } catch (error) {
       cached = undefined
       // 清理半截 tmp，避免目录里残留垃圾
@@ -335,21 +368,71 @@ export function createFileLedger(homeDir?: string): LedgerStore {
     return result
   }
 
+  // 仅保存基线与最新结果，避免队列闭包长期持有每次请求的整棵树。
+  let pending: { base: LedgerData; data: LedgerData } | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let deadline = 0
+
+  async function currentData(): Promise<LedgerData> {
+    const disk = await readFromDisk()
+    if (!pending) return disk
+    if (pending.base !== disk) {
+      pending.data = mergeExternal(pending.base, pending.data, disk) as LedgerData
+      pending.base = disk
+    }
+    return pending.data
+  }
+
+  function flush(): Promise<void> {
+    return enqueue(async () => {
+      clearTimeout(timer)
+      timer = undefined
+      if (!pending) return
+      await writeToDisk(await currentData())
+    })
+  }
+
+  function scheduleFlush(): void {
+    const now = Date.now()
+    if (!timer) deadline = now + 1000
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      void flush().catch(() => { /* 保留数据，后续更新或显式 flush 可重试。 */ })
+    }, Math.min(250, Math.max(0, deadline - now)))
+    timer.unref()
+  }
+
   return {
+    flush,
+
+    updateAuto(fn) {
+      return enqueue(async () => {
+        const current = await currentData()
+        const next = fn(current)
+        if (next !== current) pending = { base: pending?.base ?? current, data: next }
+        if (pending && (next !== current || !timer)) scheduleFlush()
+        return next
+      })
+    },
+
+    readView() {
+      return enqueue(async () => freezeView(await currentData()))
+    },
+
     read(): Promise<LedgerData> {
       // 公开 read() 契约：返回独立副本（调用方改动不影响缓存 / 下一次读取）。
-      return enqueue(async () => structuredClone(await readFromDisk()))
+      return enqueue(async () => structuredClone(await currentData()))
     },
 
     write(data: LedgerData): Promise<void> {
-      return enqueue(() => writeToDisk(data))
+      return enqueue(() => writeToDisk(structuredClone(data)))
     },
 
     update(fn: (data: LedgerData) => LedgerData): Promise<LedgerData> {
       return enqueue(async () => {
-        const current = await readFromDisk()
+        const current = await currentData()
         const next = fn(current)
-        if (next === current) return current // 同一引用 ⇒ 无变化，跳过写盘（陷阱见 LedgerStore.update 的 JSDoc）
+        if (next === current && !pending) return current
         await writeToDisk(next)
         return next
       })

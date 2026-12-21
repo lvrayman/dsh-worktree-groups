@@ -110,3 +110,42 @@ test('REMOTE-AC4: sources.workspaces(identity) 派生 workspacesSignature 驱动
   )
 })
 
+test('P2: 同一翻译 seat 的普通重绘不重建 reload 或重启首拉', () => {
+  const inner = functionBody('SidebarBrowserInner')
+  assert.ok(/const t: Translate = useMemo[\s\S]*?createSeatT\(seat as Translate\)[\s\S]*?\[seat\]/.test(inner))
+})
+
+test('P2: 新会话与宿主快照变化共用防抖，未注册成功的工作树仍立即刷新', () => {
+  assert.doesNotMatch(source.match(/(?:props\.)?actions\.startSession\([^\n]+\n\s*(?:props\.)?reload\(\)/g)?.join(' ') ?? '', /reload/)
+  assert.ok(/startSession: \(workspaceId, options\) => \{[^]*?setCreationVersion/.test(source))
+  assert.ok(/setTimeout\(reload, RELOAD_DEBOUNCE_MS\)[^]*?\}, \[[^\]]*creationVersion/.test(source))
+  assert.ok(/if \(workspaceId !== undefined\) actions.startSession[^\n]+\n\s*else reload\(\)/.test(source))
+})
+
+test('P2: 新建工作树弹窗使用 memo，操作回调跨快照稳定', () => {
+  assert.ok(source.includes('const MemoCreateWorktreeDialog = memo(CreateWorktreeDialog)'))
+  const call = source.slice(source.indexOf('jsx(MemoCreateWorktreeDialog,'), source.indexOf('jsx(RemoveWorktreeDialog,'))
+  assert.match(call, /onClose: closeCreateDialog/)
+  assert.match(call, /onCreated: onWorktreeCreated/)
+  assert.match(call, /pickDirectory: pickWorktreeDirectory/)
+  for (const name of ['closeCreateDialog', 'onWorktreeCreated', 'pickWorktreeDirectory']) callbackBody(name)
+})
+
+test('P2: 容器行 memo 保留操作可见性，点击与拖拽经最新处理器分发', () => {
+  assert.ok(source.includes('const HoverContainerRow = memo(HoverContainerRowInner,'))
+  const body = functionBody('HoverContainerRowInner')
+  assert.match(body, /props\.handlers\.current\.get\(props\.rowKey\)/)
+  for (const handler of ['onToggle', 'onNew', 'onMenu', 'onDragStart', 'onDragEnd', 'onDragOver', 'onDrop']) {
+    assert.ok(body.includes(`live()?.${handler}`) || body.includes(`live()?.drag?.${handler}`), handler)
+  }
+  assert.ok(source.includes('containerHandlersRef.current = containerHandlers'))
+  assert.ok(source.includes('handlers: containerHandlersRef'))
+})
+
+test('P2: 首拉和服务端确认 pending 清空不额外重取，已排队的其他变化仍可刷新', () => {
+  const effect = source.slice(source.indexOf('const [creationVersion'), source.indexOf('const interval = setInterval(reload'))
+  assert.match(effect, /previous\?\.reload !== reload/)
+  assert.match(effect, /pendingLiveSignature === '' && previous === triggers/)
+  assert.ok(effect.indexOf('previous === triggers') < effect.indexOf('clearTimeout('))
+})
+

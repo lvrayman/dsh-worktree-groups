@@ -113,14 +113,24 @@ export function createSessionActivityTracker(limit: number = SESSION_ACTIVITY_LI
  */
 let singleton = createSessionActivityTracker(SESSION_ACTIVITY_LIMIT)
 
-/**
- * 活动版本号（2026-11-14 PERF1）：每观测到一次宿主 `session/event` 就 +1。
- *
- * `routes.ts` 的会话行缓存用它判断「自上次全量列举以来是否有过任何会话活动」——
- * 没有活动 ⇒ 缓存仍可信，免去一次全量扫盘。只增不减；`resetSessionActivity` 不回退它
- * （回退会让缓存误判为「无变化」）。
- */
+/** 宿主事件和成员变化共用单调版本号，刷新期间的新事件留到下一批处理。 */
 let activityVersion = 0
+const changedAt = new Map<string, number>()
+const membership = new WeakMap<Context, Map<string, number>>()
+
+/** 保留原始 id 供持久化点查。创建、退出可能均发生在两次轮询之间。 */
+export function sessionMembershipSince(ctx: Context, version: number): Set<string> {
+  const ids = new Set<string>()
+  for (const [id, at] of membership.get(ctx) ?? []) {
+    if (at > version) ids.add(id)
+  }
+  return ids
+}
+
+/** 按活动表相同的容量淘汰。对每个缓存独立判断，读取不会消费其他请求的变化。 */
+export function sessionChangedSince(sessionId: string, version: number): boolean {
+  return (changedAt.get(normalizeActivitySessionId(sessionId)) ?? 0) > version
+}
 
 /** 当前活动版本号（只增不减）。 */
 export function sessionActivityVersion(): number {
@@ -130,6 +140,12 @@ export function sessionActivityVersion(): number {
 /** 记录一次活动（进程级单例）。 */
 export function recordSessionActivity(sessionId: unknown, time: unknown): void {
   activityVersion += 1
+  const key = normalizeActivitySessionId(sessionId)
+  if (key && finiteTime(time) !== undefined) {
+    changedAt.delete(key)
+    changedAt.set(key, activityVersion)
+    if (changedAt.size > SESSION_ACTIVITY_LIMIT) changedAt.delete(changedAt.keys().next().value!)
+  }
   singleton.record(sessionId, time)
 }
 
@@ -141,6 +157,7 @@ export function lastSessionActivityAt(sessionId: unknown): number | undefined {
 /** 清空进程级活动表（测试用；生产环境不调用）。 */
 export function resetSessionActivity(): void {
   singleton = createSessionActivityTracker(SESSION_ACTIVITY_LIMIT)
+  changedAt.clear()
 }
 
 /** 从宿主 `Session` 实例里取 id（`session.id` 优先，退化到 `session.header.id`）。 */
@@ -166,30 +183,42 @@ export function registerSessionActivityObserver(ctx: Context): () => void {
   if (typeof context.on !== 'function') return () => undefined
 
   let disposed = false
-  try {
-    const disposer = context.on.call(ctx, 'session/event', (session: unknown, event: unknown) => {
-      if (disposed) return
-      try {
-        const id = hostSessionIdOf(session)
-        if (id === undefined) return
-        const time = finiteTime((event as { time?: unknown } | undefined)?.time)
-        if (time === undefined) return
-        recordSessionActivity(id, time)
-      } catch {
-        // 事件回调里绝不抛：宿主虽逐监听器隔离异常，但本插件的纪律是「缺失即降级，绝不崩」。
-      }
-    })
-    return () => {
-      disposed = true
-      if (typeof disposer !== 'function') return
-      try {
-        disposer()
-      } catch {
-        // 释放失败不影响插件卸载。
-      }
+  const changes = new Map<string, number>()
+  membership.set(ctx, changes)
+  const disposers: (() => void)[] = []
+  for (const name of ['session/created', 'session/disposed', 'api-session/added', 'api-session/removed', 'session/event']) {
+    try {
+      const dispose = context.on.call(ctx, name, (session: unknown, event: unknown) => {
+        if (disposed) return
+        try {
+          const id = name === 'api-session/removed' ? session
+            : name === 'api-session/added' ? (session as { sessionId?: unknown })?.sessionId
+              : hostSessionIdOf(session)
+          if (typeof id !== 'string' || !id) return
+          if (name === 'session/event') {
+            const time = finiteTime((event as { time?: unknown } | undefined)?.time)
+            if (time !== undefined) recordSessionActivity(id, time)
+          } else {
+            changes.delete(id)
+            changes.set(id, ++activityVersion)
+            if (changes.size > SESSION_ACTIVITY_LIMIT) changes.delete(changes.keys().next().value!)
+          }
+        } catch {
+          // 隔离异常宿主事件。
+        }
+      })
+      if (typeof dispose === 'function') disposers.push(dispose)
+    } catch {
+      // 旧宿主可缺少个别事件。
     }
-  } catch {
-    return () => undefined
+  }
+  return () => {
+    if (disposed) return
+    disposed = true
+    if (membership.get(ctx) === changes) membership.delete(ctx)
+    for (const dispose of disposers) {
+      try { dispose() } catch { /* 继续释放其余监听器 */ }
+    }
   }
 }
 

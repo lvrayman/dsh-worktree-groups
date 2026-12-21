@@ -37,6 +37,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
+  createLiveStateIndex,
   currentSessionIdOf,
   liveStateOf,
   normalizeSessionKey,
@@ -119,6 +120,61 @@ test('live-state/id: `session-` 前缀两种拼法都能查到', () => {
 // ────────────────────────────────────────────────────────────────────────────
 // 旧取法兜底
 // ────────────────────────────────────────────────────────────────────────────
+
+test('live-state/大历史: 4036 条历史、138 行状态缺失时不逐行枚举旧快照', () => {
+  let scans = 0
+  const entries = Array.from({ length: 4036 }, (_, i) => [`session-${i}`, { completed: i === 137 }])
+  const byId = new Proxy(Object.fromEntries(entries), {
+    ownKeys(target) {
+      scans++
+      return Reflect.ownKeys(target)
+    },
+  })
+  const input = { status: new Map(), sessions: { byId } }
+  for (let i = 0; i < 138; i++) {
+    assert.equal(liveStateOf(input, String(i)).completionUnread, i === 137)
+  }
+  assert.ok(scans <= 1, `旧快照枚举了 ${scans} 次`)
+})
+
+test('live-state/大历史: 缺失状态和旧待确认不逐行扫描 Map，精确 id 优先', () => {
+  let scans = 0
+  class Snapshot extends Map {
+    entries() {
+      scans++
+      return super.entries()
+    }
+  }
+  const status = new Snapshot([['session-x', { completionUnread: true }], ['x', { completionUnread: false }]])
+  const pending = new Snapshot([['session-y', { kind: 'question' }], ['y', { kind: 'compact' }]])
+  const input = { status, pending }
+  assert.equal(liveStateOf(input, 'x').completionUnread, false)
+  assert.equal(liveStateOf(input, 'y').pendingKind, 'question')
+  for (let i = 0; i < 138; i++) liveStateOf(input, String(i))
+  assert.ok(scans <= 2, `快照枚举了 ${scans} 次`)
+})
+
+test('live-state/大历史: 侧栏每份仅 entries 的快照最多枚举一次，换快照后及时更新', () => {
+  let scans = 0
+  const snapshot = (entries) => ({ entries() { scans++; return entries } })
+  const pending = snapshot([['session-y', { kind: 'approval' }]])
+  const status = snapshot([['session-x', { completionUnread: true }]])
+  const input = createLiveStateIndex({ status, pending })
+  assert.equal(liveStateOf(input, 'x').completionUnread, true)
+  assert.equal(liveStateOf(input, 'y').pendingKind, 'approval')
+  for (let i = 0; i < 138; i++) liveStateOf(input, String(i))
+  assert.ok(scans <= 2, `快照枚举了 ${scans} 次`)
+  assert.equal(liveStateOf(createLiveStateIndex({ status: snapshot([]) }), 'x').completionUnread, false)
+})
+
+test('live-state/兜底: 索引遇到 null 状态和异常 entries 时仍保留旧源', () => {
+  const input = createLiveStateIndex({
+    status: new Map([['session-x', null]]),
+    pending: { entries() { throw new Error('unavailable') }, get: (id) => id === 'x' ? { kind: 'approval' } : undefined },
+    sessions: { byId: { x: { completed: true } } },
+  })
+  assert.deepEqual(liveStateOf(input, 'session-x'), { pendingKind: 'approval', completionUnread: true })
+})
 
 test('live-state/兜底: status 缺席时仍认旧 useSessionPendingInteraction 与 byId.completed', () => {
   const pending = new Map([['session-x', { kind: 'approval' }]])
@@ -251,6 +307,8 @@ test('live-state/接线: sidebar.tsx 订阅 useSessionStatus 并把快照交给 
   const text = readFileSync(SIDEBAR, 'utf8')
   assert.match(text, /useSessionStatus/, '必须订阅 useSessionStatus（现行唯一 live-fact 来源）')
   assert.match(text, /liveStateOf|withLiveState\(/, '必须经 live-state 模块取数')
+  assert.ok(/useMemo[(]\s*[(][)] => createLiveStateIndex[(]/.test(text), '侧栏应按快照复用 live-state 索引')
+  assert.ok(text.includes('withLiveState(viewRow, liveStateIndex)'), '渲染行应共用该索引')
   assert.match(text, /status:\s*sessionStatus|status:\s*sources\.status/, 'withLiveState 必须收到 status 快照')
   assert.doesNotMatch(
     text,
@@ -337,4 +395,3 @@ test('current-session/AC2-5: 异常形状不抛错，降级为 undefined', () =>
     assert.equal(currentSessionIdOf({ sessions: bad, panelInfo: null }), undefined)
   }
 })
-

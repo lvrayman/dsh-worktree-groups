@@ -16,7 +16,10 @@ import { after, test } from 'node:test'
 import { promisify } from 'node:util'
 
 import { createFileLedger } from '../lib/ledger.js'
-import { ROUTE_PATHS, buildTreePayload, clearScanCache, registerRoutes } from '../lib/routes.js'
+import {
+  ROUTE_PATHS, archiveWorkspaceProject, buildTreePayload, clearScanCache, handleWorkspaceOpen,
+  handleWorktreeBranches, handleWorktreeCreate, handleWorktreeRemove, registerRoutes, unarchiveWorkspaceProject,
+} from '../lib/routes.js'
 
 const pexec = promisify(execFile)
 const tempRoots = []
@@ -103,6 +106,7 @@ function makeRequest(body, headers = {}) {
 function registerTree(map) {
   const routes = new Map()
   const listeners = new Map()
+  const disposers = []
   const ctx = makeCtx(
     {
       ...map,
@@ -114,6 +118,7 @@ function registerTree(map) {
       },
     },
     {
+      effect(fn) { disposers.push(fn()) },
       on(name, listener) {
         listeners.set(name, listener)
         return () => listeners.delete(name)
@@ -125,6 +130,12 @@ function registerTree(map) {
   const handler = routes.get(ROUTE_PATHS.tree)?.handler
   assert.equal(typeof handler, 'function', '前置条件：/tree 已注册')
   return {
+    async dispose() { await Promise.all(disposers.map(dispose => dispose())) },
+    async post(route, body) {
+      const res = makeResponse()
+      await routes.get(ROUTE_PATHS[route]).handler(makeRequest(body), res)
+      return res
+    },
     async call(headers = {}) {
       const res = makeResponse()
       await handler(makeRequest({}, headers), res)
@@ -261,7 +272,7 @@ test('PERF1: 并发的 /tree 请求合并计算，不会各自全量列举会话
   assert.ok(counter.controller <= 2, `5 个并发请求最多触发 2 次列举（实际 ${counter.controller}）`)
 })
 
-test('PERF1: 无会话活动时复用会话列举；session/event 或新的活会话使缓存失效', async () => {
+test('PERF1: 普通活动只更新内存，新会话缺少元数据时回退控制器对账', async () => {
   const counter = { controller: 0, persistence: 0 }
   const live = [{ id: 'session-a', header: { id: 'session-a', cwd: '/tmp/none', createdAt: 1 } }]
   let summaries = [{ sessionId: 'session-a', updatedAt: 5, running: false, blank: false, cwd: '/tmp/none' }]
@@ -274,17 +285,17 @@ test('PERF1: 无会话活动时复用会话列举；session/event 或新的活�
 
   await tree.call()
   await tree.call()
-  assert.equal(counter.persistence, 1, '无活动的第二次请求不再扫盘')
+  assert.deepEqual(counter, { controller: 1, persistence: 0 }, '无活动的第二次请求不再扫盘')
 
   tree.emit('session-a', 10)
   const third = await tree.call()
-  assert.equal(counter.persistence, 2, 'session/event 之后重新列举')
+  assert.deepEqual(counter, { controller: 1, persistence: 0 }, '普通活动不触发全量列举')
   assert.equal(third.body.ungrouped.find((row) => row.sessionId === 'session-a')?.lastActivityAt, 10)
 
   live.push({ id: 'session-b', header: { id: 'session-b', cwd: '/tmp/none', createdAt: 2 } })
   summaries = [...summaries, { sessionId: 'session-b', updatedAt: 6, running: false, blank: false, cwd: '/tmp/none' }]
   const fourth = await tree.call()
-  assert.equal(counter.persistence, 3, '出现新的活会话 ⇒ 重新列举')
+  assert.deepEqual(counter, { controller: 2, persistence: 0 }, '新会话缺少元数据 ⇒ 控制器对账')
   assert.ok(fourth.body.ungrouped.some((row) => row.sessionId === 'session-b'), '新会话出现在载荷里')
 })
 
@@ -309,4 +320,106 @@ test('PERF4: /tree 带 ETag；If-None-Match 命中时返回 304 且无响应体'
   const third = await tree.call({ 'if-none-match': '"stale"' })
   assert.equal(third.statusCode, 200)
   assert.equal(third.headers.etag, etag)
+})
+
+test('路径操作无需列举会话，包含归档与恢复', async () => {
+  const { repo } = await makeGitFixture('paths-only')
+  const counter = { controller: 0, persistence: 0 }
+  const map = {
+    workspaceRegistry: registryOf([repo]),
+    sessionController: controllerOf(() => [], counter),
+    sessionPersistence: persistenceOf([], counter),
+  }
+  const tree = registerTree(map)
+  const branches = await tree.post('worktreeBranches', { repoPath: repo })
+  assert.equal(branches.statusCode, 200)
+  const unknown = join(repo, 'unknown')
+  for (const route of ['worktreeCreate', 'worktreeRemove', 'reveal']) {
+    const res = await tree.post(route, { path: unknown, repoPath: unknown, branch: 'topic' })
+    assert.equal(res.statusCode, 400)
+  }
+  const ctx = makeCtx(map)
+  const ledger = createFileLedger(await makeRoot('archive-path'))
+  const key = join(repo, '.git')
+  const archived = await archiveWorkspaceProject(ctx, key, { ledger })
+  assert.equal(archived.archivedProjects[key].path, repo)
+  const restored = await unarchiveWorkspaceProject(ctx, { path: repo }, { ledger })
+  assert.deepEqual(restored.unarchivedKeys, [key])
+  assert.deepEqual(counter, { controller: 0, persistence: 0 })
+})
+
+test('单仓 worktree 增删后树立即更新并复用历史会话', async () => {
+  const { repo, root } = await makeGitFixture('targeted-git')
+  const paths = [repo]
+  const counter = { controller: 0, persistence: 0 }
+  const ctx = makeCtx({
+    workspaceRegistry: {
+      ...registryOf(paths),
+      create(path) { paths.push(path); return { id: 'ws-1' } },
+      delete() { paths.pop() },
+    },
+    sessionController: controllerOf(() => [{ sessionId: 's', cwd: repo, updatedAt: 1, blank: false, running: false }], counter),
+  })
+  const options = { ledger: createFileLedger(join(root, 'ledger')), reuseSessions: true }
+  await buildTreePayload(ctx, options)
+  const created = makeResponse()
+  await handleWorktreeCreate(ctx, created, { repoPath: repo, branch: 'topic' }, options)
+  assert.equal(created.body.ok, true, created.body.message)
+  const path = created.body.worktreePath
+  const added = await buildTreePayload(ctx, options)
+  assert.ok(worktreePathsOf(added).some(row => row.path === path && row.exists))
+  const removed = makeResponse()
+  await handleWorktreeRemove(ctx, removed, { path }, options)
+  assert.equal(removed.body.ok, true, removed.body.message)
+  const final = await buildTreePayload(ctx, options)
+  assert.ok(!worktreePathsOf(final).some(row => row.path === path && row.exists))
+  assert.equal(counter.controller, 1)
+})
+
+test('打开未登记的本地 worktree 并恢复归档时不查询离线远端', async () => {
+  const { repo, root, git } = await makeGitFixture('local-open')
+  const path = join(root, 'sibling')
+  await git(['worktree', 'add', '-q', '-b', 'sibling', path])
+  const registry = registryOf([repo])
+  const remote = { providerId: 'dsh-ssh-remote', hostId: 'ssh:offline', hostLabel: 'Offline', status: 'connected', updatedAt: 1 }
+  const counter = { controller: 0, persistence: 0 }
+  let calls = 0
+  const ctx = makeCtx({
+    workspaceRegistry: {
+      list: () => [...registry.list(), { ...registry.list()[0], id: 'r', path: '/remote', remote }],
+      create: () => ({ id: 'new' }),
+    },
+    sessionPersistence: persistenceOf([], counter),
+    remoteRepoFacts: { name: 'remoteRepoFacts', version: '1', async facts() { calls++; throw Error('offline') } },
+  })
+  const ledger = createFileLedger(join(root, 'ledger'))
+  const key = join(repo, '.git')
+  await ledger.write({ version: 1, projects: {}, sessions: {}, archivedProjects: { [key]: { path: repo, isGit: true, title: 'repo', archivedAt: 1 } } })
+  const res = makeResponse()
+  await handleWorkspaceOpen(ctx, res, { path }, { ledger })
+  assert.equal(res.body.workspaceId, 'new')
+  assert.equal(calls, 0)
+  assert.equal(counter.persistence, 0)
+  assert.equal((await ledger.read()).archivedProjects?.[key], undefined)
+  const branches = makeResponse()
+  await handleWorktreeBranches(ctx, branches, { repoPath: repo }, { ledger })
+  assert.equal(branches.statusCode, 200)
+  assert.equal(calls, 0, '本地分支列表不依赖离线远端')
+})
+
+test('树响应在自动台账写盘前完成，路由释放时保存待写映射', async (t) => {
+  const { repo } = await makeGitFixture('async-ledger')
+  const tree = registerTree({ workspaceRegistry: registryOf([repo]) })
+  const file = join(DSH_TMP_HOME, 'worktree-groups.json')
+  const projects = async () => JSON.parse(await readFile(file, 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return '{}'; throw error
+  })).projects ?? {}
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    assert.equal((await tree.call()).statusCode, 200)
+    assert.equal((await projects())[join(repo, '.git')], undefined)
+  } finally {
+    await tree.dispose()
+  }
+  assert.equal((await projects())[join(repo, '.git')].mainPath, repo)
 })

@@ -173,6 +173,7 @@
 | 2026-12-08 | [修复子目录工作区在多 worktree 场景下重命名项目标题不生效](worklog/2026-12-08-subdir-workspace-multi-worktree-title-fix.md) |
 | 2026-12-18 | [升级后远程工作区展示修复](worklog/2026-12-18-remote-display.md) |
 | 2026-12-20 | [远程工作区连接中止](worklog/2026-12-20-remote-abort.md) |
+| 2026-12-21 | [大历史会话性能修复](worklog/2026-12-21-large-history.md) |
 
 ## 架构决策记录（ADR）
 

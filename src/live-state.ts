@@ -66,6 +66,13 @@ export function normalizeSessionKey(id: string): string {
   return id.startsWith('session-') ? id.slice('session-'.length) : id
 }
 
+/** 复用宿主按原 id 建好的索引，只需再查同一归一化键的另一种拼法。 */
+function alternateSessionId(id: string): string | undefined {
+  const key = normalizeSessionKey(id)
+  if (!key || key.startsWith('session-')) return undefined
+  return key === id ? `session-${key}` : key
+}
+
 /** `useSessions` 快照里我们需要的部分（旧取法兜底用）。 */
 interface SessionsSnapshot {
   /** `sessionId → 条目`（宿主 client 的 `projectList()` 产出）。 */
@@ -90,64 +97,51 @@ export interface SessionLiveState {
   completionUnread: boolean
 }
 
-/** 从任意形状里按 id 取条目（兼容 `Map` 与 `get()` 形态）。 */
-function entryOf(face: unknown, sessionId: string): unknown {
-  if (face === null || face === undefined) return undefined
-  const map = face as { get?: (key: string) => unknown }
-  if (typeof map.get !== 'function') return undefined
+/** Map 和 byId 本身已有索引。其它宿主快照只需为 entries() 建一次兼容索引。 */
+function indexedSource(source: unknown): unknown {
+  if (source instanceof Map) return source
+  const face = source as { entries?: () => Iterable<[unknown, unknown]>; get?: unknown } | null
   try {
-    return map.get(sessionId)
+    if (typeof face?.entries !== 'function') return source
+    const index = new Map(face.entries())
+    if (typeof face.get !== 'function') return index
+    return { get: (key: string) => entryOf(source, key) ?? index.get(key) }
+  } catch {
+    return { get: (key: string) => entryOf(source, key) }
+  }
+}
+
+/** 侧栏按快照引用复用，避免每行重复构建兼容索引。 */
+export function createLiveStateIndex({ status, pending, sessions }: LiveStateInput): LiveStateInput {
+  return { status: indexedSource(status), pending: indexedSource(pending), sessions }
+}
+
+function entryOf(source: unknown, id: string): unknown {
+  try {
+    return (source as { get?: (key: string) => unknown } | null)?.get?.(id)
   } catch {
     return undefined
   }
 }
 
-/**
- * 从 `useSessionStatus` 的快照里取某会话的状态条目。
- *
- * 先按原 id 精确命中（宿主绝大多数情况一致），再退归一化键遍历 —— 遍历是 O(n)，
- * 只在未命中时发生。
- *
- * @param status `useSessionStatus(identity)` 的结果。
- * @param sessionId 渲染行的 `row.sessionId`。
- * @returns 状态条目，或 `undefined`。
- */
+/** 原 id 优先，未命中只查另一种拼法。 */
 export function sessionStatusOf(status: unknown, sessionId: string): unknown {
   if (typeof sessionId !== 'string' || sessionId === '') return undefined
-  const direct = entryOf(status, sessionId)
+  const index = indexedSource(status)
+  const direct = entryOf(index, sessionId)
   if (direct !== undefined) return direct
-  const iterable = status as { entries?: () => Iterable<[unknown, unknown]> } | null | undefined
-  if (iterable === null || iterable === undefined || typeof iterable.entries !== 'function') return undefined
-  const key = normalizeSessionKey(sessionId)
-  if (key === '') return undefined
-  try {
-    for (const [id, value] of iterable.entries()) {
-      if (typeof id === 'string' && normalizeSessionKey(id) === key) return value
-    }
-  } catch {
-    return undefined
-  }
-  return undefined
+  const alternate = alternateSessionId(sessionId)
+  return alternate === undefined ? undefined : entryOf(index, alternate)
 }
 
 /** 旧源：`useSessionPendingInteraction` 的 `Map<id, interaction>`。 */
 function pendingKindFromLegacy(pending: unknown, sessionId: string): string | undefined {
-  const direct = visiblePendingKind((entryOf(pending, sessionId) as { kind?: unknown } | undefined)?.kind)
+  const index = indexedSource(pending)
+  const kindOf = (id: string) => visiblePendingKind((entryOf(index, id) as { kind?: unknown } | undefined)?.kind)
+  const direct = kindOf(sessionId)
   if (direct !== undefined) return direct
-  const iterable = pending as { entries?: () => Iterable<[unknown, unknown]> } | null | undefined
-  if (iterable === null || iterable === undefined || typeof iterable.entries !== 'function') return undefined
-  const key = normalizeSessionKey(sessionId)
-  if (key === '') return undefined
-  try {
-    for (const [id, interaction] of iterable.entries()) {
-      if (typeof id !== 'string' || normalizeSessionKey(id) !== key) continue
-      const kind = visiblePendingKind((interaction as { kind?: unknown } | undefined)?.kind)
-      if (kind !== undefined) return kind
-    }
-  } catch {
-    return undefined
-  }
-  return undefined
+  const alternate = alternateSessionId(sessionId)
+  return alternate === undefined ? undefined : kindOf(alternate)
 }
 
 /** 旧源：`useSessions().byId[id].completed`。 */
@@ -155,12 +149,8 @@ function completedFromLegacy(sessions: SessionsSnapshot | undefined, sessionId: 
   const byId = sessions?.byId
   if (byId === null || byId === undefined || typeof byId !== 'object') return false
   if (byId[sessionId]?.completed === true) return true
-  const key = normalizeSessionKey(sessionId)
-  if (key === '') return false
-  for (const [id, entry] of Object.entries(byId)) {
-    if (entry?.completed === true && normalizeSessionKey(id) === key) return true
-  }
-  return false
+  const alternate = alternateSessionId(sessionId)
+  return alternate !== undefined && byId[alternate]?.completed === true
 }
 
 /**
@@ -217,9 +207,10 @@ export function runningSignature(status: unknown): string {
 export function liveStateOf(input: LiveStateInput, sessionId: string): SessionLiveState {
   const status = sessionStatusOf(input.status, sessionId) as
     | { pendingInteraction?: unknown; completionUnread?: unknown }
+    | null
     | undefined
 
-  const pendingKind = status === undefined
+  const pendingKind = status === undefined || status === null
     ? pendingKindFromLegacy(input.pending, sessionId)
     : visiblePendingKind((status.pendingInteraction as { kind?: unknown } | undefined)?.kind)
 
@@ -301,4 +292,3 @@ export function currentSessionIdOf(input: CurrentSessionInput): string | undefin
     return undefined
   }
 }
-

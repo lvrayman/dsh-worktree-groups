@@ -4,6 +4,12 @@
 > 核实方式：**只读**源码阅读 + 在 `/tmp` 中复刻 profile 布局做**实测**（未修改 `DSH Desktop.app`、`~/.dsh`、参考项目）
 > 日期：2026-09-21
 
+## 2026-12-21 会话列举补充（DSH 0.3.0-rc.4）
+
+下文 0.1.5 的「持久化是唯一来源」不适用于新版控制器。只读核对桌面安装包内 `@deepseek-ai/dsh-api-session-controller/src/index.ts` 和 `src/list.ts`，`list` 经 `sessionQuery.listSessions` 汇总活会话和具有 cwd 的冷会话，按 `remoteAccess` 过滤。目录已删除仍可有 cwd；没有 cwd 的冷记录不会出现在这份列表中。旧宿主兼容策略见[接口契约](INTERFACES.md)。
+
+`session/created`、`session/disposed` 对应控制器发出的 `api-session/added`（摘要）、`api-session/removed`（id）。退出内存不能证明历史已删除。`@deepseek-ai/dsh-session-persistence-jsonl/src/index.ts` 的 `stat` 可单独核实持久化记录。运行中注册表未检查。
+
 ## 0. 证据路径约定
 
 | 简称 | 绝对路径 |

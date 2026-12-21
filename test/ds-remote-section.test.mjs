@@ -119,6 +119,22 @@ function setup({ hostStates = { [hostId]: connected }, props = {}, respond = () 
   return { render, settle, requests, storage, storageChanged, nativeOpens, clipboard, getHosts, browser, dispose, get writesAfterDispose() { return writesAfterDispose }, get stateWrites() { return stateWrites } }
 }
 
+test('P2: idle remote sections skip live history enumeration until a pinned host connects', async t => {
+  for (const mode of ['unpinned', 'disconnected', 'connected']) {
+    let scans = 0
+    const liveSessionsById = new Proxy({}, { ownKeys() { scans++; return [] } })
+    const ui = setup({
+      props: { liveSessionsById },
+      ...(mode === 'unpinned' ? { pinnedHosts: [] } : {}),
+      ...(mode === 'disconnected' ? { hostStates: { [hostId]: { phase: 'disconnected', connected: false } },
+        savedUi: { hosts: { [hostId]: { connectionIntent: 'disconnect' } } } } : {}),
+    })
+    t.after(ui.dispose)
+    await ui.settle()
+    assert.equal(scans > 0, mode === 'connected', mode)
+  }
+})
+
 function inputEvent(extra = {}) {
   const element = { focus() {}, getBoundingClientRect: () => ({ left: 10, right: 29, bottom: 31 }) }
   return {

@@ -34,6 +34,7 @@ import { iconSize, resolveIcon, type IconName } from './icons.js'
 import type { WorktreeFormBranch } from './worktree-form.js'
 import { CreateWorktreeDialog, DialogActions, fieldStyle, RemoveWorktreeDialog, RenameDialog, type CreateState, type RenameState } from './sidebar-dialogs.js'
 import {
+  createLiveStateIndex,
   currentSessionIdOf,
   liveStateOf,
   runningSignature,
@@ -1281,27 +1282,63 @@ export function ContainerRowView(props: ContainerRowProps): ReactNode {
   })
 }
 
-/** 把 hover 态提升到本层，好让动作按钮随 hover 显隐（D14）。 */
-function HoverContainerRow(props: {
-  row: Extract<RenderRow, { kind: 'project' | 'worktree' | 'history' }>
-  t: Translate
-  renderActions(hovered: boolean): ReactNode[]
+interface ContainerHandlers {
   onToggle(): void
-  onContextMenu?(event: Any): void
-  drag?: DragHandlers
+  onNew?(): void
+  onMenu?(event: Any, anchor?: Any): void
+  drag?: DragHandlers | undefined
+}
+
+/** 动作显隐参与比较，回调本身和会话行一样在事件触发时读取。 */
+function HoverContainerRowInner(props: {
+  row: ContainerRowProps['row']
+  rowKey: string
+  t: Translate
+  handlers: { current: Map<string, ContainerHandlers> }
+  canNew: boolean
+  canMenu: boolean
+  canContext: boolean
+  drag?: RowDragState
 }): ReactNode {
   const [hovered, setHovered] = useState(false)
+  const live = () => props.handlers.current.get(props.rowKey)
+  const button = (name: 'plus' | 'ellipsis', onClick: (event: Any) => void) => {
+    const title = props.t(name === 'plus' ? 'menu.newSession' : 'worktree.menu')
+    return jsx('button', {
+      key: name, type: 'button', title, 'aria-label': title,
+      style: iconButtonStyle(hovered),
+      draggable: false,
+      onDragStart: (event: Any) => { event.stopPropagation() },
+      onClick: (event: Any) => { event.stopPropagation(); onClick(event) },
+      children: icon(name),
+    })
+  }
   return jsx(ContainerRowView, {
-    row: props.row,
-    t: props.t,
-    hovered,
-    renderActions: props.renderActions,
-    onToggle: props.onToggle,
+    row: props.row, t: props.t, hovered,
+    renderActions: () => [
+      ...(props.canNew ? [button('plus', () => live()?.onNew?.())] : []),
+      ...(props.canMenu ? [button('ellipsis', event => live()?.onMenu?.(event, event.currentTarget))] : []),
+    ],
+    onToggle: () => live()?.onToggle(),
     onHoverChange: setHovered,
-    ...(props.onContextMenu === undefined ? {} : { onContextMenu: props.onContextMenu }),
-    ...(props.drag === undefined ? {} : { drag: props.drag }),
+    ...(props.canContext ? { onContextMenu: (event: Any) => {
+      event.preventDefault()
+      live()?.onMenu?.(event)
+    } } : {}),
+    ...(props.drag === undefined ? {} : { drag: {
+      ...props.drag,
+      onDragStart: (event: Any) => live()?.drag?.onDragStart(event),
+      onDragEnd: () => live()?.drag?.onDragEnd(),
+      onDragOver: (event: Any) => live()?.drag?.onDragOver(event),
+      onDrop: (event: Any) => live()?.drag?.onDrop(event),
+    } }),
   })
 }
+
+const HoverContainerRow = memo(HoverContainerRowInner, (prev, next) =>
+  prev.canNew === next.canNew && prev.canMenu === next.canMenu && prev.canContext === next.canContext &&
+  sessionRowPropsEqual(prev, next),
+)
 
 // ────────────────────────────────────────────────────────────────────────────
 // 会话行 / more 行
@@ -1475,6 +1512,7 @@ function SessionRowViewInner(props: SessionRowProps): ReactNode {
  * 高频会话快照下，一次父渲染通常只有少数行真正变化。
  */
 export const SessionRowView = memo(SessionRowViewInner, sessionRowPropsEqual)
+const MemoCreateWorktreeDialog = memo(CreateWorktreeDialog)
 
 /**
  * 侧栏底部「最近」分区标题行（2026-10-21 WSR5/WSR6，参考 ChatGPT App）。
@@ -1817,7 +1855,10 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   // 菜单项 `menu.newSession`、按钮 title `worktree.menu`、搜索占位符 `search.placeholder`…
   // `createSeatT` 只认「seat 返回的就是 key」这一种未解析信号，其余一律逐字透传。
   const seat = props.t
-  const t: Translate = typeof seat === 'function' ? createSeatT(seat as Translate) : FALLBACK_T
+  const t: Translate = useMemo(
+    () => typeof seat === 'function' ? createSeatT(seat as Translate) : FALLBACK_T,
+    [seat],
+  )
   const bridge = props.bridge as SidebarBridge | undefined
 
   const wide = readBoolean(props, 'wide')
@@ -1866,6 +1907,10 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   // 与 `sessionStatus` 并排派生，不新增 hook、不改变 hook 调用顺序。
   const runningSignatureValue = runningSignature(sessionStatus)
   const pendingInteractions = sources.pending(identity)
+  const liveStateIndex = useMemo(
+    () => createLiveStateIndex({ status: sessionStatus, pending: pendingInteractions, sessions: sessionsSnapshot }),
+    [sessionStatus, pendingInteractions, sessionsSnapshot],
+  )
   const panelInfoSnapshot = sources.panelInfo(identity)
 
   const [optimisticSessionId, setOptimisticSessionId] = useState<string | undefined>(undefined)
@@ -1900,6 +1945,7 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   const [drag, setDrag] = useState<DragState | null>(null)
   /** 会话行处理器的稳定容器（2026-11-14 行 memo 化；见 `SessionRowProps` 的 ⚠️）。 */
   const sessionHandlersRef = useRef<Map<string, SessionRowHandlers>>(new Map())
+  const containerHandlersRef = useRef<Map<string, ContainerHandlers>>(new Map())
   /** 已连接远程主机分区（`ds-harness-remote`）上报给「最近」分区的会话快照与操作桥。 */
   const [remoteRecent, setRemoteRecent] = useState<DsRemoteRecentSnapshot>({ sessions: [], hasInlineActiveSession: false })
   const remoteRecentActionsRef = useRef<DsRemoteRecentActions | null>(null)
@@ -2125,6 +2171,14 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   const reloadRef = useRef(reload)
   reloadRef.current = reload
 
+  // 所有本地新会话入口与宿主随后到达的快照共用一次防抖，复用空白会话也能补拉。
+  const [creationVersion, setCreationVersion] = useState(0)
+  const triggers = useMemo(
+    () => ({ reload, workspacesSignature, currentSessionId, runningSignatureValue, creationVersion }),
+    [reload, workspacesSignature, currentSessionId, runningSignatureValue, creationVersion],
+  )
+  const previousTriggers = useRef<typeof triggers | null>(null)
+  const reloadTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   // 结构性变化 ⇒ 防抖重取。
   // 2026-10-20：`runningSignatureValue`（运行集合签名）是触发源之一 —— 宿主
   // `useSessionStatus` 在 `agent/status` 迁移时发布快照，签名只在「运行集合」变化时变，
@@ -2134,9 +2188,15 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   // 活跃期内几乎每帧都变）；改为 `pendingLiveSignature` —— 只有出现服务端树里还没有的
   // 顶层会话时才变。标题 / 运行态 / updatedAt 已由实时叠加层即时呈现，无需重取。
   useEffect(() => {
-    const timer = setTimeout(reload, RELOAD_DEBOUNCE_MS)
-    return () => { clearTimeout(timer) }
-  }, [reload, pendingLiveSignature, workspacesSignature, currentSessionId, runningSignatureValue])
+    // 首挂载或切换翻译来源时，下方轮询 effect 已负责立即首拉。
+    const previous = previousTriggers.current
+    previousTriggers.current = triggers
+    if (previous?.reload !== reload) return
+    // 仅 pending 清空代表已同步，不补拉，也不取消其他信号已安排的刷新。
+    if (pendingLiveSignature === '' && previous === triggers) return
+    clearTimeout(reloadTimer.current)
+    reloadTimer.current = setTimeout(reload, RELOAD_DEBOUNCE_MS)
+  }, [reload, pendingLiveSignature, workspacesSignature, currentSessionId, runningSignatureValue, creationVersion, triggers])
 
   // 首拉 + 5s 轮询（隐藏时跳过）+ 窗口聚焦 / 重新可见强刷（D13）+ 归档工作空间变更即时刷新。
   useEffect(() => {
@@ -2154,6 +2214,7 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
     archiveListeners.add(onFocus)
     return () => {
       clearInterval(interval)
+      clearTimeout(reloadTimer.current)
       window.removeEventListener('focus', onFocus)
       document.removeEventListener('visibilitychange', onVisibility)
       archiveListeners.delete(onFocus)
@@ -2173,8 +2234,9 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
     // `startSession`）与 bridge 都只认「第二参非 undefined 才复用空白会话」的语义。
     startSession: (workspaceId, options) => {
       const start = readFunction(props, 'startSession')
-      if (start !== undefined) { start(workspaceId, options); return }
-      bridge?.startSession(workspaceId, options)
+      if (start !== undefined) start(workspaceId, options)
+      else bridge?.startSession(workspaceId, options)
+      setCreationVersion(version => version + 1)
     },
     renameSession: async (sessionId, title) => {
       const rename = readFunction(props, 'renameSession')
@@ -2274,6 +2336,18 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
     })
   }, [])
 
+  // 弹窗跨快照复用操作入口，提交时读取最新宿主动作。
+  const actionsRef = useRef(actions)
+  actionsRef.current = actions
+  const closeCreateDialog = useCallback(() => { setCreateState(null) }, [])
+  const pickWorktreeDirectory = useCallback(() => actionsRef.current.pickDirectory(), [])
+  const onWorktreeCreated = useCallback((worktreePath?: string, workspaceId?: string) => {
+    const actions = actionsRef.current
+    if (worktreePath) expandKeys([`${PREFIX_WORKTREE}${worktreePath}`])
+    if (workspaceId !== undefined) actions.startSession(workspaceId, SAME_LOCATION_START_SESSION)
+    else reload()
+  }, [expandKeys, reload])
+
   /** PX1：「展开更多」⇒ 该容器层级 +1。 */
   const expandMore = useCallback((key: string): void => {
     setExpandLevels((previous) => {
@@ -2302,12 +2376,11 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
           workspaceId = body.workspaceId as string
         }
         actions.startSession(workspaceId, SAME_LOCATION_START_SESSION)
-        reload()
       } catch (error: unknown) {
         setLoadError(error instanceof Error ? error.message : t('error.load'))
       }
     })()
-  }, [actions, reload, t])
+  }, [actions, t])
 
   /**
    * 添加工作区（D19 / 裁定 5）：顶部独立按钮的入口，逻辑与原先「菜单项」完全一致。
@@ -2812,10 +2885,11 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
   const rowNodes: ReactNode[] = []
   // 2026-11-14 行 memo 化：本次渲染的会话行处理器表；渲染结束前整体替换到稳定容器里。
   const sessionHandlers = new Map<string, SessionRowHandlers>()
+  const containerHandlers = new Map<string, ContainerHandlers>()
   for (const viewRow of view.rows) {
     // D2：会话行先用客户端 live fact（pending / completed）覆盖，再交给行组件。
     // 只在会话行上发生，且 `RenderRow` 的联合类型不变（浅拷贝出新对象）。
-    const row = withLiveState(viewRow, { status: sessionStatus, pending: pendingInteractions, sessions: sessionsSnapshot })
+    const row = withLiveState(viewRow, liveStateIndex)
     if (row.kind === 'session') {
       // D10：会话行可拖，但**只在同一容器内**（`containerKey` = `parentKey`）。
       // 跨容器拖拽在 `accepts()` 里被拒 ⇒ 不画插入线、不 `preventDefault` ⇒ drop 不触发。
@@ -2938,18 +3012,6 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
       continue
     }
 
-    if (row.kind === 'history') {
-      // history 桶没有 `+`（其下没有可开新会话的目录），只有展开/折叠。
-      rowNodes.push(jsx(HoverContainerRow, {
-        key: row.key,
-        row,
-        t,
-        renderActions: () => [],
-        onToggle: () => { toggleCollapsed(row.key) },
-      }))
-      continue
-    }
-
     if (row.kind === 'recent') {
       rowNodes.push(jsx(DsRemoteSections, {
         key: 'ds-remote-sections',
@@ -2965,173 +3027,49 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
       continue
     }
 
+    const handlers: ContainerHandlers = { onToggle: () => toggleCollapsed(row.key) }
+    let canMenu = false
     if (row.kind === 'worktree') {
-      // D10：worktree 行可拖，但**只在同一项目内**。项目归属由行 key 反查
-      // `view.worktrees` 的 `repoPath` 不可靠（未注册时缺失），因此用「所属项目」显式索引。
+      // 限制在所属项目内拖拽，未注册时也按行 key 查所属项目。
       const owner = view.worktreeOwner.get(row.key)
-      const worktreeDrag = dragHandlersFor(row, owner === undefined
-        ? undefined
-        : { kind: 'worktree', itemId: row.path, projectKey: owner })
-      const extra = view.worktrees.get(row.key)
-      if (extra === undefined) {
-        rowNodes.push(jsx(HoverContainerRow, {
-          key: row.key,
-          row,
-          t,
-          renderActions: () => [],
-          onToggle: () => { toggleCollapsed(row.key) },
-          ...(worktreeDrag === undefined ? {} : { drag: worktreeDrag }),
-        }))
-        continue
-      }
-      const node = extra
-      const canNewSession =
-        node.remote === undefined ||
-        node.workspaceId !== undefined ||
-        tree?.remoteCapabilities?.ensureWorkspace === true
-      rowNodes.push(jsx(HoverContainerRow, {
-        key: row.key,
-        row,
-        t,
-        ...(worktreeDrag === undefined ? {} : { drag: worktreeDrag }),
-        renderActions: (hovered: boolean) => [
-          ...(canNewSession
-            ? [jsx('button', {
-              key: 'new',
-              type: 'button',
-              title: t('menu.newSession'),
-              'aria-label': t('menu.newSession'),
-              style: iconButtonStyle(hovered),
-              // D10：按钮**不可拖**且吞掉 dragstart —— 否则按住 `+` 拖动会拖走整行，
-              // 点按钮的手感立刻变差（`draggable` 在父行上，事件会冒泡上来）。
-              draggable: false,
-              onDragStart: (event: Any) => { event.stopPropagation() },
-              onClick: (event: Any) => { event.stopPropagation(); newSession(node) },
-              children: icon('plus'),
-            })]
-            : []),
-          jsx('button', {
-            key: 'more',
-            type: 'button',
-            title: t('worktree.menu'),
-            'aria-label': t('worktree.menu'),
-            style: iconButtonStyle(hovered),
-            draggable: false,
-            onDragStart: (event: Any) => { event.stopPropagation() },
-            onClick: (event: Any) => {
-              event.stopPropagation()
-              const point = pointOf(event, event?.currentTarget)
-              openMenu({ kind: 'worktree', x: point.x, y: point.y, title: row.label, extra: node })
-            },
-            children: icon('ellipsis'),
-          }),
-        ],
-        onToggle: () => { toggleCollapsed(row.key) },
-        onContextMenu: (event: Any) => {
-          event.preventDefault()
-          const point = pointOf(event, undefined)
-          openMenu({ kind: 'worktree', x: point.x, y: point.y, title: row.label, extra: node })
-        },
-      }))
-      continue
-    }
-
-    // project 行
-    // D10：未分组行**不参与拖拽**（它不是真实项目，§2.6 裁定 1），但它同时是拖拽的
-    // **静止边界** —— `commitDrag` 的项目候选列表把它剔除了，所以项目拖不到它后面。
-    const projectDrag = row.key === PREFIX_UNGROUPED
-      ? undefined
-      : dragHandlersFor(row, { kind: 'project', itemId: row.key.slice('p:'.length) })
-    const extra = view.projects.get(row.key)
-    if (extra === undefined) {
-      rowNodes.push(jsx(HoverContainerRow, {
-        key: row.key,
-        row,
-        t,
-        renderActions: () => [],
-        onToggle: () => { toggleCollapsed(row.key) },
-        ...(projectDrag === undefined ? {} : { drag: projectDrag }),
-      }))
-      continue
-    }
-    const project = extra
-    rowNodes.push(jsx(HoverContainerRow, {
-      key: row.key,
-      row,
-      t,
-      ...(projectDrag === undefined ? {} : { drag: projectDrag }),
-      renderActions: (hovered: boolean) => {
-        // §2.6 裁定 1：未分组行不是真实项目，隐藏「新建 worktree」入口。
-        if (project.isUngrouped) return []
-        // git 项目：**只有** `…`。`+`（新建会话）属于 worktree 行 —— 单 worktree 的
-        // git 项目现在也有 worktree 子行（D11 2026-09-21 修订），所以项目行不再需要 `+`。
-        // `…` 菜单包含「新建 worktree…」「重命名工作区」（已注册主/唯一工作区时）与「归档工作空间」。
-        if (project.isGit) {
-          if (project.mainPath === undefined && project.workspaceId === undefined) return []
-          return [jsx('button', {
-            key: 'more',
-            type: 'button',
-            title: t('worktree.menu'),
-            'aria-label': t('worktree.menu'),
-            style: iconButtonStyle(hovered),
-            // D10：按钮不参与行拖拽（同 worktree 行的 `+` / `…`）。
-            draggable: false,
-            onDragStart: (event: Any) => { event.stopPropagation() },
-            onClick: (event: Any) => {
-              event.stopPropagation()
-              const point = pointOf(event, event?.currentTarget)
-              openMenu({ kind: 'project', x: point.x, y: point.y, title: row.label, key: row.key, extra: project })
-            },
-            children: icon('ellipsis'),
-          })]
+      handlers.drag = dragHandlersFor(row, owner === undefined
+        ? undefined : { kind: 'worktree', itemId: row.path, projectKey: owner })
+      const node = view.worktrees.get(row.key)
+      if (node !== undefined) {
+        if (node.remote === undefined || node.workspaceId !== undefined || tree?.remoteCapabilities?.ensureWorkspace === true) {
+          handlers.onNew = () => newSession(node)
         }
-        // 非 git 工作区：`+`（在该工作区开新会话）与 `…`（重命名 / 归档工作空间菜单）。
-        if (project.workspaceId === undefined) return []
+        canMenu = true
+        handlers.onMenu = (event, anchor) => openMenu({
+          kind: 'worktree', ...pointOf(event, anchor), title: row.label, extra: node,
+        })
+      }
+    } else if (row.kind === 'project') {
+      if (row.key !== PREFIX_UNGROUPED) {
+        handlers.drag = dragHandlersFor(row, { kind: 'project', itemId: row.key.slice('p:'.length) })
+      }
+      const project = view.projects.get(row.key)
+      if (project !== undefined && !project.isUngrouped) {
         const workspaceId = project.workspaceId
-        return [
-          jsx('button', {
-            key: 'new-session',
-            type: 'button',
-            title: t('menu.newSession'),
-            'aria-label': t('menu.newSession'),
-            style: iconButtonStyle(hovered),
-            draggable: false,
-            onDragStart: (event: Any) => { event.stopPropagation() },
-            // 2026-10-22 DR1：非 git 工作区与 worktree 同口径 —— 复用同目录空白会话、保留草稿。
-            onClick: (event: Any) => {
-              event.stopPropagation()
-              actions.startSession(workspaceId, SAME_LOCATION_START_SESSION)
-              reload()
-            },
-            children: icon('plus'),
-          }),
-          jsx('button', {
-            key: 'more',
-            type: 'button',
-            title: t('worktree.menu'),
-            'aria-label': t('worktree.menu'),
-            style: iconButtonStyle(hovered),
-            draggable: false,
-            onDragStart: (event: Any) => { event.stopPropagation() },
-            onClick: (event: Any) => {
-              event.stopPropagation()
-              const point = pointOf(event, event?.currentTarget)
-              openMenu({ kind: 'project', x: point.x, y: point.y, title: row.label, key: row.key, extra: project })
-            },
-            children: icon('ellipsis'),
-          }),
-        ]
-      },
-      onToggle: () => { toggleCollapsed(row.key) },
-      onContextMenu: project.isUngrouped
-        ? undefined
-        : (event: Any) => {
-            event.preventDefault()
-            const point = pointOf(event, undefined)
-            openMenu({ kind: 'project', x: point.x, y: point.y, title: row.label, key: row.key, extra: project })
-          },
+        // Git 项目的新会话入口只在 worktree 行。未注册项目仍保留右键菜单。
+        if (!project.isGit && workspaceId !== undefined) {
+          handlers.onNew = () => actions.startSession(workspaceId, SAME_LOCATION_START_SESSION)
+        }
+        canMenu = workspaceId !== undefined || (project.isGit && project.mainPath !== undefined)
+        handlers.onMenu = (event, anchor) => openMenu({
+          kind: 'project', ...pointOf(event, anchor), title: row.label, key: row.key, extra: project,
+        })
+      }
+    }
+    containerHandlers.set(row.key, handlers)
+    const drag = handlers.drag
+    rowNodes.push(jsx(HoverContainerRow, {
+      key: row.key, rowKey: row.key, row, t, handlers: containerHandlersRef,
+      canNew: handlers.onNew !== undefined, canMenu, canContext: handlers.onMenu !== undefined,
+      ...(drag === undefined ? {} : { drag: { draggable: drag.draggable, dragging: drag.dragging, marker: drag.marker } }),
     }))
   }
+  containerHandlersRef.current = containerHandlers
   if (!view.rows.some((r) => r.kind === 'recent')) {
     rowNodes.push(jsx(DsRemoteSections, {
       key: 'ds-remote-sections',
@@ -3318,11 +3256,11 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
           reload()
         },
       }),
-      jsx(CreateWorktreeDialog, {
+      jsx(MemoCreateWorktreeDialog, {
         key: 'create',
         state: createState,
         t,
-        onClose: () => { setCreateState(null) },
+        onClose: closeCreateDialog,
         onBusy: setBusyText,
         // **D10**：警告用独立的 `notice` 行渲染，**不能**用 `setLoadError` ——
         // `loadError !== null` 会走错误分支而**整棵树被错误框替换**，恰好在
@@ -3331,18 +3269,8 @@ function SidebarBrowserInner(props: SidebarProps): ReactNode {
         onWarning: setNotice,
         onError: setLoadError,
         post: actions.post,
-        pickDirectory: actions.pickDirectory,
-        onCreated: (worktreePath: string | undefined, workspaceId: string | undefined) => {
-          // D7：成功后展开该 worktree 行并自动开一个新会话。
-          if (worktreePath !== undefined && worktreePath !== '') {
-            expandKeys([`${PREFIX_WORKTREE}${worktreePath}`])
-          }
-          // 2026-10-22 DR1：新 worktree 目录里正常没有 blank 会话 ⇒ 行为与旧实现一致
-          // （宿主找回不到就正常铸新会话）；仍传同一常量，保持「插件自有新建会话」的单一
-          // 口径，避免将来出现「有的入口复用、有的入口铸新会话」的分叉。
-          if (workspaceId !== undefined) actions.startSession(workspaceId, SAME_LOCATION_START_SESSION)
-          reload()
-        },
+        pickDirectory: pickWorktreeDirectory,
+        onCreated: onWorktreeCreated,
       }),
       jsx(RemoveWorktreeDialog, {
         key: 'remove',
@@ -3562,7 +3490,6 @@ function MenuLayer(props: {
         if (id === MENU.newSession && target.extra.workspaceId !== undefined) {
           // 2026-10-22 DR1：与行内 `+` 同口径（复用同目录空白会话、保留草稿）。
           props.actions.startSession(target.extra.workspaceId, SAME_LOCATION_START_SESSION)
-          props.reload()
           return
         }
         if (id === MENU.renameWorkspace && target.extra.workspaceId !== undefined) {
@@ -3990,4 +3917,3 @@ export function ArchivedWorkspacesSettingItem(props: SidebarProps): ReactNode {
     ],
   })
 }
-

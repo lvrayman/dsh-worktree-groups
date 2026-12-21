@@ -223,8 +223,11 @@ export interface LedgerData {
 
 export interface LedgerStore {
   read(): Promise<LedgerData>
+  readView?(): Promise<Readonly<LedgerData>>
+  updateAuto?(fn: (data: LedgerData) => LedgerData): Promise<LedgerData>
+  flush?(): Promise<void>
   write(data: LedgerData): Promise<void>
-  /** 读-改-写，串行化（内部锁），回调返回同一引用则跳过写盘。 */
+  /** 串行读改写，返回同一引用且无待写数据时跳过写盘。 */
   update(fn: (data: LedgerData) => LedgerData): Promise<LedgerData>
 }
 
@@ -238,7 +241,8 @@ export function createFileLedger(homeDir?: string): LedgerStore
 
 **实现要求**
 - 写盘：写 `<file>.tmp` → `fsync` → `rename`（同目录，原子）；权限 `0o600`。
-- `update` 内部串行化：任一时刻只有一次读-改-写在飞。
+- 文件台账串行化读写。`readView` 共享冻结快照，`read` 返回独立副本。更新回调按不可变方式产生新数据。
+- HTTP 树的自动记录通过 `updateAuto` 立即在内存生效，250 ms 防抖，最长等待 1 s 再排队写入紧凑 JSON。卸载调用 `flush`。显式归档/恢复等待写盘，包含待写自动更新。异常退出可能丢失最近尚未写盘的自动映射。
 - 读失败（文件不存在）⇒ `emptyLedger()`，不抛。JSON 解析失败 ⇒ 备份坏文件 + 返回空台账。
 
 ### 1.5 `src/routes.ts`
@@ -295,11 +299,12 @@ export async function unarchiveWorkspaceProject(
 - `/tree` 响应头带 `etag`（`"<sha1 base64url>"`）与 `cache-control: no-cache`；请求头 `if-none-match`
   与当前 ETag 相等 ⇒ **304 无响应体**。
 - 路由内部用合并器计算：在途时到达的请求共享**下一次**计算（结果一定反映请求到达前的状态）。
-- `SnapshotOptions.reuseSessions?: boolean`：为真时会话行走进程内缓存（活动版本号、活会话 id 签名、
-  `SESSION_ROWS_MAX_AGE_MS = 30_000` 三者共同校验）；只有路由层开启，导出函数缺省关闭。
+- `SnapshotOptions.includeSessions: false` 用于本机路径、分支、worktree 与归档操作。远端 Tier 2 网关仍需会话 cwd 定位 Git。本机路径操作先以 `skipRemoteFacts` 查询本地白名单，未知路径再解析远程归属。
+- `reuseSessions: true` 在树路由启用按上下文隔离的会话缓存，活动时间与运行态在内存刷新，普通流式活动不使全表失效。最长 30 秒重列对账。
+- 本机增删 worktree 清理同仓扫描入口及目标路径，保留其他仓库与会话缓存。`deferLedgerWrite` 允许树路由推迟自动映射落盘。
 - git 扫描缓存由仓指纹校验，`SCAN_CACHE_MAX_AGE_MS = 300_000` 兜底；`SCAN_CACHE_TTL_MS` 仅保留导出、不再参与判定。
 - 台账 `lastSeenAt` 按 `LEDGER_LAST_SEEN_REFRESH_MS = 3_600_000` 节流；`clearScanCache()` 清空全部进程内缓存。
-- `src/activity.ts` 新增 `sessionActivityVersion(): number`（每观测一次 `session/event` +1，只增不减）。
+- `sessionActivityVersion()` 记录活动和成员变更，按 id 判断增量更新范围。`session/event` 触发活动时间与投影刷新，`session/created`、`session/disposed` 和 `api-session/added`、`api-session/removed` 提示成员变化。退出内存的会话按 id 核查持久化，保留仍有历史的记录。
 
 **远程控制模式契约（2026-11-22，`ds-harness-remote` 协同，见 [工作记录](worklog/2026-11-22-remote-worktree-display.md)）**
 - 当本机安装并启用了 `ds-harness-remote` 且 `ctx.get('dshRemoteClient')?.status?.()?.mode === 'remote'` 时，本机正远程控制目标机器 B：
@@ -362,6 +367,9 @@ export function createSessionActivityTracker(limit?: number): SessionActivityTra
 /** 进程级单例：宿主事件监听器写入，`buildSessionRows` 读取。 */
 export function recordSessionActivity(sessionId: unknown, time: unknown): void
 export function lastSessionActivityAt(sessionId: unknown): number | undefined
+export function sessionActivityVersion(): number
+export function sessionChangedSince(sessionId: string, version: number): boolean
+export function sessionMembershipSince(ctx: Context, version: number): Set<string>
 /** 测试用：清空单例活动表。 */
 export function resetSessionActivity(): void
 
@@ -377,7 +385,7 @@ export function attachLastActivityTimes(rows: SessionActivityBearing[]): void
 
 接线：
 
-- `src/routes.ts#registerRoutes` 在注册路由前调用 `registerSessionActivityObserver(ctx)`（用 `ctx.effect` 绑定释放）。
+- `src/routes.ts#registerRoutes` 在注册路由前调用 `registerSessionActivityObserver(ctx)`（监听器随 Cordis 上下文释放）。
 - `src/routes.ts#buildSessionRows` 在组装完 `rows` 后调用 `attachLastActivityTimes(rows)`。
 - `/tree` 响应的每条 `SessionRow` 因此都带 `lastActivityAt`（旧客户端忽略该字段，向后兼容）。
 
@@ -1347,10 +1355,10 @@ export function SidebarBrowser(props: Record<string, unknown>): unknown
 - **不做**：整行背景、左侧竖条、`StateDot` / 数字徽章、history 高亮、未分组聚合（flat/普通会话已按 2026-10-20 追加裁决参与 project 聚合）。
 - **快速刷新（第 4 条重取触发）**：在 `sessionStatus` 旁派生
   `runningSignatureValue = runningSignature(sessionStatus)`（见 §2.3.2），并把它加入既有
-  **220 ms 防抖**重取 effect 的依赖：`[reload, sessionsSnapshot, currentSessionId, runningSignatureValue]`。
+  **220 ms 防抖**重取 effect。新建会话、待同步会话、工作区、当前会话及运行集合变化共用定时器；仅待同步列表清空时不追加请求。
   - ⚠️ **禁止**把签名放进 `reload` 的 `useCallback` 依赖：那会让 `reload` 每次状态迁移都变，
-    30 s 定时 effect 反复重建 ⇒ 轮询被重置为「每 220 ms 一次」（性能事故）。
-  - **保留**首拉、30 s 轮询（`TREE_REFRESH_MS`）与 `window` focus 强刷作兜底；hook 调用顺序不变。
+    5 s 定时 effect 反复重建 ⇒ 轮询被重置为「每 220 ms 一次」（性能事故）。
+  - **保留**首拉、5 s 轮询（`TREE_REFRESH_MS`）与 `window` focus 强刷作兜底；hook 调用顺序不变。
   - 量级：每个回合 ≤2 次额外 `/tree`（突发被 220 ms 合并），见设计文档 §7.4。
 
 ### 2.3.0 `src/icons.ts`（2026-10-19 新增：宿主 primitives 图标命名漂移）
@@ -1393,6 +1401,8 @@ export function iconSize(name: IconName): number
 ```ts
 export function visiblePendingKind(kind: unknown): string | undefined
 export function normalizeSessionKey(id: string): string
+/** 侧栏按快照引用记忆化。Map 与 byId 按原 id 和另一种前缀形式直接查找。 */
+export function createLiveStateIndex(input: LiveStateInput): LiveStateInput
 export function sessionStatusOf(status: unknown, sessionId: string): unknown
 export function liveStateOf(input: LiveStateInput, sessionId: string): { pendingKind: string | undefined; completionUnread: boolean }
 
@@ -1425,7 +1435,7 @@ new Map<SessionId, { running: boolean, pendingInteraction: { kind } | undefined,
 - **`kind` 白名单**：只有 `approval` / `plan-review` / `question` 算等待确认（对齐原生
   `visiblePendingKind`）；其余 kind、非字符串、缺字段一律 `undefined`。
 - **`completionUnread` 只认 `=== true`**（快照是别的形状时不误亮）。
-- **id 拼法归一化**：`session-<uuid>` 与裸 `<uuid>` 都要能查到（精确命中优先，再退归一化遍历）。
+- **id 拼法归一化**：`session-<uuid>` 与裸 `<uuid>` 都要能查到（精确命中优先，再查另一种拼法，不逐行枚举历史）。
 - **绝不抛错**：任何不认识的形状降级为「没有该态」。
 - 这两个态**纯逻辑化**的理由：以前埋在 `sidebar.tsx`（`.tsx` 不进 `lib/`）里，**零单测**；
   现在 `src/live-state.ts` 可被 `node --test` 直接覆盖。
@@ -1827,9 +1837,9 @@ const pick = desktop === void 0 ? () => ctx.uiWorkspace.pickDirectory() : () => 
 **事实**：`workspace.sessionIds` 是会**实时过滤**的 getter（`dsh-workspace/lib/index.js:102-104`），cwd 不匹配的会话会被静默剔除 ⇒ 直接用它会导致 PRD D6/G4「分布不变」**丢会话**。这正是 PRD R3 那条 `filtered session from membership` 警告的来源。
 
 **裁定**：
-- 全量会话来源 = **`ctx.sessionPersistence.list()`**（`Array<{header, revision, sizeBytes?}>`，遍历磁盘，**含 cwd 已死的会话**）
-- 归属判定 = `header.cwd`（T1 的 `buildProjects` 已经这么做了，**无需改动**）
-- 实时状态（`running`/`blank`/`pendingInteraction`/`updatedAt`）来源 = `ctx.get('sessions').list()` 的 `SessionSummary`，**按 sessionId 左连接**到全量历史之上
+- 优先 `sessionController.list({}, signal)` 的完整摘要（含已删除目录的 cwd），缺席、异常、空或格式不完整时以 `sessionPersistence.list()` 补齐历史。没有 cwd 的冷记录受控制器可见范围限制。
+- 归属判定 = 摘要 `cwd`，回退 `header.cwd`（T1 的 `buildProjects` 已经这么做了，**无需改动**）
+- 实时字段优先采用控制器摘要，旧宿主可从 `sessions` 与历史头按 sessionId 合并。
 
 **D13 加强**：`WorkspaceRow` **不再投影 `sessionIds`**（`types.ts` 无该字段，`routes.ts` 的
 `toWorkspaceRow` 与 `HostWorkspaceEntity` 也都不再声明/填充它）。也就是说本裁定不再只靠
