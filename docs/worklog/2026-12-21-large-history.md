@@ -63,3 +63,4 @@ JS
 
 用户要求 push、publish。延续仓库补丁版本与 master、v 标签惯例，npm latest 已核实为 0.3.11。只发布本轮优化，排除原有 12 月 14 日记录与索引。验收包括构建、类型、回归、包内容、远端引用和 npm 完整性。首次查询 GitHub 遇到 TLS 连接失败，继续核查。
 - GitHub 连接恢复，核实远端 master 为 c1af1b7。`npm run typecheck`、`npm test` 通过（900 通过、4 项旧宿主检查跳过）。`npm pack --ignore-scripts --json --pack-destination lib` 使用刚完成测试的构建，核对发布包入口与清单。
+- `git push --atomic origin master refs/tags/v0.3.12` 成功，`git ls-remote` 确认两者指向 7ca6c43。npm 发布受账号双重认证阻塞。`npm publish` 返回 EOTP，两次浏览器认证均等待至回调 E404，复查 `npm view` 显示 latest 仍为 0.3.11、0.3.12 尚不存在。可在已登录的交互终端执行 `npm publish ./lib/dsh-worktree-groups-0.3.12.tgz --access public --tag latest --registry=https://registry.npmjs.org/` 并完成浏览器认证。
