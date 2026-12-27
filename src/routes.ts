@@ -105,6 +105,7 @@ export const SCAN_CACHE_TTL_MS = 30_000
  */
 interface HostWorkspaceEntity {
   id?: unknown
+  defaultEnvironmentId?: unknown
   path?: unknown
   title?: unknown
   createdAt?: unknown
@@ -114,6 +115,7 @@ interface HostWorkspaceEntity {
 
 /** `ctx.workspaceRegistry`（宿主契约 §A4）。`list()` 是**同步**的。 */
 interface HostWorkspaceRegistry {
+  environments?: { mainDirectory: (id: string) => string }
   list?: () => HostWorkspaceEntity[]
   create?: (path: string, title?: string) => Promise<HostWorkspaceEntity | undefined>
   delete?: (id: string) => Promise<boolean>
@@ -814,9 +816,20 @@ export function normalizeRemoteView(value: unknown): WorkspaceRemoteView | undef
  * **只投影 id/path/title/createdAt/updatedAt（及可选 remote）**。刻意**不**投影宿主的 `sessionIds`
  * getter：裁定 6 禁止用它做归属判定（实时过滤 ⇒ 会丢会话），而本包没有任何消费者
  * 需要它。删掉该字段后，裁定 6 从「靠注释约束」升级为「靠类型约束」。 */
-function toWorkspaceRow(entity: HostWorkspaceEntity): WorkspaceRow | undefined {
+function toWorkspaceRow(entity: HostWorkspaceEntity, registry: HostWorkspaceRegistry): WorkspaceRow | undefined {
   const workspaceId = nonEmptyString(entity.id)
-  const path = nonEmptyString(entity.path)
+  const environmentId = nonEmptyString(entity.defaultEnvironmentId)
+  let path: string | undefined
+  if (environmentId !== undefined && registry.environments !== undefined) {
+    try {
+      path = nonEmptyString(registry.environments.mainDirectory(environmentId))
+    } catch {
+      // 环境已失效时只跳过当前工作区，继续读取注册表。
+      return undefined
+    }
+  } else {
+    path = nonEmptyString(entity.path)
+  }
   if (workspaceId === undefined || path === undefined) return undefined
   const remote = normalizeRemoteView(entity.remote)
   return {
@@ -840,7 +853,7 @@ export function loadWorkspaces(ctx: Context): {
   try {
     for (const entity of registry.list() ?? []) {
       if (typeof entity !== 'object' || entity === null) continue
-      const row = toWorkspaceRow(entity)
+      const row = toWorkspaceRow(entity, registry)
       if (row !== undefined) workspaces.push(row)
     }
   } catch {

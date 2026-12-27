@@ -50,6 +50,8 @@ export interface RepoInfo {
 
 /**
  * 一个 dsh 工作区（宿主持久记录的投影）。
+ * 本地 path 取宿主默认环境的主目录（registry.environments.mainDirectory(defaultEnvironmentId)），
+ * 兼容旧版实体的 path。单条环境解析失败仅跳过该条，不中断后续工作区。
  *
  * **D13**：字段里**没有** `sessionIds`。宿主的 `sessionIds` 是会实时过滤的 getter
  * （§2.7 裁定 6 明文禁止用它做归属判定），本包无任何消费者，故不再投影 ——

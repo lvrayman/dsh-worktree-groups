@@ -1725,6 +1725,35 @@ test('§6 降级：sessionController 缺席 ⇒ 回退到 ctx.sessions.list()（
   assert.equal((await loadSessionSummaries(emptyCtx)).size, 0, '两者都缺席 ⇒ 空摘要表，不崩')
 })
 
+test('默认环境主目录对应的非 Git 工作区出现在侧栏树中', async () => {
+  const root = await makeRoot('wtg-env')
+  const registry = {
+    list: () => [{ id: 'w1', title: 'Notes', defaultEnvironmentId: 'env1' }],
+    environments: { mainDirectory: (id) => id === 'env1' ? root : undefined },
+  }
+  const ctx = makeCtx(services({ workspaceRegistry: registry }))
+  const payload = await buildTreePayload(ctx, { ledger: ledgerAt(root), now: 1 })
+  assert.deepEqual(payload.projects.map(({ key, title }) => [key, title]), [['ws:w1', 'Notes']])
+})
+
+test('默认环境失效不影响后续新版和旧版工作区', () => {
+  const registry = {
+    list: () => [
+      { id: 'bad', defaultEnvironmentId: 'missing' },
+      { id: 'new', defaultEnvironmentId: 'active' },
+      { id: 'old', path: '/legacy' },
+    ],
+    environments: {
+      mainDirectory(id) {
+        if (id === 'missing') throw new Error('unknown environment')
+        return '/current'
+      },
+    },
+  }
+  const ctx = makeCtx(services({ workspaceRegistry: registry }))
+  assert.deepEqual(loadWorkspaces(ctx).workspaces.map((w) => w.path), ['/current', '/legacy'])
+})
+
 test('§6 降级：workspaceRegistry 缺席 ⇒ 空工作区表、空树，不崩', async () => {
   const root = await makeRoot('wtg-no-registry')
   const ctx = makeCtx(() => undefined)
@@ -3292,7 +3321,5 @@ test('2026-12-08/AC3 routes › buildTreePayload 随 ds-harness-remote 服务注
   )
   assert.equal(withClient.dsRemoteAvailable, true, 'dshRemoteClient 已注册时应返回 true')
 })
-
-
 
 

@@ -21,6 +21,8 @@
 
 ## 历史调研
 
+[侧栏工作区可见性排查](worklog/2026-12-27-sidebar-visibility.md)
+
 | 文档 | 主题 |
 | --- | --- |
 | [运行状态与排序](RESEARCH-running-and-sort.md) | 子代理运行状态传播、新会话排序的数据源与可行方案 |
